@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -33,7 +33,7 @@ const ID_EXIT: usize = 4;
 const SETTINGS_EXE: &str = "strokeflow-settings.exe";
 
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
-static HOTKEY: OnceLock<Vec<String>> = OnceLock::new();
+static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 菜单里的一项：文字加命令，或者一条分隔线。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +105,14 @@ pub fn refresh() {
     }
 }
 
-pub fn run(hotkey: Vec<String>) {
-    let _ = HOTKEY.set(hotkey);
+/// 换上新配置的暂停/继续快捷键；菜单每次弹出都重新读它。
+pub fn set_hotkey(hotkey: Vec<String>) {
+    if let Ok(mut slot) = HOTKEY.lock() {
+        *slot = hotkey;
+    }
+}
+
+pub fn run() {
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败").0);
         let class = wide("strokeflow-tray");
@@ -176,9 +182,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 }
 
 unsafe fn show_menu(hwnd: HWND) {
-    let hotkey = HOTKEY.get().map(Vec::as_slice).unwrap_or_default();
+    let hotkey = HOTKEY.lock().map(|slot| slot.clone()).unwrap_or_default();
     let menu: HMENU = CreatePopupMenu().expect("创建菜单失败");
-    for item in items(hook::is_paused(), hotkey) {
+    for item in items(hook::is_paused(), &hotkey) {
         let added = match item {
             Item::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             Item::Command { id, label } => {

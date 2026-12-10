@@ -6,29 +6,30 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gesture_core::config::{app_disabled, modifier_mask, Modifier, TriggerKey};
+use gesture_core::config::{app_disabled, modifier_mask, Config, Modifier, TriggerKey};
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
     WindowFromPoint, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
     WM_XBUTTONUP,
 };
 
-use crate::window_info;
-use strokeflow_win::keys;
+use strokeflow_win::{keys, window_info};
 
 /// 放行点击时注入的事件带上这个标记，钩子据此不把它当成新手势。
 /// 实测注入事件的 dwExtraInfo 到钩子里只剩低 32 位，所以标记取 32 位值、也只比低 32 位。
@@ -52,6 +53,33 @@ pub enum InputEvent {
     Up { point: Point },
     /// 起手前静止超时：这次按下还原成普通拖拽
     BeginDrag { trigger: TriggerKey },
+}
+
+/// 按配置组装钩子需要的部分。
+pub fn config_of(config: &Config) -> HookConfig {
+    HookConfig {
+        // 只捕获配置里真的用到的起手键，没用到的鼠标键一律不碰
+        triggers: config.triggers(),
+        stay_timeout_ms: config.recognizer.initial_stay_timeout_ms,
+        initial_move_px: config.recognizer.initial_move_px,
+        disable_in_fullscreen: config.recognizer.disable_in_fullscreen,
+        enable_windows_key: config.recognizer.enable_windows_key,
+        pause_resume_hotkey: config.general.pause_resume_hotkey.clone(),
+        disabled_apps: config.general.disabled_apps.clone(),
+    }
+}
+
+/// 配置改了：把新配置交给钩子线程；手势进行中的那一笔不受影响。
+pub fn reload(config: &Config) {
+    if let Ok(mut pending) = PENDING.lock() {
+        *pending = Some(config_of(config));
+    }
+    let thread = HOOK_THREAD.load(Ordering::SeqCst);
+    if thread != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(thread, RELOAD_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// 钩子需要的配置。
@@ -100,9 +128,56 @@ struct State {
     capture: Option<Capture>,
     /// Windows 键按下了、还没松：期间的移动当作右键手势
     virtual_gesturing: bool,
+    /// 手势进行中收到的重载：等这一笔结束再换
+    pending: Option<HookConfig>,
     last_point: Point,
     last_modifier: Option<Instant>,
     last_wheel_modifier: Option<Instant>,
+}
+
+impl State {
+    fn new(events: Sender<InputEvent>, config: HookConfig) -> Self {
+        let mut state = Self {
+            events,
+            triggers: Vec::new(),
+            stay_timeout: Duration::ZERO,
+            initial_move_px: 0.0,
+            disable_in_fullscreen: false,
+            enable_windows_key: false,
+            hotkey: Vec::new(),
+            disabled_apps: Vec::new(),
+            hotkey_down: false,
+            capture: None,
+            virtual_gesturing: false,
+            pending: None,
+            last_point: Point { x: 0.0, y: 0.0 },
+            last_modifier: None,
+            last_wheel_modifier: None,
+        };
+        state.apply(config);
+        state
+    }
+
+    /// 换上新配置。
+    fn apply(&mut self, config: HookConfig) {
+        self.triggers = config.triggers;
+        self.stay_timeout = Duration::from_millis(config.stay_timeout_ms);
+        self.initial_move_px = config.initial_move_px;
+        self.disable_in_fullscreen = config.disable_in_fullscreen;
+        self.enable_windows_key = config.enable_windows_key;
+        self.hotkey = config.pause_resume_hotkey.iter().filter_map(|name| keys::virtual_key(name)).collect();
+        self.disabled_apps = config.disabled_apps;
+        self.hotkey_down = false;
+    }
+
+    /// 手势不在进行中时，把等着的新配置换上。
+    fn settle(&mut self) {
+        if self.capture.is_none() {
+            if let Some(next) = self.pending.take() {
+                self.apply(next);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -111,6 +186,12 @@ thread_local! {
 
 static HOOK: AtomicUsize = AtomicUsize::new(0);
 static KEYBOARD_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// 钩子线程号：重载时用它把钩子线程叫醒。
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// 还没交给钩子线程的新配置。
+static PENDING: Mutex<Option<HookConfig>> = Mutex::new(None);
+/// 钩子线程收到这条消息就把 PENDING 里的新配置取走。
+const RELOAD_MESSAGE: u32 = WM_APP + 3;
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// 接管期间放行给目标窗口的修饰键位掩码：这些事件不拦也不上报。
 static PASSED_THROUGH: AtomicU16 = AtomicU16::new(0);
@@ -124,45 +205,37 @@ pub fn spawn(events: Sender<InputEvent>, config: HookConfig) {
     std::thread::Builder::new()
         .name("strokeflow-hook".into())
         .spawn(move || unsafe {
-            let hotkey: Vec<u16> = config
-                .pause_resume_hotkey
-                .iter()
-                .filter_map(|name| keys::virtual_key(name))
-                .collect();
-            let need_keyboard = !hotkey.is_empty() || config.enable_windows_key;
-            STATE.with(|state| {
-                *state.borrow_mut() = Some(State {
-                    events,
-                    triggers: config.triggers,
-                    stay_timeout: Duration::from_millis(config.stay_timeout_ms),
-                    initial_move_px: config.initial_move_px,
-                    disable_in_fullscreen: config.disable_in_fullscreen,
-                    enable_windows_key: config.enable_windows_key,
-                    hotkey,
-                    disabled_apps: config.disabled_apps,
-                    hotkey_down: false,
-                    capture: None,
-                    virtual_gesturing: false,
-                    last_point: Point { x: 0.0, y: 0.0 },
-                    last_modifier: None,
-                    last_wheel_modifier: None,
-                })
-            });
+            STATE.with(|state| *state.borrow_mut() = Some(State::new(events, config)));
+            HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
             let module = GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败");
             let instance = HINSTANCE(module.0);
             let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0)
                 .expect("安装鼠标钩子失败");
             HOOK.store(hook.0 as usize, Ordering::SeqCst);
-            if need_keyboard {
-                let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0)
-                    .expect("安装键盘钩子失败");
-                KEYBOARD_HOOK.store(keyboard.0 as usize, Ordering::SeqCst);
-            }
+            // 键盘钩子一直装着：热重载后可能要新设快捷键或打开 Windows 键触发，那时不能再等重启
+            let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0)
+                .expect("安装键盘钩子失败");
+            KEYBOARD_HOOK.store(keyboard.0 as usize, Ordering::SeqCst);
             let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).as_bool() {}
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                if message.message == RELOAD_MESSAGE {
+                    take_pending();
+                }
+            }
             uninstall();
         })
         .expect("启动钩子线程失败");
+}
+
+/// 钩子线程收到重载消息：把新配置存进状态；手势进行中就等这一笔结束再换。
+fn take_pending() {
+    let Ok(mut pending) = PENDING.lock() else { return };
+    let Some(next) = pending.take() else { return };
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() {
+            state.pending = Some(next);
+        }
+    });
 }
 
 pub fn uninstall() {
@@ -287,6 +360,7 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
         return false;
     }
     state.last_point = point;
+    state.settle();
     if PAUSED.load(Ordering::Relaxed) {
         // 托盘菜单切到暂停时钩子线程不知道，这里把进行中的手势收尾
         finish_capture(state, point);
@@ -420,6 +494,7 @@ unsafe fn start_capture(
 
 /// 处理一个键盘事件，返回是否吞掉它：暂停/继续快捷键与 Windows 键触发。
 unsafe fn handle_key(state: &mut State, key: VIRTUAL_KEY, down: bool, up: bool) -> bool {
+    state.settle();
     if let Some(&main) = state.hotkey.last() {
         if key.0 == main {
             if up {
