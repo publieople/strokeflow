@@ -11,6 +11,10 @@ pub struct Config {
     #[serde(default)]
     pub recognizer: RecognizerConfig,
     #[serde(default)]
+    pub display: DisplayConfig,
+    #[serde(default)]
+    pub general: GeneralConfig,
+    #[serde(default)]
     pub gestures: Vec<GestureRule>,
 }
 
@@ -27,6 +31,16 @@ pub struct RecognizerConfig {
     /// 手势中途静止这么久就取消这次手势（毫秒）；0 表示关闭。
     /// 对应 WGestures 的 PathTrackerStayTimeout（默认 500）。
     pub stay_timeout_ms: u64,
+    /// 起始移动距离（像素）：指针离开起点超过它才算起手。
+    /// 对应 WGestures 的 PathTrackerInitialValidMove（应用层默认 4）。
+    pub initial_move_px: f64,
+    /// 允许使用斜线手势；关掉后只判 4 方向。
+    /// 对应 WGestures 的 GestureParserEnable8DirGesture。
+    pub allow_diagonal: bool,
+    /// 全屏时自动禁用手势。对应 WGestures 的 PathTrackerDisableInFullScreen。
+    pub disable_in_fullscreen: bool,
+    /// 启用 Windows 键触发（等价于右键）。对应 WGestures 的 EnableWindowsKeyGesturing。
+    pub enable_windows_key: bool,
 }
 
 impl Default for RecognizerConfig {
@@ -36,6 +50,10 @@ impl Default for RecognizerConfig {
             fuzz: 1,
             initial_stay_timeout_ms: 0,
             stay_timeout_ms: 0,
+            initial_move_px: 4.0,
+            allow_diagonal: true,
+            disable_in_fullscreen: false,
+            enable_windows_key: false,
         }
     }
 }
@@ -133,9 +151,118 @@ pub fn modifier_mask(modifiers: &[Modifier]) -> u16 {
     modifiers.iter().fold(0, |mask, m| mask | m.bit())
 }
 
-/// WGestures 的 InitialValidMove：应用层默认 4 像素（用户的 plist 没设这个键）。
-/// 指针离开起点超过这个距离才算「起手」。
-pub const INITIAL_MOVE_PX: f64 = 4.0;
+/// 轨迹颜色，RGBA 四个分量各 0..=255。
+pub type Rgba = [u8; 4];
+
+/// 手势名显示在屏幕的什么位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NamePosition {
+    /// 屏幕底部居中
+    BottomCenter,
+    /// 屏幕顶部居中
+    TopCenter,
+    /// 屏幕正中
+    Center,
+    /// 跟随光标
+    Cursor,
+}
+
+/// 显示相关：轨迹开关与颜色、手势名、执行后淡出。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DisplayConfig {
+    /// 右键起手时是否画轨迹
+    pub show_path_right: bool,
+    /// 中键起手时是否画轨迹
+    pub show_path_middle: bool,
+    /// X1 起手时是否画轨迹
+    pub show_path_x1: bool,
+    /// X2 起手时是否画轨迹
+    pub show_path_x2: bool,
+    /// 还没识别出规则时是否继续画轨迹
+    pub show_path_unrecognized: bool,
+    /// 右键轨迹颜色
+    pub path_color_right: Rgba,
+    /// 中键轨迹颜色
+    pub path_color_middle: Rgba,
+    /// X1/X2 轨迹颜色
+    pub path_color_x: Rgba,
+    /// 未识别时的轨迹颜色
+    pub path_color_unrecognized: Rgba,
+    /// 是否显示手势名
+    pub show_gesture_name: bool,
+    /// 手势名显示位置
+    pub gesture_name_position: NamePosition,
+    /// 手势名整体不透明度，0.0..=1.0
+    pub gesture_name_opacity: f64,
+    /// 命中执行后轨迹与手势名淡出，而不是立刻消失
+    pub fade_out: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            show_path_right: false,
+            show_path_middle: false,
+            show_path_x1: false,
+            show_path_x2: false,
+            // WGestures 没识别出规则时也画（用备选颜色），plist 里没有对应开关
+            show_path_unrecognized: true,
+            path_color_right: [47, 91, 255, 255],
+            path_color_middle: [47, 91, 255, 255],
+            path_color_x: [47, 91, 255, 255],
+            path_color_unrecognized: [47, 91, 255, 255],
+            show_gesture_name: true,
+            gesture_name_position: NamePosition::BottomCenter,
+            gesture_name_opacity: 0.85,
+            fade_out: true,
+        }
+    }
+}
+
+impl DisplayConfig {
+    /// 某个起手键在当前识别状态下的轨迹颜色；None 表示不画。
+    pub fn trail(&self, trigger: TriggerKey, recognized: bool) -> Option<Rgba> {
+        let enabled = match trigger {
+            TriggerKey::Right => self.show_path_right,
+            TriggerKey::Middle => self.show_path_middle,
+            TriggerKey::X1 => self.show_path_x1,
+            TriggerKey::X2 => self.show_path_x2,
+        };
+        if !enabled || (!recognized && !self.show_path_unrecognized) {
+            return None;
+        }
+        Some(if recognized {
+            match trigger {
+                TriggerKey::Right => self.path_color_right,
+                TriggerKey::Middle => self.path_color_middle,
+                TriggerKey::X1 | TriggerKey::X2 => self.path_color_x,
+            }
+        } else {
+            self.path_color_unrecognized
+        })
+    }
+}
+
+/// 通用选项：暂停/继续快捷键与开机自动运行。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct GeneralConfig {
+    /// 暂停/继续快捷键，按下顺序即组合键；空表示不设。
+    pub pause_resume_hotkey: Vec<String>,
+    /// 开机自动运行
+    pub auto_start: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            pause_resume_hotkey: vec!["ctrl".into(), "shift".into(), "alt".into(), "w".into()],
+            auto_start: false,
+        }
+    }
+}
 
 /// 按应用匹配：写了的字段都要满足（AND），没写的字段不限；全空等同于全局。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -304,6 +431,8 @@ action = { type = "shell", command = "echo hi" }
             cfg,
             Config {
                 recognizer: RecognizerConfig::default(),
+                display: DisplayConfig::default(),
+                general: GeneralConfig::default(),
                 gestures: vec![],
             }
         );
@@ -520,7 +649,118 @@ action = { type = "keys", sequence = ["ctrl", "t"] }
 
     #[test]
     fn the_initial_move_matches_wgestures_default() {
-        assert_eq!(INITIAL_MOVE_PX, 4.0);
+        assert_eq!(RecognizerConfig::default().initial_move_px, 4.0);
+    }
+
+    #[test]
+    fn display_defaults_follow_the_user_plist_and_decisions() {
+        let display = DisplayConfig::default();
+        // plist 里 GestureViewShowPath = false
+        assert!(!display.show_path_right);
+        assert!(!display.show_path_middle);
+        assert!(!display.show_path_x1);
+        assert!(!display.show_path_x2);
+        // WGestures 没识别出规则时照画不误，用的是备选颜色
+        assert!(display.show_path_unrecognized);
+        // plist 里 GestureViewShowCommandName = true、手势名固定在底部居中并半透明
+        assert!(display.show_gesture_name);
+        assert_eq!(display.gesture_name_position, NamePosition::BottomCenter);
+        assert!(display.gesture_name_opacity > 0.0 && display.gesture_name_opacity < 1.0);
+        // plist 里 GestureViewFadeOut = true
+        assert!(display.fade_out);
+    }
+
+    #[test]
+    fn each_trigger_key_picks_its_own_trail_colour() {
+        let display = DisplayConfig {
+            show_path_right: true,
+            show_path_middle: true,
+            show_path_x1: true,
+            show_path_x2: true,
+            show_path_unrecognized: true,
+            path_color_right: [1, 2, 3, 255],
+            path_color_middle: [4, 5, 6, 255],
+            path_color_x: [7, 8, 9, 255],
+            path_color_unrecognized: [10, 11, 12, 255],
+            ..Default::default()
+        };
+        assert_eq!(display.trail(TriggerKey::Right, true), Some([1, 2, 3, 255]));
+        assert_eq!(display.trail(TriggerKey::Middle, true), Some([4, 5, 6, 255]));
+        // X1 与 X2 共用一个颜色
+        assert_eq!(display.trail(TriggerKey::X1, true), Some([7, 8, 9, 255]));
+        assert_eq!(display.trail(TriggerKey::X2, true), Some([7, 8, 9, 255]));
+        // 没识别出规则时用「未识别」颜色
+        assert_eq!(display.trail(TriggerKey::Right, false), Some([10, 11, 12, 255]));
+    }
+
+    #[test]
+    fn a_switched_off_trigger_key_draws_nothing() {
+        let display = DisplayConfig { show_path_middle: false, show_path_unrecognized: true, ..Default::default() };
+        assert_eq!(display.trail(TriggerKey::Middle, true), None);
+        assert_eq!(display.trail(TriggerKey::Middle, false), None);
+        // 未识别开关关掉时，没识别出规则就不画
+        let display = DisplayConfig {
+            show_path_right: true,
+            show_path_unrecognized: false,
+            ..Default::default()
+        };
+        assert!(display.trail(TriggerKey::Right, true).is_some());
+        assert_eq!(display.trail(TriggerKey::Right, false), None);
+    }
+
+    #[test]
+    fn the_general_defaults_do_not_enable_autostart() {
+        let general = GeneralConfig::default();
+        assert!(!general.auto_start);
+        assert_eq!(general.pause_resume_hotkey, vec!["ctrl", "shift", "alt", "w"]);
+    }
+
+    #[test]
+    fn a_config_without_the_new_sections_still_parses() {
+        // 现有 219 条配置不带新字段：必须能解析，缺的用默认值补
+        let config = Config::from_toml("[[gestures]]\nstroke = [\"N\"]\naction = { type = \"window\", op = \"maximize\" }").unwrap();
+        assert_eq!(config.recognizer.initial_move_px, 4.0);
+        assert!(config.recognizer.allow_diagonal);
+        assert!(!config.recognizer.disable_in_fullscreen);
+        assert!(!config.recognizer.enable_windows_key);
+        assert_eq!(config.display, DisplayConfig::default());
+        assert_eq!(config.general, GeneralConfig::default());
+    }
+
+    #[test]
+    fn the_new_options_parse_from_toml() {
+        let config = Config::from_toml(
+            r#"
+[recognizer]
+initial_move_px = 6.0
+allow_diagonal = false
+disable_in_fullscreen = true
+enable_windows_key = true
+
+[display]
+show_path_right = true
+path_color_right = [255, 150, 64, 128]
+gesture_name_position = "cursor"
+gesture_name_opacity = 0.5
+fade_out = false
+
+[general]
+pause_resume_hotkey = ["ctrl", "alt", "p"]
+auto_start = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.recognizer.initial_move_px, 6.0);
+        assert!(!config.recognizer.allow_diagonal);
+        assert!(config.recognizer.disable_in_fullscreen);
+        assert!(config.recognizer.enable_windows_key);
+        assert!(config.display.show_path_right);
+        assert_eq!(config.display.path_color_right, [255, 150, 64, 128]);
+        assert_eq!(config.display.gesture_name_position, NamePosition::Cursor);
+        assert_eq!(config.display.gesture_name_opacity, 0.5);
+        assert!(!config.display.fade_out);
+        assert_eq!(config.general.pause_resume_hotkey, vec!["ctrl", "alt", "p"]);
+        assert!(config.general.auto_start);
     }
 
     #[test]
@@ -575,6 +815,25 @@ action = { type = "window", op = "close" }
             "fuzz",
             "initial_stay_timeout_ms",
             "stay_timeout_ms",
+            "initial_move_px",
+            "allow_diagonal",
+            "disable_in_fullscreen",
+            "enable_windows_key",
+            "show_path_right",
+            "show_path_middle",
+            "show_path_x1",
+            "show_path_x2",
+            "show_path_unrecognized",
+            "path_color_right",
+            "path_color_middle",
+            "path_color_x",
+            "path_color_unrecognized",
+            "show_gesture_name",
+            "gesture_name_position",
+            "gesture_name_opacity",
+            "fade_out",
+            "pause_resume_hotkey",
+            "auto_start",
             "stroke",
             "modifiers",
             "trigger",

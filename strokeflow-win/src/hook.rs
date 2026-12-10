@@ -1,27 +1,34 @@
-//! 低层鼠标钩子（WH_MOUSE_LL）。
+//! 低层鼠标钩子（WH_MOUSE_LL）与键盘钩子（WH_KEYBOARD_LL）。
 //!
 //! 回调里只做三件事：判断是否在手势中、把事件放进通道、决定吞不吞；
 //! 识别、绘制和动作执行都在别的线程。
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gesture_core::config::{modifier_mask, Modifier, TriggerKey, INITIAL_MOVE_PX};
+use gesture_core::config::{modifier_mask, Modifier, TriggerKey};
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WindowFromPoint, HC_ACTION, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WindowFromPoint, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
+
+use crate::keys;
+use crate::window_info;
 
 /// 放行点击时注入的事件带上这个标记，钩子据此不把它当成新手势。
 /// 实测注入事件的 dwExtraInfo 到钩子里只剩低 32 位，所以标记取 32 位值、也只比低 32 位。
@@ -31,17 +38,6 @@ pub const REPLAY_MARK: u32 = 0x5354_4F4B;
 const WHEEL_MODIFIER_INTERVAL: Duration = Duration::from_millis(100);
 /// 手势结束后这段时间内的滚轮仍然吞掉，免得被目标窗口解释成别的功能（WGestures 用 300 ms）。
 const WHEEL_AFTER_MODIFIER: Duration = Duration::from_millis(300);
-/// 接管期间放行给目标窗口的修饰键位掩码：这些事件不拦也不上报。
-static PASSED_THROUGH: AtomicU16 = AtomicU16::new(0);
-
-/// 设置接管期间要放行的修饰键（WGestures 的 filteredModifiers）；传空表示全部拦下。
-pub fn set_passed_through(modifiers: &[Modifier]) {
-    PASSED_THROUGH.store(modifier_mask(modifiers), Ordering::Relaxed);
-}
-
-fn passed_through(modifier: Modifier) -> bool {
-    PASSED_THROUGH.load(Ordering::Relaxed) & modifier.bit() != 0
-}
 
 pub enum InputEvent {
     Down {
@@ -56,6 +52,22 @@ pub enum InputEvent {
     Up { point: Point },
     /// 起手前静止超时：这次按下还原成普通拖拽
     BeginDrag { trigger: TriggerKey },
+}
+
+/// 钩子需要的配置。
+pub struct HookConfig {
+    /// 要捕获的起手键
+    pub triggers: Vec<TriggerKey>,
+    /// 起手前静止这么久再移动就还原成拖拽；0 表示关闭
+    pub stay_timeout_ms: u64,
+    /// 起始移动距离：指针离开起点超过它才算移动
+    pub initial_move_px: f64,
+    /// 全屏时自动禁用手势
+    pub disable_in_fullscreen: bool,
+    /// 启用 Windows 键触发（等价于右键）
+    pub enable_windows_key: bool,
+    /// 暂停/继续快捷键；空表示不设
+    pub pause_resume_hotkey: Vec<String>,
 }
 
 struct Capture {
@@ -74,7 +86,17 @@ struct State {
     events: Sender<InputEvent>,
     triggers: Vec<TriggerKey>,
     stay_timeout: Duration,
+    initial_move_px: f64,
+    disable_in_fullscreen: bool,
+    enable_windows_key: bool,
+    /// 暂停/继续快捷键的键码，最后一个是主键
+    hotkey: Vec<u16>,
+    /// 快捷键主键已经按下并切换过：按住不放的重复按键不再反复切换
+    hotkey_down: bool,
     capture: Option<Capture>,
+    /// Windows 键按下了、还没松：期间的移动当作右键手势
+    virtual_gesturing: bool,
+    last_point: Point,
     last_modifier: Option<Instant>,
     last_wheel_modifier: Option<Instant>,
 }
@@ -84,30 +106,53 @@ thread_local! {
 }
 
 static HOOK: AtomicUsize = AtomicUsize::new(0);
+static KEYBOARD_HOOK: AtomicUsize = AtomicUsize::new(0);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// 接管期间放行给目标窗口的修饰键位掩码：这些事件不拦也不上报。
+static PASSED_THROUGH: AtomicU16 = AtomicU16::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_NANOS: AtomicU64 = AtomicU64::new(0);
 static MAX_NANOS: AtomicU64 = AtomicU64::new(0);
 static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// 装钩子并跑消息循环：低层钩子由装它的线程接收，那个线程必须取消息。
-pub fn spawn(events: Sender<InputEvent>, triggers: Vec<TriggerKey>, stay_timeout_ms: u64) {
+pub fn spawn(events: Sender<InputEvent>, config: HookConfig) {
     std::thread::Builder::new()
         .name("strokeflow-hook".into())
         .spawn(move || unsafe {
+            let hotkey: Vec<u16> = config
+                .pause_resume_hotkey
+                .iter()
+                .filter_map(|name| keys::virtual_key(name))
+                .collect();
+            let need_keyboard = !hotkey.is_empty() || config.enable_windows_key;
             STATE.with(|state| {
                 *state.borrow_mut() = Some(State {
                     events,
-                    triggers,
-                    stay_timeout: Duration::from_millis(stay_timeout_ms),
+                    triggers: config.triggers,
+                    stay_timeout: Duration::from_millis(config.stay_timeout_ms),
+                    initial_move_px: config.initial_move_px,
+                    disable_in_fullscreen: config.disable_in_fullscreen,
+                    enable_windows_key: config.enable_windows_key,
+                    hotkey,
+                    hotkey_down: false,
                     capture: None,
+                    virtual_gesturing: false,
+                    last_point: Point { x: 0.0, y: 0.0 },
                     last_modifier: None,
                     last_wheel_modifier: None,
                 })
             });
             let module = GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败");
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(HINSTANCE(module.0)), 0)
+            let instance = HINSTANCE(module.0);
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0)
                 .expect("安装鼠标钩子失败");
             HOOK.store(hook.0 as usize, Ordering::SeqCst);
+            if need_keyboard {
+                let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0)
+                    .expect("安装键盘钩子失败");
+                KEYBOARD_HOOK.store(keyboard.0 as usize, Ordering::SeqCst);
+            }
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {}
             uninstall();
@@ -116,10 +161,12 @@ pub fn spawn(events: Sender<InputEvent>, triggers: Vec<TriggerKey>, stay_timeout
 }
 
 pub fn uninstall() {
-    let raw = HOOK.swap(0, Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut c_void));
+    for slot in [&HOOK, &KEYBOARD_HOOK] {
+        let raw = slot.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = UnhookWindowsHookEx(HHOOK(raw as *mut c_void));
+            }
         }
     }
 }
@@ -136,6 +183,15 @@ pub fn print_stats() {
     eprintln!("strokeflow: 钩子回调 {count} 次，最长 {max:.3} ms，平均 {average:.4} ms，超过 1 ms 的 {over} 次");
 }
 
+/// 设置接管期间要放行的修饰键（WGestures 的 filteredModifiers）；传空表示全部拦下。
+pub fn set_passed_through(modifiers: &[Modifier]) {
+    PASSED_THROUGH.store(modifier_mask(modifiers), Ordering::Relaxed);
+}
+
+fn passed_through(modifier: Modifier) -> bool {
+    PASSED_THROUGH.load(Ordering::Relaxed) & modifier.bit() != 0
+}
+
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let started = Instant::now();
     let mut swallow = false;
@@ -143,18 +199,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let point = Point { x: info.pt.x as f64, y: info.pt.y as f64 };
         STATE.with(|state| {
-            let mut state = state.borrow_mut();
+            let Ok(mut state) = state.try_borrow_mut() else { return };
             let Some(state) = state.as_mut() else { return };
             swallow = handle(state, wparam.0 as u32, info, point);
         });
     }
-    let elapsed = started.elapsed().as_nanos() as u64;
-    CALLBACKS.fetch_add(1, Ordering::Relaxed);
-    TOTAL_NANOS.fetch_add(elapsed, Ordering::Relaxed);
-    MAX_NANOS.fetch_max(elapsed, Ordering::Relaxed);
-    if elapsed > 1_000_000 {
-        OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
-    }
+    record(started);
     if swallow {
         LRESULT(1)
     } else {
@@ -162,10 +212,54 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code != HC_ACTION as i32 {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    // 自己注入的按键一律放行。注意：注入时钩子会同步重入，这时 dwExtraInfo 会被系统改写、
+    // 标记认不出来，所以重入那一路靠下面 try_borrow_mut 失败时放行。
+    if info.dwExtraInfo as u32 == REPLAY_MARK {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    let started = Instant::now();
+    let message = wparam.0 as u32;
+    let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    let up = message == WM_KEYUP || message == WM_SYSKEYUP;
+    let key = VIRTUAL_KEY(info.vkCode as u16);
+    let mut swallow = false;
+    STATE.with(|state| {
+        // 注入按键会让钩子同步重入，这时状态还借在手里：直接放行
+        let Ok(mut state) = state.try_borrow_mut() else { return };
+        let Some(state) = state.as_mut() else { return };
+        swallow = handle_key(state, key, down, up);
+    });
+    record(started);
+    if swallow {
+        LRESULT(1)
+    } else {
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+fn record(started: Instant) {
+    let elapsed = started.elapsed().as_nanos() as u64;
+    CALLBACKS.fetch_add(1, Ordering::Relaxed);
+    TOTAL_NANOS.fetch_add(elapsed, Ordering::Relaxed);
+    MAX_NANOS.fetch_max(elapsed, Ordering::Relaxed);
+    if elapsed > 1_000_000 {
+        OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// 处理一个鼠标事件，返回是否吞掉它。
 unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: Point) -> bool {
     // 自己注入的事件一律放行
     if info.dwExtraInfo as u32 == REPLAY_MARK {
+        return false;
+    }
+    state.last_point = point;
+    if PAUSED.load(Ordering::Relaxed) {
         return false;
     }
     let now = Instant::now();
@@ -179,22 +273,7 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
             if !state.triggers.contains(&button) {
                 return false;
             }
-            let window = target_window(info.pt);
-            let _ = state.events.send(InputEvent::Down {
-                point,
-                trigger: button,
-                modifiers: held_modifiers(),
-                window,
-            });
-            state.capture = Some(Capture {
-                trigger: button,
-                start: point,
-                started: false,
-                timed_out: false,
-                last_move: now,
-                dragging: false,
-            });
-            true
+            start_capture(state, button, point, info.pt, false)
         }
         WM_LBUTTONDOWN => {
             if state.capture.is_some() {
@@ -239,6 +318,12 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
             true
         }
         WM_MOUSEMOVE => {
+            if state.capture.is_none() {
+                // Windows 键触发：按下 Win 后的移动等价于右键起手
+                if !state.virtual_gesturing || !start_capture(state, TriggerKey::Right, point, info.pt, true) {
+                    return false;
+                }
+            }
             let Some(capture) = state.capture.as_mut() else { return false };
             if capture.dragging {
                 return false;
@@ -251,10 +336,10 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
                         capture.last_move = now;
                     }
                 }
-                if !leaves_start(capture.start, point) {
+                if !leaves_start(state.initial_move_px, capture.start, point) {
                     return false;
                 }
-                if begins_drag(capture.timed_out, capture.start, point) {
+                if begins_drag(capture.timed_out, state.initial_move_px, capture.start, point) {
                     capture.dragging = true;
                     let _ = state.events.send(InputEvent::BeginDrag { trigger: capture.trigger });
                     return false;
@@ -266,6 +351,116 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
         }
         _ => false,
     }
+}
+
+/// 起手：通过全屏禁用检查后发 Down 并建立捕获，返回是否吞掉这次按下。
+/// `virtual_gesture` 是 Windows 键触发的手势：Win 本身不算修饰键，否则规则都对不上。
+unsafe fn start_capture(
+    state: &mut State,
+    trigger: TriggerKey,
+    point: Point,
+    raw: POINT,
+    virtual_gesture: bool,
+) -> bool {
+    if state.disable_in_fullscreen && window_info::is_fullscreen() {
+        return false;
+    }
+    let window = target_window(raw);
+    let mut modifiers = held_modifiers();
+    if virtual_gesture {
+        modifiers.retain(|modifier| *modifier != Modifier::Meta);
+    }
+    let _ = state.events.send(InputEvent::Down { point, trigger, modifiers, window });
+    state.capture = Some(Capture {
+        trigger,
+        start: point,
+        started: false,
+        timed_out: false,
+        last_move: Instant::now(),
+        dragging: false,
+    });
+    true
+}
+
+/// 处理一个键盘事件，返回是否吞掉它：暂停/继续快捷键与 Windows 键触发。
+unsafe fn handle_key(state: &mut State, key: VIRTUAL_KEY, down: bool, up: bool) -> bool {
+    if let Some(&main) = state.hotkey.last() {
+        if key.0 == main {
+            if up {
+                // 切换过的那次按下，抬起也吞掉，免得目标窗口收到半截按键
+                return std::mem::take(&mut state.hotkey_down);
+            }
+            let modifiers = &state.hotkey[..state.hotkey.len() - 1];
+            if down && !state.hotkey_down && modifiers.iter().all(|code| is_down(VIRTUAL_KEY(*code))) {
+                state.hotkey_down = true;
+                let paused = !PAUSED.load(Ordering::Relaxed);
+                PAUSED.store(paused, Ordering::Relaxed);
+                eprintln!("strokeflow: {}", if paused { "已暂停手势" } else { "已继续手势" });
+                if paused {
+                    // 暂停时把进行中的手势收尾
+                    if state.capture.is_some() {
+                        let _ = state.events.send(InputEvent::Up { point: state.last_point });
+                        state.capture = None;
+                    }
+                    state.virtual_gesturing = false;
+                }
+                return true;
+            }
+        }
+    }
+    if PAUSED.load(Ordering::Relaxed) || !state.enable_windows_key {
+        return false;
+    }
+    let is_win = key == VK_LWIN || key == VK_RWIN;
+    if is_win {
+        if down {
+            if state.capture.is_none() && !state.virtual_gesturing {
+                state.virtual_gesturing = true;
+                return true;
+            }
+            return false;
+        }
+        if up && state.virtual_gesturing {
+            state.virtual_gesturing = false;
+            if state.capture.is_some() {
+                let _ = state.events.send(InputEvent::Up { point: state.last_point });
+                state.capture = None;
+            } else {
+                // 只是按了一下 Win：补发一次 Win，功能照常
+                inject_key(VK_LWIN.0, false);
+                inject_key(VK_LWIN.0, true);
+            }
+            return true;
+        }
+        return false;
+    }
+    if state.virtual_gesturing && down {
+        // 手势期间按了别的键：当作 Win+该键
+        state.virtual_gesturing = false;
+        inject_key(VK_LWIN.0, false);
+        inject_key(key.0, false);
+        inject_key(key.0, true);
+        inject_key(VK_LWIN.0, true);
+        return true;
+    }
+    false
+}
+
+/// 注入一次按键；带上标记，钩子不会把它当成真的按键。
+unsafe fn inject_key(code: u16, release: bool) {
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(code),
+                wScan: 0,
+                dwFlags: if release { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                time: 0,
+                dwExtraInfo: REPLAY_MARK as usize,
+            },
+        },
+    };
+    SendInput(&[input], size_of::<INPUT>() as i32);
 }
 
 /// 上报一次修饰键事件；返回是否拦下它（放行给目标窗口的不拦也不上报）。
@@ -307,13 +502,13 @@ fn modifier_of(button: TriggerKey) -> Modifier {
 }
 
 /// 指针是否已经离开起点足够远。
-fn leaves_start(start: Point, point: Point) -> bool {
-    (point.x - start.x).hypot(point.y - start.y) > INITIAL_MOVE_PX
+fn leaves_start(initial_move_px: f64, start: Point, point: Point) -> bool {
+    (point.x - start.x).hypot(point.y - start.y) > initial_move_px
 }
 
 /// 起手前静止超时后又移动：这次按下应当还原成普通拖拽。
-fn begins_drag(timed_out: bool, start: Point, point: Point) -> bool {
-    timed_out && leaves_start(start, point)
+fn begins_drag(timed_out: bool, initial_move_px: f64, start: Point, point: Point) -> bool {
+    timed_out && leaves_start(initial_move_px, start, point)
 }
 
 /// 起手时的目标窗口：优先指针下的窗口，取不到就用前台窗口。
@@ -355,18 +550,20 @@ mod tests {
 
     #[test]
     fn a_pointer_still_near_the_start_is_not_a_move() {
-        assert!(!leaves_start(at(100.0, 100.0), at(103.0, 102.0)));
-        assert!(leaves_start(at(100.0, 100.0), at(110.0, 100.0)));
+        assert!(!leaves_start(4.0, at(100.0, 100.0), at(103.0, 102.0)));
+        assert!(leaves_start(4.0, at(100.0, 100.0), at(110.0, 100.0)));
+        // 起始移动距离可配
+        assert!(!leaves_start(20.0, at(100.0, 100.0), at(110.0, 100.0)));
     }
 
     #[test]
     fn a_drag_only_begins_after_a_stay_timeout() {
         // 没超时：正常起手做手势
-        assert!(!begins_drag(false, at(100.0, 100.0), at(200.0, 100.0)));
+        assert!(!begins_drag(false, 4.0, at(100.0, 100.0), at(200.0, 100.0)));
         // 超时了但还没离开起点：继续等
-        assert!(!begins_drag(true, at(100.0, 100.0), at(102.0, 100.0)));
+        assert!(!begins_drag(true, 4.0, at(100.0, 100.0), at(102.0, 100.0)));
         // 超时后又移动：还原成普通拖拽
-        assert!(begins_drag(true, at(100.0, 100.0), at(200.0, 100.0)));
+        assert!(begins_drag(true, 4.0, at(100.0, 100.0), at(200.0, 100.0)));
     }
 
     #[test]

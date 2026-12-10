@@ -8,15 +8,16 @@ use std::ptr;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use gesture_core::config::{DisplayConfig, NamePosition, Rgba};
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC, GetMonitorInfoW,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -31,9 +32,12 @@ use crate::wide;
 pub enum DrawCmd {
     Begin(Point),
     Point(Point),
+    /// 轨迹颜色；None 表示不画。识别状态变了引擎会重发
+    Color(Option<Rgba>),
     /// 识别出的手势名；None 或空串表示收起来
     Label(Option<String>),
-    End,
+    /// 手势结束；fade 表示命中执行后淡出
+    End { fade: bool },
 }
 
 /// 轨迹线半宽与抗锯齿带宽（像素）。
@@ -43,8 +47,6 @@ const ANTIALIAS: f64 = 1.0;
 const PADDING: i32 = 6;
 /// 重新分配位图时多留的余量，减少重建次数。
 const SLACK: i32 = 128;
-/// 轨迹颜色 #2f5bff。
-const COLOR: (u32, u32, u32) = (47, 91, 255);
 
 /// 手势名提示：字号、底框与留白。
 const HINT_WIDTH: i32 = 640;
@@ -54,26 +56,33 @@ const HINT_PADDING: i32 = 12;
 /// 提示框相对光标的位置：右上角，避开轨迹。
 const HINT_OFFSET_X: i32 = 22;
 const HINT_OFFSET_Y: i32 = 14;
+/// 提示框离屏幕上下边缘的留白。
+const HINT_MARGIN: i32 = 16;
 /// 底框颜色与不透明度。
 const HINT_BOX: (u32, u32, u32) = (24, 24, 28);
 const HINT_BOX_ALPHA: u32 = 215;
 /// 松手后提示再留多久。
 const HINT_LINGER: Duration = Duration::from_millis(900);
+/// 淡出要多久。
+const FADE: Duration = Duration::from_millis(250);
 
-pub fn spawn(commands: Receiver<DrawCmd>) {
+pub fn spawn(commands: Receiver<DrawCmd>, display: DisplayConfig) {
     std::thread::Builder::new()
         .name("strokeflow-overlay".into())
-        .spawn(move || unsafe { run(commands) })
+        .spawn(move || unsafe { run(commands, display) })
         .expect("启动覆盖层线程失败");
 }
 
-unsafe fn run(commands: Receiver<DrawCmd>) {
+unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
     let trail_window = create_window();
-    let hint = Hint::new(create_window());
+    let mut hint = Hint::new(create_window(), &display);
     let mut layer: Option<Layer> = None;
     let mut trail: Vec<(i32, i32)> = Vec::new();
+    let mut color: Option<Rgba> = None;
     let mut cursor = (0, 0);
-    let mut hint_until: Option<Instant> = None;
+    let mut trail_fade: Option<Instant> = None;
+    let mut hint_until: Option<(Instant, bool)> = None;
+    let mut hint_fade: Option<Instant> = None;
     loop {
         match commands.recv_timeout(Duration::from_millis(50)) {
             Ok(DrawCmd::Begin(point)) => {
@@ -81,53 +90,124 @@ unsafe fn run(commands: Receiver<DrawCmd>) {
                 cursor = (point.x as i32, point.y as i32);
                 trail.push(cursor);
                 layer = None;
+                trail_fade = None;
                 hint_until = None;
+                hint_fade = None;
+                let _ = ShowWindow(trail_window, SW_HIDE);
                 hint.show(None, cursor);
             }
             Ok(DrawCmd::Point(point)) => {
                 let current = (point.x as i32, point.y as i32);
                 cursor = current;
-                let Some(&previous) = trail.last() else { continue };
-                trail.push(current);
-                let bounds = bounds(&trail);
-                // 位图装不下新的包围盒就重建并整条重画，否则只画新增的一段
-                let updated = match layer.take() {
-                    Some(mut existing) if existing.covers(bounds) => {
-                        existing.draw_segment(previous, current);
-                        existing
+                if let Some(&previous) = trail.last() {
+                    trail.push(current);
+                    if let Some(color) = color {
+                        let bounds = bounds(&trail);
+                        // 位图装不下新的包围盒就重建并整条重画，否则只画新增的一段
+                        let updated = match layer.take() {
+                            Some(mut existing) if existing.covers(bounds) => {
+                                existing.draw_segment(previous, current);
+                                existing
+                            }
+                            _ => {
+                                let mut fresh = Layer::new(trail_window, bounds, color);
+                                let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
+                                fresh.draw_all(&trail);
+                                fresh
+                            }
+                        };
+                        updated.present(255);
+                        layer = Some(updated);
                     }
-                    _ => {
-                        let mut fresh = Layer::new(trail_window, bounds);
-                        let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
-                        fresh.draw_all(&trail);
-                        fresh
+                }
+            }
+            Ok(DrawCmd::Color(next)) => {
+                if next != color {
+                    color = next;
+                    // 颜色变了：整条重画；不画了就收起来
+                    layer = None;
+                    match color {
+                        Some(color) if trail.len() > 1 => {
+                            let mut fresh = Layer::new(trail_window, bounds(&trail), color);
+                            let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
+                            fresh.draw_all(&trail);
+                            fresh.present(255);
+                            layer = Some(fresh);
+                        }
+                        _ => {
+                            let _ = ShowWindow(trail_window, SW_HIDE);
+                        }
                     }
-                };
-                updated.present();
-                layer = Some(updated);
+                }
             }
             Ok(DrawCmd::Label(name)) => {
                 hint.show(name.as_deref(), cursor);
                 hint_until = None;
+                hint_fade = None;
             }
-            Ok(DrawCmd::End) => {
-                layer = None;
+            Ok(DrawCmd::End { fade }) => {
                 trail.clear();
-                let _ = ShowWindow(trail_window, SW_HIDE);
-                // 提示不跟着轨迹一起消失，留一会儿让人看清
-                hint_until = Some(Instant::now() + HINT_LINGER);
+                if fade {
+                    // 命中执行：轨迹淡出，提示留够了再淡出
+                    trail_fade = layer.as_ref().map(|_| Instant::now());
+                    hint_until = Some((Instant::now() + HINT_LINGER, true));
+                } else {
+                    layer = None;
+                    trail_fade = None;
+                    hint_until = None;
+                    hint_fade = None;
+                    let _ = ShowWindow(trail_window, SW_HIDE);
+                    hint.show(None, cursor);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if let Some(deadline) = hint_until {
-            if Instant::now() >= deadline {
-                hint.show(None, cursor);
+        let now = Instant::now();
+        if let Some(start) = trail_fade {
+            match fade_alpha(start, now) {
+                Some(alpha) => {
+                    if let Some(layer) = layer.as_ref() {
+                        layer.present(alpha);
+                    }
+                }
+                None => {
+                    layer = None;
+                    trail_fade = None;
+                    let _ = ShowWindow(trail_window, SW_HIDE);
+                }
+            }
+        }
+        if let Some((deadline, fade)) = hint_until {
+            if now >= deadline {
                 hint_until = None;
+                if fade {
+                    hint_fade = Some(now);
+                } else {
+                    hint.show(None, cursor);
+                }
+            }
+        }
+        if let Some(start) = hint_fade {
+            match fade_alpha(start, now) {
+                Some(alpha) => hint.present(alpha),
+                None => {
+                    hint_fade = None;
+                    hint.show(None, cursor);
+                }
             }
         }
         drain_messages();
     }
+}
+
+/// 淡出这一帧的不透明度；淡完了返回 None。
+fn fade_alpha(start: Instant, now: Instant) -> Option<u8> {
+    let elapsed = now.saturating_duration_since(start);
+    if elapsed >= FADE {
+        return None;
+    }
+    Some((255.0 * (1.0 - elapsed.as_secs_f64() / FADE.as_secs_f64())) as u8)
 }
 
 fn bounds(trail: &[(i32, i32)]) -> (i32, i32, i32, i32) {
@@ -194,15 +274,16 @@ struct Layer {
     top: i32,
     width: i32,
     height: i32,
+    color: Rgba,
 }
 
 impl Layer {
-    unsafe fn new(hwnd: HWND, (left, top, right, bottom): (i32, i32, i32, i32)) -> Self {
+    unsafe fn new(hwnd: HWND, (left, top, right, bottom): (i32, i32, i32, i32), color: Rgba) -> Self {
         let width = right - left + SLACK;
         let height = bottom - top + SLACK;
         let (dc, bitmap, bits) = create_bitmap(width, height);
         let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
-        Self { hwnd, dc, bitmap, previous, bits, left, top, width, height }
+        Self { hwnd, dc, bitmap, previous, bits, left, top, width, height, color }
     }
 
     fn covers(&self, (left, top, right, bottom): (i32, i32, i32, i32)) -> bool {
@@ -235,13 +316,13 @@ impl Layer {
                 let index = ((y - self.top) * self.width + (x - self.left)) as usize;
                 let pixel = self.bits.add(index);
                 let alpha = ((*pixel >> 24) & 0xff).max((coverage * 255.0) as u32);
-                *pixel = premultiplied(alpha);
+                *pixel = premultiplied(alpha, self.color);
             }
         }
     }
 
-    unsafe fn present(&self) {
-        present(self.hwnd, self.dc, (self.left, self.top), (self.width, self.height));
+    unsafe fn present(&self, alpha: u8) {
+        present(self.hwnd, self.dc, (self.left, self.top), (self.width, self.height), alpha);
     }
 }
 
@@ -255,7 +336,7 @@ impl Drop for Layer {
     }
 }
 
-/// 手势名提示：单独的分层窗口，白字加深色底框，放在光标右上角避开轨迹。
+/// 手势名提示：单独的分层窗口，白字加深色底框，位置与不透明度按配置。
 /// GDI 只会往 32 位位图里写 RGB、不写 alpha，所以用两个颜色通道分别标记文字和底框，
 /// 画完再按通道亮度补上 alpha 并预乘。
 struct Hint {
@@ -265,10 +346,17 @@ struct Hint {
     previous: HGDIOBJ,
     font: HFONT,
     bits: *mut u32,
+    /// 配置：是否显示、放在哪、整体不透明度
+    enabled: bool,
+    position: NamePosition,
+    opacity: u8,
+    /// 上次画的位置，淡出时原样重贴
+    at: (i32, i32),
+    visible: bool,
 }
 
 impl Hint {
-    unsafe fn new(hwnd: HWND) -> Self {
+    unsafe fn new(hwnd: HWND, display: &DisplayConfig) -> Self {
         let (dc, bitmap, bits) = create_bitmap(HINT_WIDTH, HINT_HEIGHT);
         let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
         let face = wide("Microsoft YaHei");
@@ -288,12 +376,25 @@ impl Hint {
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(face.as_ptr()),
         );
-        Self { hwnd, dc, bitmap, previous, font, bits }
+        Self {
+            hwnd,
+            dc,
+            bitmap,
+            previous,
+            font,
+            bits,
+            enabled: display.show_gesture_name,
+            position: display.gesture_name_position,
+            opacity: (display.gesture_name_opacity.clamp(0.0, 1.0) * 255.0) as u8,
+            at: (0, 0),
+            visible: false,
+        }
     }
 
-    /// 显示或收起手势名；文字画在光标右上角的深色底框里。
-    unsafe fn show(&self, text: Option<&str>, at: (i32, i32)) {
-        let Some(text) = text.filter(|text| !text.is_empty()) else {
+    /// 显示或收起手势名；文字画在深色底框里。
+    unsafe fn show(&mut self, text: Option<&str>, cursor: (i32, i32)) {
+        let Some(text) = text.filter(|text| !text.is_empty()).filter(|_| self.enabled) else {
+            self.visible = false;
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             return;
         };
@@ -341,15 +442,10 @@ impl Hint {
                 0
             };
         }
-        // 放在光标右上角；顶部放不下就改放光标下方
-        let left = at.0 + HINT_OFFSET_X;
-        let top = if at.1 - box_height - HINT_OFFSET_Y >= 0 {
-            at.1 - box_height - HINT_OFFSET_Y
-        } else {
-            at.1 + HINT_OFFSET_Y
-        };
+        self.at = self.place(cursor, (box_width, box_height));
+        self.visible = true;
         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-        present(self.hwnd, self.dc, (left, top), (HINT_WIDTH, HINT_HEIGHT));
+        self.present(255);
         // 压在轨迹之上
         let _ = SetWindowPos(
             self.hwnd,
@@ -360,6 +456,39 @@ impl Hint {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+
+    /// 按配置决定提示框放哪；屏幕取光标所在的显示器。
+    unsafe fn place(&self, cursor: (i32, i32), size: (i32, i32)) -> (i32, i32) {
+        let near_cursor = (cursor.0 + HINT_OFFSET_X, cursor.1 + HINT_OFFSET_Y);
+        if self.position == NamePosition::Cursor {
+            // 光标右上角；顶部放不下就改放光标下方
+            let top = if cursor.1 - size.1 - HINT_OFFSET_Y >= 0 {
+                cursor.1 - size.1 - HINT_OFFSET_Y
+            } else {
+                cursor.1 + HINT_OFFSET_Y
+            };
+            return (cursor.0 + HINT_OFFSET_X, top);
+        }
+        let Some((left, top, right, bottom)) = work_area(cursor) else {
+            return near_cursor;
+        };
+        let x = left + (right - left - size.0) / 2;
+        let y = match self.position {
+            NamePosition::TopCenter => top + HINT_MARGIN,
+            NamePosition::BottomCenter => bottom - size.1 - HINT_MARGIN,
+            _ => top + (bottom - top - size.1) / 2,
+        };
+        (x, y)
+    }
+
+    /// 按给定不透明度重贴当前画面；没显示时什么都不做。
+    unsafe fn present(&self, alpha: u8) {
+        if !self.visible {
+            return;
+        }
+        let alpha = (alpha as u32 * self.opacity as u32 / 255) as u8;
+        present(self.hwnd, self.dc, self.at, (HINT_WIDTH, HINT_HEIGHT), alpha);
     }
 }
 
@@ -372,6 +501,19 @@ impl Drop for Hint {
             let _ = DeleteDC(self.dc);
         }
     }
+}
+
+/// 光标所在显示器的工作区（不含任务栏）；取不到返回 None。
+unsafe fn work_area(cursor: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let monitor = MonitorFromPoint(POINT { x: cursor.0, y: cursor.1 }, MONITOR_DEFAULTTONEAREST);
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return None;
+    }
+    Some((info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom))
 }
 
 /// 建一块自上而下的 32 位位图和它的内存 DC，返回（DC、位图、像素指针）。
@@ -393,15 +535,15 @@ unsafe fn create_bitmap(width: i32, height: i32) -> (HDC, HBITMAP, *mut u32) {
     (dc, bitmap, bits as *mut u32)
 }
 
-/// 把位图按预乘 alpha 贴到分层窗口上。
-unsafe fn present(hwnd: HWND, dc: HDC, at: (i32, i32), size: (i32, i32)) {
+/// 把位图按预乘 alpha 贴到分层窗口上；alpha 是整体不透明度。
+unsafe fn present(hwnd: HWND, dc: HDC, at: (i32, i32), size: (i32, i32), alpha: u8) {
     let destination = POINT { x: at.0, y: at.1 };
     let size = SIZE { cx: size.0, cy: size.1 };
     let source = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
-        SourceConstantAlpha: 255,
+        SourceConstantAlpha: alpha,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     UpdateLayeredWindow(
@@ -418,10 +560,13 @@ unsafe fn present(hwnd: HWND, dc: HDC, at: (i32, i32), size: (i32, i32)) {
     .expect("更新分层窗口失败");
 }
 
-/// 预乘 alpha 的 0xAARRGGBB 像素值。
-fn premultiplied(alpha: u32) -> u32 {
-    let (red, green, blue) = COLOR;
-    (alpha << 24) | (red * alpha / 255) << 16 | (green * alpha / 255) << 8 | (blue * alpha / 255)
+/// 预乘 alpha 的 0xAARRGGBB 像素值；颜色自带的透明度也算进去。
+fn premultiplied(coverage: u32, color: Rgba) -> u32 {
+    let alpha = coverage * color[3] as u32 / 255;
+    (alpha << 24)
+        | (color[0] as u32 * alpha / 255) << 16
+        | (color[1] as u32 * alpha / 255) << 8
+        | (color[2] as u32 * alpha / 255)
 }
 
 fn distance_to_segment(point: (f64, f64), from: (i32, i32), to: (i32, i32)) -> f64 {
@@ -442,12 +587,22 @@ mod tests {
 
     #[test]
     fn a_fully_opaque_pixel_is_fully_coloured() {
-        assert_eq!(premultiplied(255), 0xFF2F_5BFF);
+        assert_eq!(premultiplied(255, [47, 91, 255, 255]), 0xFF2F_5BFF);
     }
 
     #[test]
     fn a_transparent_pixel_is_black() {
-        assert_eq!(premultiplied(0), 0);
+        assert_eq!(premultiplied(0, [47, 91, 255, 255]), 0);
+    }
+
+    #[test]
+    fn a_half_transparent_colour_stays_half_transparent() {
+        // 颜色自带 128 的透明度：满覆盖率出来是 128，通道按预乘压低
+        let pixel = premultiplied(255, [13, 255, 240, 128]);
+        assert_eq!((pixel >> 24) & 0xff, 128);
+        assert_eq!((pixel >> 16) & 0xff, 13 * 128 / 255);
+        assert_eq!((pixel >> 8) & 0xff, 255 * 128 / 255);
+        assert_eq!(pixel & 0xff, 240 * 128 / 255);
     }
 
     #[test]
@@ -462,5 +617,13 @@ mod tests {
         assert!(HINT_LINGER >= Duration::from_millis(500));
         // 字号比上一轮的 18 像素大
         assert!(HINT_FONT_PX > 18);
+    }
+
+    #[test]
+    fn a_fade_starts_opaque_and_ends_empty() {
+        let start = Instant::now();
+        assert_eq!(fade_alpha(start, start), Some(255));
+        assert!(fade_alpha(start, start + FADE / 2).unwrap() < 255);
+        assert_eq!(fade_alpha(start, start + FADE), None);
     }
 }

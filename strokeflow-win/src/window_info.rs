@@ -6,14 +6,16 @@ use std::path::PathBuf;
 
 use gesture_core::config::WindowInfo;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, GA_ROOT,
+    GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GA_ROOT,
 };
 
 /// 终端类窗口：往里发 Ctrl+C 会变成中断信号，取选中文字时要绕开。
@@ -52,6 +54,38 @@ pub fn screen_width_at(x: i32, y: i32) -> Option<f64> {
     }
 }
 
+/// 前台窗口是不是铺满它所在的屏幕（真正的全屏）。
+/// 最大化窗口的边框会伸出屏幕，所以按完全重合判断；桌面与开始屏幕类窗口不算。
+pub fn is_fullscreen() -> bool {
+    unsafe {
+        let window = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        if window.0.is_null() || window == GetDesktopWindow() || window == GetShellWindow() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if monitor.0.is_null() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        covers(rect, info.rcMonitor) && !is_shell_class(&class_name(window))
+    }
+}
+
+/// 窗口矩形与屏幕矩形是否完全重合。
+fn covers(window: RECT, screen: RECT) -> bool {
+    (window.left, window.top, window.right, window.bottom)
+        == (screen.left, screen.top, screen.right, screen.bottom)
+}
+
+/// 铺满屏幕也不算全屏的窗口类：桌面、画布、开始屏幕、Metro 应用外壳。
+fn is_shell_class(class: &str) -> bool {
+    matches!(class, "WorkerW" | "CanvasWindow" | "ImmersiveLauncher" | "Windows.UI.Core.CoreWindow")
+}
+
 /// 顶层根窗口：窗口操作要作用在它上面，命中子窗口时往上找。
 pub fn root(window: HWND) -> HWND {
     unsafe {
@@ -70,15 +104,9 @@ pub fn root(window: HWND) -> HWND {
 /// 是不是终端类窗口（经典控制台窗口类，或已知的终端进程）。
 pub fn is_console(window: HWND) -> bool {
     let root = root(window);
-    unsafe {
-        let mut class = [0u16; 64];
-        let length = GetClassNameW(root, &mut class);
-        if length > 0 && String::from_utf16_lossy(&class[..length as usize]) == "ConsoleWindowClass" {
-            return true;
-        }
-    }
-    process_name(root)
-        .is_some_and(|name| CONSOLE_PROCESSES.iter().any(|known| known.eq_ignore_ascii_case(&name)))
+    class_name(root) == "ConsoleWindowClass"
+        || process_name(root)
+            .is_some_and(|name| CONSOLE_PROCESSES.iter().any(|known| known.eq_ignore_ascii_case(&name)))
 }
 
 pub fn process_id(window: HWND) -> Option<u32> {
@@ -114,6 +142,14 @@ fn is_own(window: HWND) -> bool {
     pid == std::process::id()
 }
 
+fn class_name(window: HWND) -> String {
+    unsafe {
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(window, &mut class);
+        String::from_utf16_lossy(&class[..length.max(0) as usize])
+    }
+}
+
 fn title(window: HWND) -> Option<String> {
     unsafe {
         let length = GetWindowTextLengthW(window);
@@ -143,6 +179,24 @@ mod tests {
     fn a_full_path_reduces_to_its_file_name() {
         let path = r"C:\Program Files\App\thing.exe";
         assert_eq!(path.rsplit('\\').next().unwrap(), "thing.exe");
+    }
+
+    #[test]
+    fn only_an_exact_cover_counts_as_fullscreen() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(covers(screen, screen));
+        // 最大化窗口的边框伸出屏幕，不算全屏
+        assert!(!covers(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, screen));
+        // 小一圈也不算
+        assert!(!covers(RECT { left: 0, top: 0, right: 1919, bottom: 1080 }, screen));
+    }
+
+    #[test]
+    fn shell_windows_never_count_as_fullscreen() {
+        for class in ["WorkerW", "CanvasWindow", "ImmersiveLauncher", "Windows.UI.Core.CoreWindow"] {
+            assert!(is_shell_class(class), "{class}");
+        }
+        assert!(!is_shell_class("Chrome_WidgetWin_1"));
     }
 
     #[test]

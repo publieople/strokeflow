@@ -4,9 +4,7 @@
 use std::time::{Duration, Instant};
 
 use gesture_core::action::Action;
-use gesture_core::config::{
-    Config, GestureRule, Modifier, RecognizerConfig, TriggerKey, WindowInfo, INITIAL_MOVE_PX,
-};
+use gesture_core::config::{Config, GestureRule, Modifier, RecognizerConfig, TriggerKey, WindowInfo};
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 
@@ -42,6 +40,8 @@ pub struct Session {
     mouse: Option<Modifier>,
     window: WindowInfo,
     start: Point,
+    /// 起始移动距离：指针离开起点超过它才算起手
+    initial_move_px: f64,
     /// 指针离开过起点
     moved: bool,
     /// 已在修饰键上执行过，之后不再跟踪移动
@@ -64,12 +64,13 @@ impl Session {
         screen_width: Option<f64>,
     ) -> Self {
         let mut session = Self {
-            recognizer: Recognizer::new(recognizer.effective_move(screen_width)),
+            recognizer: Recognizer::new(recognizer.effective_move(screen_width), recognizer.allow_diagonal),
             trigger,
             keyboard,
             mouse: None,
             window,
             start,
+            initial_move_px: recognizer.initial_move_px,
             moved: false,
             frozen: false,
             takeover: None,
@@ -115,7 +116,7 @@ impl Session {
             return;
         }
         self.touch();
-        if !self.moved && (point.x - self.start.x).hypot(point.y - self.start.y) > INITIAL_MOVE_PX {
+        if !self.moved && (point.x - self.start.x).hypot(point.y - self.start.y) > self.initial_move_px {
             self.moved = true;
         }
         if self.recognizer.push(point) {
@@ -172,7 +173,10 @@ impl Session {
         if self.timed_out || self.takeover.is_some() {
             return Outcome::Canceled;
         }
-        self.push(end);
+        // 没起手就松手：终点不喂给识别器，否则整段位移会被当成一段方向，起始移动阈值形同虚设
+        if self.started() {
+            self.push(end);
+        }
         if self.timed_out {
             return Outcome::Canceled;
         }
@@ -232,6 +236,22 @@ mod tests {
         // 手抖不超过 WGestures 的起手阈值（4 像素）仍算原地点击
         session.push(at(102.0, 101.0));
         assert!(matches!(session.finish(at(103.0, 102.0), &config), Outcome::PassThroughClick));
+    }
+
+    #[test]
+    fn a_release_below_the_initial_threshold_stays_a_click() {
+        // 钩子按起始移动阈值挡住了全部移动事件：松手点再远也不能被当成一段方向
+        let mut config = default_config();
+        config.recognizer.initial_move_px = 300.0;
+        let session = Session::new(
+            &config.recognizer,
+            at(500.0, 500.0),
+            TriggerKey::Right,
+            vec![],
+            WindowInfo::default(),
+            None,
+        );
+        assert!(matches!(session.finish(at(260.0, 500.0), &config), Outcome::PassThroughClick));
     }
 
     #[test]

@@ -13,6 +13,8 @@ pub struct Point {
 /// 逐点喂入轨迹，产出方向序列。
 pub struct Recognizer {
     min_segment_px: f64,
+    /// 允许斜线手势；关掉后只判 4 方向
+    allow_diagonal: bool,
     start: Option<Point>,
     anchor: Option<Point>,
     /// 第一段的终点，斜向首段与第二段的夹角判断要用
@@ -23,9 +25,10 @@ pub struct Recognizer {
 }
 
 impl Recognizer {
-    pub fn new(min_segment_px: f64) -> Self {
+    pub fn new(min_segment_px: f64, allow_diagonal: bool) -> Self {
         Self {
             min_segment_px,
+            allow_diagonal,
             start: None,
             anchor: None,
             first_stroke_end: None,
@@ -63,6 +66,14 @@ impl Recognizer {
     /// 一段有效移动的方向：首段判 8 方向；之后只有上一段是斜向才判 8 方向，
     /// 并且两段夹角小于 36° 时并回上一段，否则把首段改判成 4 方向。
     fn classify(&mut self, dx: f64, dy: f64, p: Point) -> Direction {
+        if !self.allow_diagonal {
+            // 关掉斜线手势后只判 4 方向（WGestures 的 Enable8DirGesture = false）
+            if self.dirs.is_empty() {
+                self.last_vector = (dx, dy);
+                self.first_stroke_end = Some(p);
+            }
+            return Direction::from_vector4(dx, dy);
+        }
         match self.dirs.len() {
             0 => {
                 self.last_vector = (dx, dy);
@@ -116,7 +127,7 @@ mod tests {
     use super::*;
 
     fn stroke(points: &[(f64, f64)], min_segment_px: f64) -> Vec<Direction> {
-        let mut r = Recognizer::new(min_segment_px);
+        let mut r = Recognizer::new(min_segment_px, true);
         for &(x, y) in points {
             r.push(Point { x, y });
         }
@@ -192,6 +203,22 @@ mod tests {
         // 方向偏出扇区中心也照样归类，不会像以前那样整段丢掉
         let points = [(0.0, 0.0), (30.0, -100.0), (60.0, -200.0)];
         assert_eq!(stroke(&points, 16.0), vec![Direction::N]);
+    }
+
+    #[test]
+    fn without_diagonals_only_four_directions_come_out() {
+        // 斜向划动在关掉斜线手势后归到最近的正向
+        let mut r = Recognizer::new(16.0, false);
+        for &(x, y) in &[(0.0, 0.0), (100.0, -100.0), (200.0, -200.0)] {
+            r.push(Point { x, y });
+        }
+        assert_eq!(r.directions(), [Direction::N]);
+        // 首段之后同样只判 4 方向
+        let mut r = Recognizer::new(16.0, false);
+        for &(x, y) in &[(0.0, 0.0), (100.0, 0.0), (160.0, 60.0)] {
+            r.push(Point { x, y });
+        }
+        assert_eq!(r.directions(), [Direction::E, Direction::S]);
     }
 
     #[test]

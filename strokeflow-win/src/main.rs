@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod config_file;
 mod engine;
 mod executor;
@@ -28,12 +29,23 @@ fn main() {
     };
     let config = config_file::load_or_create();
     let gestures = config.gestures.len();
+    autostart::sync(config.general.auto_start);
 
     let (input_tx, input_rx) = mpsc::channel();
     let (draw_tx, draw_rx) = mpsc::channel();
-    overlay::spawn(draw_rx);
-    // 只捕获配置里真的用到的起手键，没用到的鼠标键一律不碰
-    hook::spawn(input_tx, config.triggers(), config.recognizer.initial_stay_timeout_ms);
+    overlay::spawn(draw_rx, config.display.clone());
+    hook::spawn(
+        input_tx,
+        hook::HookConfig {
+            // 只捕获配置里真的用到的起手键，没用到的鼠标键一律不碰
+            triggers: config.triggers(),
+            stay_timeout_ms: config.recognizer.initial_stay_timeout_ms,
+            initial_move_px: config.recognizer.initial_move_px,
+            disable_in_fullscreen: config.recognizer.disable_in_fullscreen,
+            enable_windows_key: config.recognizer.enable_windows_key,
+            pause_resume_hotkey: config.general.pause_resume_hotkey.clone(),
+        },
+    );
     engine::spawn(config, input_rx, draw_tx);
 
     eprintln!("strokeflow: 已启动，{gestures} 条手势");

@@ -19,8 +19,8 @@ struct Current {
     target: HWND,
     start: Point,
     last: Point,
-    /// 已经送给覆盖层的手势名，用来避免重复发送
-    label: Option<String>,
+    /// 已经送给覆盖层的（手势名，是否识别出规则），用来避免重复发送
+    shown: Option<(Option<String>, bool)>,
 }
 
 pub fn spawn(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
@@ -44,8 +44,10 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                     window_info::describe(target),
                     window_info::screen_width_at(point.x as i32, point.y as i32),
                 );
-                current = Some(Current { session, target, start: point, last: point, label: None });
+                let mut active = Current { session, target, start: point, last: point, shown: None };
                 let _ = draw.send(DrawCmd::Begin(point));
+                update_label(&mut active, &config, &draw);
+                current = Some(active);
             }
             InputEvent::Modifier { modifier } => {
                 let Some(active) = current.as_mut() else { continue };
@@ -74,10 +76,13 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
             }
             InputEvent::Up { point } => {
                 let Some(active) = current.take() else { continue };
-                let _ = draw.send(DrawCmd::End);
                 let takeover = active.session.takeover().cloned();
                 let trigger = active.session.trigger();
                 let outcome = active.session.finish(point, &config);
+                // 命中执行了才淡出；没命中的一笔直接收掉
+                let executed = takeover.is_some()
+                    || matches!(outcome, Outcome::Action(_) | Outcome::ExecutedOnModifier);
+                let _ = draw.send(DrawCmd::End { fade: config.display.fade_out && executed });
                 if let Some(action) = takeover {
                     executor::takeover_end(&action);
                 }
@@ -94,7 +99,7 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
             InputEvent::BeginDrag { trigger } => {
                 // 起手前静止超时：这次按下还原成普通拖拽
                 current = None;
-                let _ = draw.send(DrawCmd::End);
+                let _ = draw.send(DrawCmd::End { fade: false });
                 hook::set_passed_through(&[]);
                 executor::replay_button_down(trigger);
             }
@@ -102,11 +107,15 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
     }
 }
 
-/// 识别出规则就把手势名送给覆盖层；规则变了才重发。
+/// 识别结果变了就把手势名和轨迹颜色送给覆盖层。
 fn update_label(active: &mut Current, config: &Config, draw: &Sender<DrawCmd>) {
-    let name = active.session.lookup(config).and_then(|rule| rule.name.clone());
-    if name != active.label {
-        active.label = name.clone();
-        let _ = draw.send(DrawCmd::Label(name));
+    let rule = active.session.lookup(config);
+    let name = rule.and_then(|rule| rule.name.clone());
+    let recognized = rule.is_some();
+    if active.shown.as_ref() == Some(&(name.clone(), recognized)) {
+        return;
     }
+    active.shown = Some((name.clone(), recognized));
+    let _ = draw.send(DrawCmd::Label(name));
+    let _ = draw.send(DrawCmd::Color(config.display.trail(active.session.trigger(), recognized)));
 }
