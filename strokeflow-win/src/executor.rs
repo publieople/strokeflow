@@ -19,7 +19,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
     MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
@@ -39,6 +40,8 @@ use crate::window_info;
 const CF_UNICODETEXT: u32 = 13;
 /// 多段按键之间留的间隔，太快有些程序会漏掉中间那段。
 const CHORD_GAP: Duration = Duration::from_millis(12);
+/// 每个按键事件之前的间隔：按下和抬起紧挨着发，Chromium 内核的应用会漏掉。
+const KEY_GAP: Duration = Duration::from_millis(10);
 /// 模拟复制后等剪贴板变化的最长时间。
 const SELECTION_TIMEOUT: Duration = Duration::from_millis(400);
 /// WGestures 的做法：搜索词超过 100 个字符就截断。
@@ -103,8 +106,13 @@ fn send_key(name: &str, release: bool) {
         eprintln!("strokeflow: 认不出的键：{name}");
         return;
     };
-    let inputs = [key_input(code, release)];
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    send_event(key_input(code, release));
+}
+
+/// 一次只发一个按键事件，事件之间留出间隔：按下和抬起紧挨着发，Chromium 内核的应用会漏掉。
+fn send_event(input: INPUT) {
+    std::thread::sleep(KEY_GAP);
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
 }
 
 /// 没命中规则时把这次按键原样放行：在当前位置补发一次按下 + 抬起。
@@ -146,19 +154,39 @@ fn send_chord(sequence: &[String]) {
         eprintln!("strokeflow: 按键序列里有认不出的键：{sequence:?}");
         return;
     };
-    let mut inputs: Vec<INPUT> = codes.iter().map(|code| key_input(*code, false)).collect();
-    inputs.extend(codes.iter().rev().map(|code| key_input(*code, true)));
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    for code in &codes {
+        send_event(key_input(*code, false));
+    }
+    for code in codes.iter().rev() {
+        send_event(key_input(*code, true));
+    }
 }
 
+/// 扩展键（PageUp/PageDown/End/Home/方向键/Delete）：真实键盘先发一个 0xE0 前缀，
+/// MapVirtualKey 对这一批不返回前缀，得自己打上标志。
+fn is_extended(code: u16) -> bool {
+    matches!(code, 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28 | 0x2E)
+}
+
+/// 按键注入带硬件扫描码：Chromium 内核的应用按扫描码生成 KeyboardEvent.code，
+/// 只给虚拟键码时 code 是空串，只认 code 的界面（QQ 这类 Electron 应用）就当没按。
+/// 扫描码回程对不上原虚拟键码的键（数字小键盘）没有可靠扫描码，仍按虚拟键码发。
 fn key_input(code: u16, release: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC_EX) } as u16;
+    let back = unsafe { MapVirtualKeyW(scan as u32, MAPVK_VSC_TO_VK_EX) } as u16;
+    // 通用修饰键回程是左键变体（VK_CONTROL → VK_LCONTROL），与真实键盘一致
+    let usable = scan != 0 && (back == code || matches!(code, 0x10 | 0x11 | 0x12));
+    let mut flags = if release { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+    if usable && (scan & 0xFF00 != 0 || is_extended(code)) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(code),
-                wScan: 0,
-                dwFlags: if release { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                wScan: if usable { scan } else { 0 },
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -391,6 +419,46 @@ fn percent_encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_parts(input: &INPUT) -> (u16, u16, KEYBD_EVENT_FLAGS) {
+        let ki = unsafe { input.Anonymous.ki };
+        (ki.wVk.0, ki.wScan, ki.dwFlags)
+    }
+
+    fn has(flags: KEYBD_EVENT_FLAGS, flag: KEYBD_EVENT_FLAGS) -> bool {
+        flags.0 & flag.0 != 0
+    }
+
+    #[test]
+    fn injected_keys_carry_a_scan_code_so_chromium_apps_see_them() {
+        // 只带虚拟键码时 Chromium 生成的 KeyboardEvent.code 是空串，只认 code 的界面就当没按
+        let (vk, scan, flags) = key_parts(&key_input(0x1B, false));
+        assert_eq!((vk, scan), (0x1B, 0x01));
+        assert!(!has(flags, KEYEVENTF_KEYUP));
+        assert!(!has(flags, KEYEVENTF_EXTENDEDKEY));
+        assert!(has(key_parts(&key_input(0x1B, true)).2, KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn extended_keys_are_flagged() {
+        // 方向键：真实键盘先发 0xE0 前缀，MapVirtualKey 不给前缀，得自己打标志
+        let (vk, scan, flags) = key_parts(&key_input(0x25, false));
+        assert_eq!((vk, scan), (0x25, 0x4B));
+        assert!(has(flags, KEYEVENTF_EXTENDEDKEY));
+    }
+
+    #[test]
+    fn a_key_only_gets_a_scan_code_when_it_maps_back_to_itself() {
+        for code in [0x1B, 0x0D, 0x20, 0x41, 0x11, 0x25, 0x21, 0x2E, 0x60, 0xAF, 0xB3, 0xDB] {
+            let scan = unsafe { MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC_EX) } as u16;
+            let back = unsafe { MapVirtualKeyW(scan as u32, MAPVK_VSC_TO_VK_EX) } as u16;
+            let (vk, sent, _) = key_parts(&key_input(code, false));
+            // 虚拟键码照旧带上，扫描码只在回程对得上时给
+            assert_eq!(vk, code, "0x{code:X}");
+            let usable = scan != 0 && (back == code || matches!(code, 0x10 | 0x11 | 0x12));
+            assert_eq!(sent, if usable { scan } else { 0 }, "0x{code:X}");
+        }
+    }
 
     #[test]
     fn the_query_is_percent_encoded_into_the_template() {
