@@ -60,6 +60,8 @@ fn read(path: &Path) -> Result<Config, String> {
             std::thread::sleep(RETRY);
         }
         match std::fs::read_to_string(path) {
+            // 空文件多半是别的程序刚截断还没写完：解析它会得到一份没有手势的合法配置
+            Ok(text) if text.trim().is_empty() => error = "配置文件是空的".to_string(),
             Ok(text) => match Config::from_toml(&text) {
                 Ok(config) => return Ok(config),
                 Err(reason) => error = format!("配置解析失败（{reason}）"),
@@ -122,6 +124,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&path).unwrap().gestures.len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_empty_or_half_written_file_is_never_handed_out() {
+        let path = temp("half-written");
+        std::fs::write(&path, "").unwrap();
+        assert!(read(&path).is_err(), "空文件");
+        std::fs::write(&path, "  \r\n\t").unwrap();
+        assert!(read(&path).is_err(), "只有空白的文件");
+        // 写到一半：表头没闭合，语法不完整
+        std::fs::write(&path, "[[gestures]]\nstroke = [\"N\"]\naction = { type = \"window\", op = \"maxi").unwrap();
+        assert!(read(&path).is_err(), "半写的文件");
+        // 用户真的把全部手势清空是合法配置，不能因为手势数为 0 就拒绝
+        std::fs::write(&path, "[recognizer]\nmin_segment_px = 24.0\n").unwrap();
+        assert_eq!(read(&path).unwrap().gestures.len(), 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
