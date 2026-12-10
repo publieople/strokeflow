@@ -1,0 +1,33 @@
+# 致谢
+
+strokeflow 以 Apache-2.0 发布（见 [LICENSE](LICENSE)）。
+
+## 参考过的项目
+
+下面这些项目只作为行为与交互上的参考。strokeflow 没有搬用它们的代码或结构，实现都是按行为重新写的。
+
+| 项目 | 许可证 | 参考了什么 |
+| --- | --- | --- |
+| [yingDev/WGestures](https://github.com/yingDev/WGestures) | GPL-2.0 | 手势识别的行为与交互；另外做过一次性的配置转换，把 WGestures 配置转成 strokeflow 配置（转换产物不入库，软件里没有导入 WGestures 配置的功能） |
+| [Ray-lea/Argus](https://github.com/Ray-lea/Argus) | AGPL-3.0 | 窗口拾取交互 |
+| [jimmgreen/pulse](https://github.com/jimmgreen/pulse) | Apache-2.0 | 无边框标题栏的做法 |
+
+许可证取自各项目仓库里的 LICENSE 文件。
+
+## 依赖
+
+直接依赖的版本取自 `Cargo.lock`，许可证取自各 crate 的 `Cargo.toml`。
+
+| crate | 版本 | 许可证 | 用途 |
+| --- | --- | --- | --- |
+| windows | 0.62.2 | MIT OR Apache-2.0 | Win32 API |
+| tauri | 2.13.0 | Apache-2.0 OR MIT | 设置界面 |
+| tauri-build | 2.8.0 | Apache-2.0 OR MIT | 构建期 |
+| serde | 1.0.230 | MIT OR Apache-2.0 | 配置序列化 |
+| embed-resource | 3.0.12 | MIT | 构建期把图标嵌进 exe |
+
+Tauri 运行时还用到 tao 0.38.0（Apache-2.0）与 wry 0.58.2（Apache-2.0 OR MIT）。完整依赖树见 `Cargo.lock`。
+
+## 图标
+
+图标是本项目自己画的矢量图 `icons/strokeflow.svg`，没有用外部素材，也没有模仿其他项目的图标。
