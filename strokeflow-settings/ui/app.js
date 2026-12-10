@@ -423,13 +423,17 @@ async function pickWindow(event) {
   S.picking = true;
   renderPage();
   try {
-    const name = await invoke('pick_window');
-    if (name) {
-      addDisabledApp(name);
+    const picked = await invoke('pick_window');
+    if (picked.reason === 'process') {
+      addDisabledApp(picked.name);
       changed();
-      setStatus(`已把 ${name} 加进名单，保存后生效`, 'ok');
+      setStatus(`已把 ${picked.name} 加进名单，保存后生效`, 'ok');
+    } else if (picked.reason === 'timeout') {
+      setStatus('按住超过 15 秒没有松手，这次拾取已取消', 'warn');
+    } else if (picked.reason === 'own_window') {
+      setStatus('松手的位置是设置窗口自己，没有加进名单', 'warn');
     } else {
-      setStatus('没识别到窗口：松手的位置要在别的程序的窗口上', 'warn');
+      setStatus('松手的位置没有窗口，没有加进名单', 'warn');
     }
   } catch (error) {
     setStatus(String(error), 'err');

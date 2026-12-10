@@ -60,6 +60,13 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// 临时写入路径：config.toml 旁边加一个 .tmp。
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
 /// 读配置。文件不存在就按常驻进程的做法生成一份默认配置；解析失败直接报错，不悄悄换成默认值。
 pub fn load() -> Result<Config, String> {
     let path = config_path()?;
@@ -180,7 +187,14 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), Issue> {
         std::fs::copy(path, backup_path(path))
             .map_err(|error| Issue::general(format!("备份原配置失败（{error}），未写盘")))?;
     }
-    std::fs::write(path, text).map_err(|error| Issue::general(format!("写配置失败（{error}）")))
+    // 先写临时文件再改名：常驻进程盯着 config.toml，直接覆写会先截断，中间那一瞬它会读到空文件
+    let temp = temp_path(path);
+    std::fs::write(&temp, text)
+        .and_then(|()| std::fs::rename(&temp, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            Issue::general(format!("写配置失败（{error}）"))
+        })
 }
 
 /// 用 gesture-core 的识别器把划出来的点列变成方向序列。
@@ -211,13 +225,23 @@ pub fn key_names() -> Vec<String> {
 /// 拾取器最多等这么久：用户按住不放超过这个时间就当取消。
 const PICK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 拾取器的结果：认出了进程、松手在设置窗口自己上、松手处没有窗口，或者按住太久当取消。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Pick {
+    Process { name: String },
+    OwnWindow,
+    NoWindow,
+    Timeout,
+}
+
 /// 拾取器：等左键松开，读光标下的窗口所属进程的可执行文件名。
-/// 只读光标位置与窗口信息，不注入输入、不动任何窗口；松手处是设置窗口自己时返回 None。
-pub fn pick_window() -> Result<Option<String>, String> {
+/// 只读光标位置与窗口信息，不注入输入、不动任何窗口。
+pub fn pick_window() -> Result<Pick, String> {
     let deadline = Instant::now() + PICK_TIMEOUT;
     while is_down(VK_LBUTTON) {
         if Instant::now() >= deadline {
-            return Ok(None);
+            return Ok(Pick::Timeout);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -226,18 +250,21 @@ pub fn pick_window() -> Result<Option<String>, String> {
     Ok(unsafe { process_under(WindowFromPoint(point)) })
 }
 
-/// 窗口所属进程的可执行文件名；自己的窗口返回 None。
-unsafe fn process_under(window: HWND) -> Option<String> {
+/// 光标下窗口所属进程的可执行文件名；自己的窗口与没有窗口分开报，界面上才能给不同的提示。
+unsafe fn process_under(window: HWND) -> Pick {
     if window.0.is_null() {
-        return None;
+        return Pick::NoWindow;
     }
     let root = window_info::root(window);
     let mut pid = 0u32;
     GetWindowThreadProcessId(root, Some(&mut pid));
     if pid == std::process::id() {
-        return None;
+        return Pick::OwnWindow;
     }
-    window_info::process_name(root)
+    match window_info::process_name(root) {
+        Some(name) => Pick::Process { name },
+        None => Pick::NoWindow,
+    }
 }
 
 fn is_down(key: VIRTUAL_KEY) -> bool {
@@ -506,16 +533,23 @@ mod tests {
     #[test]
     fn our_own_window_is_never_picked() {
         let window = hidden_window();
-        assert_eq!(unsafe { process_under(window) }, None);
+        assert_eq!(unsafe { process_under(window) }, Pick::OwnWindow);
         unsafe {
             let _ = DestroyWindow(window);
         }
     }
 
     #[test]
+    fn nothing_under_the_cursor_is_reported_as_no_window() {
+        assert_eq!(unsafe { process_under(HWND(std::ptr::null_mut())) }, Pick::NoWindow);
+    }
+
+    #[test]
     fn another_process_window_resolves_to_its_executable_name() {
         // 外壳窗口属于 explorer：普通进程，读得到进程名
-        let name = unsafe { process_under(GetShellWindow()) }.expect("外壳窗口属于 explorer");
+        let Pick::Process { name } = (unsafe { process_under(GetShellWindow()) }) else {
+            panic!("外壳窗口属于 explorer");
+        };
         assert!(name.to_lowercase().ends_with(".exe"), "{name}");
     }
 
@@ -854,6 +888,24 @@ action = { type = "task_switcher" }
     #[test]
     fn the_backup_sits_next_to_the_config() {
         assert_eq!(backup_path(Path::new("C:/x/config.toml")), PathBuf::from("C:/x/config.toml.bak"));
+    }
+
+    #[test]
+    fn saving_replaces_the_file_at_once_and_leaves_no_temp_file() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "原文件").unwrap();
+        let config = Config::from_toml(BUILT_IN).unwrap();
+        save_to(&path, &config).unwrap();
+        assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap(), config);
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "原文件");
+        assert!(!temp_path(&path).exists());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
