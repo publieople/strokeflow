@@ -23,6 +23,9 @@ pub struct RecognizerConfig {
     pub tolerance_deg: f64,
     /// 模糊匹配允许的方向差异数；0 表示必须完全一致
     pub fuzz: usize,
+    /// 触发键按下后静止这么久再移动，就还原成普通拖拽（毫秒）；0 表示关闭。
+    /// WGestures 的对应选项默认 150，这里默认关闭以免改变已有手势的行为。
+    pub initial_stay_timeout_ms: u64,
 }
 
 impl Default for RecognizerConfig {
@@ -31,23 +34,51 @@ impl Default for RecognizerConfig {
             min_segment_px: 24.0,
             tolerance_deg: 22.5,
             fuzz: 1,
+            initial_stay_timeout_ms: 0,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GestureRule {
-    /// 方向序列
+    /// 方向序列；空序列表示「不移动，只按修饰键」
     pub stroke: Vec<Direction>,
-    /// 触发时必须按住的修饰键；空表示不按修饰键
+    /// 触发时必须成立的修饰键；空表示不按修饰键
     #[serde(default)]
     pub modifiers: Vec<Modifier>,
+    /// 用哪个鼠标键起手；缺省是右键
+    #[serde(default)]
+    pub trigger: TriggerKey,
+    /// 命中后不等松手，修饰键事件一到就执行，并且之后不再跟踪移动（WGestures 的 ExecuteOnModifier）
+    #[serde(default)]
+    pub execute_on_modifier: bool,
+    /// 手势名，识别出来时显示在屏幕上
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// 只在这些窗口里生效；缺省表示全局
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppRule>,
     pub action: Action,
 }
 
+/// 起手用的鼠标键，与 WGestures 的 GestureTriggerButton 对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKey {
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+impl Default for TriggerKey {
+    fn default() -> Self {
+        TriggerKey::Right
+    }
+}
+
+/// 修饰键。键盘类是起手时按住的键；鼠标类是手势过程中发生的事件，
+/// 每次有效移动会把鼠标类清空，与 WGestures 的 GestureModifier 语义一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Modifier {
@@ -55,21 +86,40 @@ pub enum Modifier {
     Alt,
     Shift,
     Meta,
+    WheelForward,
+    WheelBackward,
+    MiddleButtonDown,
+    LeftButtonDown,
+    RightButtonDown,
+    X1,
+    X2,
 }
 
 impl Modifier {
-    fn bit(self) -> u8 {
+    fn bit(self) -> u16 {
         1 << match self {
             Modifier::Ctrl => 0,
             Modifier::Alt => 1,
             Modifier::Shift => 2,
             Modifier::Meta => 3,
+            Modifier::WheelForward => 4,
+            Modifier::WheelBackward => 5,
+            Modifier::MiddleButtonDown => 6,
+            Modifier::LeftButtonDown => 7,
+            Modifier::RightButtonDown => 8,
+            Modifier::X1 => 9,
+            Modifier::X2 => 10,
         }
+    }
+
+    /// 鼠标类修饰键：手势过程中发生的事件，不是起手时按住的键。
+    pub fn is_mouse(self) -> bool {
+        !matches!(self, Modifier::Ctrl | Modifier::Alt | Modifier::Shift | Modifier::Meta)
     }
 }
 
 /// 修饰键集合，顺序与重复无关。
-fn modifier_mask(modifiers: &[Modifier]) -> u8 {
+fn modifier_mask(modifiers: &[Modifier]) -> u16 {
     modifiers.iter().fold(0, |mask, m| mask | m.bit())
 }
 
@@ -126,19 +176,31 @@ impl Config {
         toml::to_string_pretty(self).expect("配置一定可序列化")
     }
 
-    /// 找出该触发的手势：修饰键集合必须相同、窗口要匹配、按应用规则优先、方向差异最少；
+    /// 配置里用到的起手键，去重后按固定顺序返回；平台据此决定要捕获哪些鼠标键。
+    pub fn triggers(&self) -> Vec<TriggerKey> {
+        let mut found = Vec::new();
+        for rule in &self.gestures {
+            if !found.contains(&rule.trigger) {
+                found.push(rule.trigger);
+            }
+        }
+        found
+    }
+
+    /// 找出该触发的手势：起手键与修饰键集合必须相同、窗口要匹配、按应用规则优先、方向差异最少；
     /// 仍然并列时视为歧义，返回 `None`（宁可不动也不错触）。
     pub fn lookup(
         &self,
         stroke: &[Direction],
         modifiers: &[Modifier],
+        trigger: TriggerKey,
         window: &WindowInfo,
     ) -> Option<&GestureRule> {
         let mask = modifier_mask(modifiers);
         let mut best: Option<((bool, usize), &GestureRule)> = None;
         let mut ambiguous = false;
         for rule in &self.gestures {
-            if modifier_mask(&rule.modifiers) != mask {
+            if rule.trigger != trigger || modifier_mask(&rule.modifiers) != mask {
                 continue;
             }
             let scoped = rule.app.is_some();
@@ -232,24 +294,33 @@ action = { type = "shell", command = "echo hi" }
                 gestures: vec![],
             }
         );
+        // 默认不启用起始停留超时，已有配置的行为不变
+        assert_eq!(cfg.recognizer.initial_stay_timeout_ms, 0);
     }
 
     #[test]
     fn modifiers_select_a_different_gesture() {
         let cfg = config();
         let window = WindowInfo::default();
-        let plain = cfg.lookup(&[E, S], &[], &window).unwrap();
+        let plain = cfg.lookup(&[E, S], &[], TriggerKey::Right, &window).unwrap();
         assert_eq!(plain.action, Action::Window { op: WindowOp::Close });
-        let with_ctrl = cfg.lookup(&[E, S], &[Modifier::Ctrl], &window).unwrap();
+        let with_ctrl = cfg
+            .lookup(&[E, S], &[Modifier::Ctrl], TriggerKey::Right, &window)
+            .unwrap();
         assert_eq!(
             with_ctrl.action,
             Action::Keys {
-                sequence: vec!["ctrl".into(), "w".into()]
+                sequence: crate::action::KeySequence::Chord(vec!["ctrl".into(), "w".into()])
             }
         );
         // 集合顺序无关；多按一个键不会落到只有 Ctrl 的规则上
         assert!(cfg
-            .lookup(&[E, S], &[Modifier::Shift, Modifier::Ctrl], &window)
+            .lookup(
+                &[E, S],
+                &[Modifier::Shift, Modifier::Ctrl],
+                TriggerKey::Right,
+                &window
+            )
             .is_none());
     }
 
@@ -258,12 +329,12 @@ action = { type = "shell", command = "echo hi" }
         let cfg = config();
         let window = WindowInfo::default();
         // [E, W] 与 [E, S] 差 1 个方向，fuzz = 1 时命中
-        let hit = cfg.lookup(&[E, W], &[], &window).unwrap();
+        let hit = cfg.lookup(&[E, W], &[], TriggerKey::Right, &window).unwrap();
         assert_eq!(hit.action, Action::Window { op: WindowOp::Close });
         // 差 2 个方向不命中
-        assert!(cfg.lookup(&[N, W], &[], &window).is_none());
+        assert!(cfg.lookup(&[N, W], &[], TriggerKey::Right, &window).is_none());
         // 长度不同不命中
-        assert!(cfg.lookup(&[E], &[], &window).is_none());
+        assert!(cfg.lookup(&[E], &[], TriggerKey::Right, &window).is_none());
     }
 
     #[test]
@@ -319,11 +390,15 @@ action = { type = "window", op = "close" }
             ..Default::default()
         };
         assert_eq!(
-            cfg.lookup(&[E, S], &[], &firefox).unwrap().action,
+            cfg.lookup(&[E, S], &[], TriggerKey::Right, &firefox)
+                .unwrap()
+                .action,
             Action::Window { op: WindowOp::Close }
         );
         assert_eq!(
-            cfg.lookup(&[E, S], &[], &other).unwrap().action,
+            cfg.lookup(&[E, S], &[], TriggerKey::Right, &other)
+                .unwrap()
+                .action,
             Action::Window { op: WindowOp::Minimize }
         );
     }
@@ -346,7 +421,118 @@ action = { type = "window", op = "close" }
         )
         .unwrap();
         // [E, W] 与两条规则都差 1 个方向，分不出该触发哪条
-        assert!(cfg.lookup(&[E, W], &[], &WindowInfo::default()).is_none());
+        assert!(cfg
+            .lookup(&[E, W], &[], TriggerKey::Right, &WindowInfo::default())
+            .is_none());
+    }
+
+    #[test]
+    fn rules_default_to_the_right_button_and_can_use_other_triggers() {
+        let cfg = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["E"]
+trigger = "x1"
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["E"]
+trigger = "middle"
+modifiers = ["wheel_forward"]
+execute_on_modifier = true
+name = "音量"
+action = { type = "keys", sequence = ["volume_up"] }
+"#,
+        )
+        .unwrap();
+        let window = WindowInfo::default();
+        // 不写 trigger 的旧规则仍然按右键起手
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &window).unwrap().action,
+            Action::Window { op: WindowOp::Close }
+        );
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::X1, &window).unwrap().action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+        // 右键起手不会命中侧键规则
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &window).unwrap().name,
+            None
+        );
+        let wheel = cfg
+            .lookup(&[E], &[Modifier::WheelForward], TriggerKey::Middle, &window)
+            .unwrap();
+        assert!(wheel.execute_on_modifier);
+        assert_eq!(wheel.name.as_deref(), Some("音量"));
+        // 没发生滚轮事件就不命中
+        assert!(cfg
+            .lookup(&[E], &[], TriggerKey::Middle, &window)
+            .is_none());
+    }
+
+    #[test]
+    fn an_empty_stroke_matches_a_modifier_only_gesture() {
+        let cfg = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = []
+modifiers = ["left_button_down"]
+action = { type = "keys", sequence = ["ctrl", "t"] }
+"#,
+        )
+        .unwrap();
+        let window = WindowInfo::default();
+        assert!(cfg
+            .lookup(&[], &[Modifier::LeftButtonDown], TriggerKey::Right, &window)
+            .is_some());
+        // 没有修饰键事件时不命中，鼠标点击照常放行
+        assert!(cfg.lookup(&[], &[], TriggerKey::Right, &window).is_none());
+    }
+
+    #[test]
+    fn mouse_modifiers_are_flagged_and_keyboard_ones_are_not() {
+        for mouse in [
+            Modifier::WheelForward,
+            Modifier::WheelBackward,
+            Modifier::MiddleButtonDown,
+            Modifier::LeftButtonDown,
+            Modifier::RightButtonDown,
+            Modifier::X1,
+            Modifier::X2,
+        ] {
+            assert!(mouse.is_mouse(), "{mouse:?}");
+        }
+        for keyboard in [Modifier::Ctrl, Modifier::Alt, Modifier::Shift, Modifier::Meta] {
+            assert!(!keyboard.is_mouse(), "{keyboard:?}");
+        }
+    }
+
+    #[test]
+    fn triggers_list_the_buttons_the_config_uses() {
+        let cfg = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["W"]
+trigger = "x2"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["N"]
+trigger = "x2"
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.triggers(), vec![TriggerKey::Right, TriggerKey::X2]);
     }
 
     #[test]
@@ -359,8 +545,12 @@ action = { type = "window", op = "close" }
             "min_segment_px",
             "tolerance_deg",
             "fuzz",
+            "initial_stay_timeout_ms",
             "stroke",
             "modifiers",
+            "trigger",
+            "execute_on_modifier",
+            "name",
             "app",
             "action",
             "process",

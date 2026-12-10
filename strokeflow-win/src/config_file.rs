@@ -86,13 +86,13 @@ fn defaults() -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gesture_core::action::{Action, WindowOp};
-    use gesture_core::config::WindowInfo;
+    use gesture_core::action::{Action, KeySequence, WindowOp};
+    use gesture_core::config::{TriggerKey, WindowInfo};
     use gesture_core::direction::Direction::*;
 
     fn lookup(config: &Config, stroke: &[gesture_core::direction::Direction]) -> Option<Action> {
         config
-            .lookup(stroke, &[], &WindowInfo::default())
+            .lookup(stroke, &[], TriggerKey::Right, &WindowInfo::default())
             .map(|rule| rule.action.clone())
     }
 
@@ -102,11 +102,15 @@ mod tests {
         assert_eq!(config.gestures.len(), 5);
         assert_eq!(
             lookup(&config, &[W]),
-            Some(Action::Keys { sequence: vec!["alt".into(), "left".into()] })
+            Some(Action::Keys {
+                sequence: KeySequence::Chord(vec!["alt".into(), "left".into()])
+            })
         );
         assert_eq!(
             lookup(&config, &[E]),
-            Some(Action::Keys { sequence: vec!["alt".into(), "right".into()] })
+            Some(Action::Keys {
+                sequence: KeySequence::Chord(vec!["alt".into(), "right".into()])
+            })
         );
         assert_eq!(lookup(&config, &[N]), Some(Action::Window { op: WindowOp::Maximize }));
         assert_eq!(lookup(&config, &[S]), Some(Action::Window { op: WindowOp::Minimize }));

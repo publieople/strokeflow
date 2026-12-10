@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender};
 
 use gesture_core::config::Config;
+use gesture_core::recognizer::Point;
 use windows::Win32::Foundation::HWND;
 
 use crate::executor;
@@ -11,6 +12,16 @@ use crate::hook::InputEvent;
 use crate::overlay::DrawCmd;
 use crate::session::{Outcome, Session};
 use crate::window_info;
+
+/// 正在进行的一笔手势。
+struct Current {
+    session: Session,
+    target: HWND,
+    start: Point,
+    last: Point,
+    /// 已经送给覆盖层的手势名，用来避免重复发送
+    label: Option<String>,
+}
 
 pub fn spawn(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
     std::thread::Builder::new()
@@ -20,34 +31,64 @@ pub fn spawn(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>)
 }
 
 fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
-    let mut current: Option<(Session, HWND)> = None;
+    let mut current: Option<Current> = None;
     for event in input {
         match event {
-            InputEvent::Down { point, modifiers, window } => {
+            InputEvent::Down { point, trigger, modifiers, window } => {
                 let target = HWND(window as *mut c_void);
                 let session = Session::new(
                     &config.recognizer,
                     point,
+                    trigger,
                     modifiers,
                     window_info::describe(target),
                 );
-                current = Some((session, target));
+                current = Some(Current { session, target, start: point, last: point, label: None });
                 let _ = draw.send(DrawCmd::Begin(point));
             }
-            InputEvent::Move { point } => {
-                if let Some((session, _)) = current.as_mut() {
-                    session.push(point);
-                    let _ = draw.send(DrawCmd::Point(point));
+            InputEvent::Modifier { modifier } => {
+                let Some(active) = current.as_mut() else { continue };
+                // 要求在修饰键上执行的规则：事件一到就执行，不等松手
+                if let Some(action) = active.session.modifier_event(modifier, &config) {
+                    executor::run(&action, active.target, active.start, active.last);
                 }
+                update_label(active, &config, &draw);
+            }
+            InputEvent::Move { point } => {
+                let Some(active) = current.as_mut() else { continue };
+                active.session.push(point);
+                active.last = point;
+                let _ = draw.send(DrawCmd::Point(point));
+                update_label(active, &config, &draw);
             }
             InputEvent::Up { point } => {
-                let Some((session, target)) = current.take() else { continue };
+                let Some(active) = current.take() else { continue };
                 let _ = draw.send(DrawCmd::End);
-                match session.finish(point, &config) {
-                    Outcome::Action(action) => executor::run(&action, target),
-                    Outcome::PassThroughClick => executor::replay_right_click(),
+                let trigger = active.session.trigger();
+                match active.session.finish(point, &config) {
+                    Outcome::Action(action) => {
+                        executor::run(&action, active.target, active.start, point)
+                    }
+                    // 已经在修饰键事件上执行过，松手不再重复
+                    Outcome::ExecutedOnModifier => {}
+                    Outcome::PassThroughClick => executor::replay_click(trigger),
                 }
             }
+            InputEvent::BeginDrag { trigger } => {
+                // 起手前静止超时：这次按下还原成普通拖拽
+                current = None;
+                let _ = draw.send(DrawCmd::End);
+                executor::replay_button_down(trigger);
+            }
         }
+    }
+}
+
+/// 识别出规则就把手势名送给覆盖层；规则变了才重发。
+fn update_label(active: &mut Current, config: &Config, draw: &Sender<DrawCmd>) {
+    let name = active.session.lookup(config).and_then(|rule| rule.name.clone());
+    if name != active.label {
+        active.label = name.clone();
+        let _ = draw.send(DrawCmd::Label(name));
     }
 }

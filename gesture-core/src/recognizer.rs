@@ -31,22 +31,25 @@ impl Recognizer {
     /// - 距上一个确认点不足 `min_segment_px` 的点丢弃（最小移动阈值）；
     /// - 方向超出品差容差的点丢弃（方向容差）；
     /// - 同向线段并入当前方向并前移确认点，抖动与缓慢漂移不会切出新方向（抖动合并）。
-    pub fn push(&mut self, p: Point) {
+    ///
+    /// 返回这次是否算一次有效移动（确认点前移），调用方据此判断要不要清掉鼠标类修饰键。
+    pub fn push(&mut self, p: Point) -> bool {
         let Some(anchor) = self.anchor else {
             self.anchor = Some(p);
-            return;
+            return false;
         };
         let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
         if dx.hypot(dy) < self.min_segment_px {
-            return;
+            return false;
         }
         let Some(dir) = Direction::from_vector(dx, dy, self.tolerance_deg) else {
-            return;
+            return false;
         };
         if self.dirs.last() != Some(&dir) {
             self.dirs.push(dir);
         }
         self.anchor = Some(p);
+        true
     }
 
     /// 目前识别出的方向序列。

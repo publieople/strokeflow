@@ -9,11 +9,13 @@ use std::sync::mpsc::Receiver;
 
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -27,6 +29,8 @@ use crate::wide;
 pub enum DrawCmd {
     Begin(Point),
     Point(Point),
+    /// 识别出的手势名；None 或空串表示收起来
+    Label(Option<String>),
     End,
 }
 
@@ -40,6 +44,11 @@ const SLACK: i32 = 128;
 /// 轨迹颜色 #2f5bff。
 const COLOR: (u32, u32, u32) = (47, 91, 255);
 
+/// 手势名提示窗的尺寸与相对光标的偏移。
+const HINT_WIDTH: i32 = 480;
+const HINT_HEIGHT: i32 = 40;
+const HINT_OFFSET: i32 = 18;
+
 pub fn spawn(commands: Receiver<DrawCmd>) {
     std::thread::Builder::new()
         .name("strokeflow-overlay".into())
@@ -48,18 +57,23 @@ pub fn spawn(commands: Receiver<DrawCmd>) {
 }
 
 unsafe fn run(commands: Receiver<DrawCmd>) {
-    let hwnd = create_window();
+    let trail_window = create_window();
+    let hint = Hint::new(create_window());
     let mut layer: Option<Layer> = None;
     let mut trail: Vec<(i32, i32)> = Vec::new();
+    let mut cursor = (0, 0);
     for command in commands {
         match command {
             DrawCmd::Begin(point) => {
                 trail.clear();
-                trail.push((point.x as i32, point.y as i32));
+                cursor = (point.x as i32, point.y as i32);
+                trail.push(cursor);
                 layer = None;
+                hint.show(None, cursor);
             }
             DrawCmd::Point(point) => {
                 let current = (point.x as i32, point.y as i32);
+                cursor = current;
                 let Some(&previous) = trail.last() else { continue };
                 trail.push(current);
                 let bounds = bounds(&trail);
@@ -70,8 +84,8 @@ unsafe fn run(commands: Receiver<DrawCmd>) {
                         existing
                     }
                     _ => {
-                        let mut fresh = Layer::new(hwnd, bounds);
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let mut fresh = Layer::new(trail_window, bounds);
+                        let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
                         fresh.draw_all(&trail);
                         fresh
                     }
@@ -79,10 +93,12 @@ unsafe fn run(commands: Receiver<DrawCmd>) {
                 updated.present();
                 layer = Some(updated);
             }
+            DrawCmd::Label(name) => hint.show(name.as_deref(), cursor),
             DrawCmd::End => {
                 layer = None;
                 trail.clear();
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = ShowWindow(trail_window, SW_HIDE);
+                hint.show(None, cursor);
             }
         }
         drain_messages();
@@ -113,7 +129,8 @@ unsafe fn create_window() -> HWND {
         lpszClassName: PCWSTR(class.as_ptr()),
         ..Default::default()
     };
-    RegisterClassExW(&class_info);
+    // 第二次注册同名类会失败，类已经在了，接着用
+    let _ = RegisterClassExW(&class_info);
     CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         PCWSTR(class.as_ptr()),
@@ -141,6 +158,7 @@ unsafe fn drain_messages() {
     while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {}
 }
 
+/// 32 位预乘 ARGB 位图，只覆盖轨迹包围盒（外加余量），不占整屏内存。
 struct Layer {
     hwnd: HWND,
     dc: HDC,
@@ -154,26 +172,12 @@ struct Layer {
 }
 
 impl Layer {
-    /// 32 位预乘 ARGB 位图，只覆盖轨迹包围盒（外加余量），不占整屏内存。
     unsafe fn new(hwnd: HWND, (left, top, right, bottom): (i32, i32, i32, i32)) -> Self {
         let width = right - left + SLACK;
         let height = bottom - top + SLACK;
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        ReleaseDC(None, screen);
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height; // 自上而下
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB.0;
-        let mut bits: *mut c_void = ptr::null_mut();
-        let bitmap =
-            CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).expect("创建位图失败");
+        let (dc, bitmap, bits) = create_bitmap(width, height);
         let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
-        ptr::write_bytes(bits as *mut u8, 0, (width * height * 4) as usize);
-        Self { hwnd, dc, bitmap, previous, bits: bits as *mut u32, left, top, width, height }
+        Self { hwnd, dc, bitmap, previous, bits, left, top, width, height }
     }
 
     fn covers(&self, (left, top, right, bottom): (i32, i32, i32, i32)) -> bool {
@@ -212,27 +216,7 @@ impl Layer {
     }
 
     unsafe fn present(&self) {
-        let destination = POINT { x: self.left, y: self.top };
-        let size = SIZE { cx: self.width, cy: self.height };
-        let source = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        UpdateLayeredWindow(
-            self.hwnd,
-            None,
-            Some(&destination),
-            Some(&size),
-            Some(self.dc),
-            Some(&source),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
-        .expect("更新分层窗口失败");
+        present(self.hwnd, self.dc, (self.left, self.top), (self.width, self.height));
     }
 }
 
@@ -244,6 +228,143 @@ impl Drop for Layer {
             let _ = DeleteDC(self.dc);
         }
     }
+}
+
+/// 手势名提示：单独的分层窗口。GDI 只会往 32 位位图里写 RGB、不写 alpha，
+/// 所以先画进两块颜色通道（红=文字、蓝=描边），再按通道亮度补上 alpha 并预乘。
+struct Hint {
+    hwnd: HWND,
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    font: HFONT,
+    bits: *mut u32,
+}
+
+impl Hint {
+    unsafe fn new(hwnd: HWND) -> Self {
+        let (dc, bitmap, bits) = create_bitmap(HINT_WIDTH, HINT_HEIGHT);
+        let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
+        let face = wide("Microsoft YaHei");
+        let font = CreateFontW(
+            -18,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR(face.as_ptr()),
+        );
+        Self { hwnd, dc, bitmap, previous, font, bits }
+    }
+
+    /// 显示或收起手势名；文字画在光标右下方。
+    unsafe fn show(&self, text: Option<&str>, at: (i32, i32)) {
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            return;
+        };
+        ptr::write_bytes(self.bits as *mut u8, 0, (HINT_WIDTH * HINT_HEIGHT * 4) as usize);
+        let previous_font = SelectObject(self.dc, HGDIOBJ(self.font.0));
+        SetBkMode(self.dc, TRANSPARENT);
+        let mut text = wide(text);
+        // 先在四个方向上画蓝色描边，再画红色文字
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            SetTextColor(self.dc, COLORREF(0x00FF_0000));
+            let mut rect = RECT { left: dx, top: dy, right: HINT_WIDTH + dx, bottom: HINT_HEIGHT + dy };
+            DrawTextW(
+                self.dc,
+                &mut text,
+                &mut rect,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        SetTextColor(self.dc, COLORREF(0x0000_00FF));
+        let mut rect = RECT { left: 0, top: 0, right: HINT_WIDTH, bottom: HINT_HEIGHT };
+        DrawTextW(
+            self.dc,
+            &mut text,
+            &mut rect,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(self.dc, previous_font);
+        for index in 0..(HINT_WIDTH * HINT_HEIGHT) as usize {
+            let pixel = self.bits.add(index);
+            let text_alpha = (*pixel >> 16) & 0xff;
+            let outline_alpha = *pixel & 0xff;
+            *pixel = if text_alpha > 0 {
+                // 白字：预乘后三个通道都等于 alpha
+                (text_alpha << 24) | (text_alpha << 16) | (text_alpha << 8) | text_alpha
+            } else {
+                // 黑描边：预乘后只剩 alpha
+                outline_alpha << 24
+            };
+        }
+        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        present(self.hwnd, self.dc, (at.0 + HINT_OFFSET, at.1 + HINT_OFFSET), (HINT_WIDTH, HINT_HEIGHT));
+    }
+}
+
+impl Drop for Hint {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(HGDIOBJ(self.font.0));
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// 建一块自上而下的 32 位位图和它的内存 DC，返回（DC、位图、像素指针）。
+unsafe fn create_bitmap(width: i32, height: i32) -> (HDC, HBITMAP, *mut u32) {
+    let screen = GetDC(None);
+    let dc = CreateCompatibleDC(Some(screen));
+    ReleaseDC(None, screen);
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; // 自上而下
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut c_void = ptr::null_mut();
+    let bitmap =
+        CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).expect("创建位图失败");
+    ptr::write_bytes(bits as *mut u8, 0, (width * height * 4) as usize);
+    (dc, bitmap, bits as *mut u32)
+}
+
+/// 把位图按预乘 alpha 贴到分层窗口上。
+unsafe fn present(hwnd: HWND, dc: HDC, at: (i32, i32), size: (i32, i32)) {
+    let destination = POINT { x: at.0, y: at.1 };
+    let size = SIZE { cx: size.0, cy: size.1 };
+    let source = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    UpdateLayeredWindow(
+        hwnd,
+        None,
+        Some(&destination),
+        Some(&size),
+        Some(dc),
+        Some(&source),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    )
+    .expect("更新分层窗口失败");
 }
 
 /// 预乘 alpha 的 0xAARRGGBB 像素值。
@@ -262,4 +383,25 @@ fn distance_to_segment(point: (f64, f64), from: (i32, i32), to: (i32, i32)) -> f
         (((point.0 - ax) * dx + (point.1 - ay) * dy) / length).clamp(0.0, 1.0)
     };
     ((point.0 - (ax + t * dx)).powi(2) + (point.1 - (ay + t * dy)).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fully_opaque_pixel_is_fully_coloured() {
+        assert_eq!(premultiplied(255), 0xFF2F_5BFF);
+    }
+
+    #[test]
+    fn a_transparent_pixel_is_black() {
+        assert_eq!(premultiplied(0), 0);
+    }
+
+    #[test]
+    fn the_trail_bounds_leave_room_for_the_line_width() {
+        let (left, top, right, bottom) = bounds(&[(10, 20), (30, 40)]);
+        assert_eq!((left, top, right, bottom), (10 - PADDING, 20 - PADDING, 30 + PADDING, 40 + PADDING));
+    }
 }

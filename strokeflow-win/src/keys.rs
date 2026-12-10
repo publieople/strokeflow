@@ -2,7 +2,8 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 /// 单个按键名对应的虚拟键码；认不出返回 `None`。
@@ -31,6 +32,9 @@ pub fn virtual_key(name: &str) -> Option<u16> {
         "home" => VK_HOME.0,
         "end" => VK_END.0,
         "pageup" | "pgup" => VK_PRIOR.0,
+        "volume_up" | "vol_up" => VK_VOLUME_UP.0,
+        "volume_down" | "vol_down" => VK_VOLUME_DOWN.0,
+        "volume_mute" | "mute" => VK_VOLUME_MUTE.0,
         "pagedown" | "pgdn" => VK_NEXT.0,
         // 字母和数字的虚拟键码就是 ASCII 大写
         single if single.len() == 1 && single.as_bytes()[0].is_ascii_alphanumeric() => {
@@ -77,5 +81,12 @@ mod tests {
         assert_eq!(virtual_key("f1"), Some(0x70));
         assert_eq!(virtual_key("F12"), Some(0x7B));
         assert_eq!(virtual_key("win"), Some(0x5B));
+    }
+
+    #[test]
+    fn volume_keys_are_supported() {
+        assert_eq!(virtual_key("volume_up"), Some(0xAF));
+        assert_eq!(virtual_key("volume_down"), Some(0xAE));
+        assert_eq!(virtual_key("volume_mute"), Some(0xAD));
     }
 }

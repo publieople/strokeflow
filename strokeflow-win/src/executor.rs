@@ -2,51 +2,99 @@
 
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
+use std::ptr;
+use std::time::{Duration, Instant};
 
-use gesture_core::action::{Action, WindowOp};
+use gesture_core::action::{Action, KeySequence, WindowOp};
+use gesture_core::config::TriggerKey;
+use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, WPARAM};
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, PostMessageW, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNORMAL, WM_CLOSE,
+    GetWindowLongW, IsZoomed, PostMessageW, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
+    WS_EX_TOPMOST,
 };
 
 use crate::hook::REPLAY_MARK;
 use crate::keys;
 use crate::wide;
+use crate::window_info;
 
 /// CF_UNICODETEXT：剪贴板里的 UTF-16 文本。
 const CF_UNICODETEXT: u32 = 13;
+/// 多段按键之间留的间隔，太快有些程序会漏掉中间那段。
+const CHORD_GAP: Duration = Duration::from_millis(12);
+/// 模拟复制后等剪贴板变化的最长时间。
+const SELECTION_TIMEOUT: Duration = Duration::from_millis(400);
+/// WGestures 的做法：搜索词超过 100 个字符就截断。
+const MAX_QUERY_CHARS: usize = 100;
 
-pub fn run(action: &Action, target: HWND) {
+pub fn run(action: &Action, target: HWND, start: Point, end: Point) {
     match action {
         Action::Keys { sequence } => send_keys(sequence),
-        Action::Shell { command } => run_shell(command),
+        Action::Shell { command, show_window, auto_set_working_dir } => {
+            run_shell(command, *show_window, *auto_set_working_dir, target, start, end)
+        }
         Action::Window { op } => window_op(*op, target),
         Action::Launch { command } => open(command),
         Action::WebSearch { template } => {
-            let query = clipboard_text().unwrap_or_default();
-            open(&search_url(template, &query));
+            if let Some(text) = selected_text(target) {
+                open(&search_target(template, &text));
+            }
         }
     }
 }
 
-/// 没命中规则时把这次右键原样放行：在当前位置补发一次按下 + 抬起，菜单照常弹出。
-pub fn replay_right_click() {
-    let inputs = [mouse_input(MOUSEEVENTF_RIGHTDOWN), mouse_input(MOUSEEVENTF_RIGHTUP)];
+/// 没命中规则时把这次按键原样放行：在当前位置补发一次按下 + 抬起。
+pub fn replay_click(trigger: TriggerKey) {
+    let (down, up, data) = button_events(trigger);
+    let inputs = [mouse_input(down, data), mouse_input(up, data)];
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
-/// 按顺序按下、再逆序松开，等价于一次组合键。
-fn send_keys(sequence: &[String]) {
+/// 起手前静止超时：把被吞掉的按下补发回去，之后的移动与抬起由系统照常派发。
+pub fn replay_button_down(trigger: TriggerKey) {
+    let (down, _, data) = button_events(trigger);
+    let inputs = [mouse_input(down, data)];
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
+
+/// 起手键对应的按下、抬起标志与 X 键编号。
+fn button_events(trigger: TriggerKey) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, u32) {
+    match trigger {
+        TriggerKey::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        TriggerKey::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        TriggerKey::X1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+        TriggerKey::X2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+    }
+}
+
+/// 按顺序执行每一段组合键；一段之内按下后逆序松开。
+fn send_keys(sequence: &KeySequence) {
+    for (index, chord) in sequence.chords().iter().enumerate() {
+        if index > 0 {
+            std::thread::sleep(CHORD_GAP);
+        }
+        send_chord(chord);
+    }
+}
+
+fn send_chord(sequence: &[String]) {
     let Some(codes) = keys::chord(sequence) else {
         eprintln!("strokeflow: 按键序列里有认不出的键：{sequence:?}");
         return;
@@ -71,41 +119,93 @@ fn key_input(code: u16, release: bool) -> INPUT {
     }
 }
 
-fn mouse_input(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: REPLAY_MARK as usize },
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: REPLAY_MARK as usize,
+            },
         },
     }
 }
 
-fn run_shell(command: &str) {
-    let spawned = Command::new("cmd.exe")
-        .arg("/C")
-        .arg(command)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn();
-    if let Err(error) = spawned {
+fn run_shell(
+    command: &str,
+    show_window: bool,
+    auto_working_dir: bool,
+    target: HWND,
+    start: Point,
+    end: Point,
+) {
+    let mut process = Command::new("cmd.exe");
+    // cmd.exe 不认标准库给参数加的引号转义，命令行得原样拼（与 WGestures 一致）
+    process.raw_arg(format!("{} {}", if show_window { "/k" } else { "/C" }, command));
+    if !show_window {
+        process.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    if auto_working_dir {
+        if let Some(dir) = shell_working_dir(target) {
+            process.current_dir(dir);
+        }
+    }
+    // 与 WGestures 一致，把手势上下文交给命令行
+    if let Some(pid) = window_info::process_id(target) {
+        process.env("WG_PROCID", pid.to_string());
+    }
+    process
+        .env("WG_WINID", (target.0 as isize).to_string())
+        .env("WG_STARTPOINT_X", start.x.to_string())
+        .env("WG_STARTPOINT_Y", start.y.to_string())
+        .env("WG_ENDPOINT_X", end.x.to_string())
+        .env("WG_ENDPOINT_Y", end.y.to_string());
+    if let Err(error) = process.spawn() {
         eprintln!("strokeflow: 执行 shell 命令失败（{error}）：{command}");
     }
 }
 
+/// WGestures 的 AutoSetWorkingDir：目标程序所在目录；资源管理器没有固定目录，退回桌面。
+fn shell_working_dir(target: HWND) -> Option<PathBuf> {
+    let explorer = window_info::process_name(target)
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+    if explorer {
+        return desktop_dir();
+    }
+    window_info::process_dir(target).or_else(desktop_dir)
+}
+
+fn desktop_dir() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    Some(PathBuf::from(profile).join("Desktop"))
+}
+
 fn window_op(op: WindowOp, target: HWND) {
+    let window = window_info::root(target);
     unsafe {
-        let window = if target.0.is_null() { GetForegroundWindow() } else { target };
         match op {
             WindowOp::Maximize => {
-                let _ = ShowWindow(window, SW_MAXIMIZE);
+                // 已最大化就还原，否则最大化
+                let command = if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = ShowWindowAsync(window, command);
             }
             WindowOp::Minimize => {
-                let _ = ShowWindow(window, SW_MINIMIZE);
+                let _ = ShowWindowAsync(window, SW_MINIMIZE);
             }
             WindowOp::Close => {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
+            WindowOp::TopMost => {
+                let topmost = GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32 != 0;
+                let after = if topmost { HWND_NOTOPMOST } else { HWND_TOPMOST };
+                let _ = SetWindowPos(window, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            }
             // 显示桌面没有直接的窗口 API，用系统快捷键 Win+D 触发
-            WindowOp::ShowDesktop => send_keys(&["win".to_string(), "d".to_string()]),
+            WindowOp::ShowDesktop => send_chord(&["win".to_string(), "d".to_string()]),
         }
     }
 }
@@ -129,6 +229,36 @@ fn open(target: &str) {
     }
 }
 
+/// 取目标窗口里选中的文字：模拟 Ctrl+C，等剪贴板变了再读，读完把原剪贴板还回去。
+/// 终端里 Ctrl+C 是中断信号，不发复制，退回用剪贴板里现有的文字。
+fn selected_text(target: HWND) -> Option<String> {
+    if window_info::is_console(target) {
+        return clipboard_text().filter(|text| !text.trim().is_empty());
+    }
+    let previous = clipboard_text();
+    let before = unsafe { GetClipboardSequenceNumber() };
+    send_chord(&["ctrl".to_string(), "c".to_string()]);
+    if !wait_for_clipboard_change(before) {
+        return None;
+    }
+    let text = clipboard_text()?;
+    if let Some(previous) = previous {
+        set_clipboard_text(&previous);
+    }
+    Some(text)
+}
+
+fn wait_for_clipboard_change(before: u32) -> bool {
+    let deadline = Instant::now() + SELECTION_TIMEOUT;
+    while Instant::now() < deadline {
+        if unsafe { GetClipboardSequenceNumber() } != before {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 fn clipboard_text() -> Option<String> {
     unsafe {
         OpenClipboard(None).ok()?;
@@ -149,6 +279,50 @@ fn clipboard_text() -> Option<String> {
         let _ = CloseClipboard();
         Some(text)
     }
+}
+
+/// 把文字写回剪贴板：模拟复制会覆盖用户原来的内容，用完要还回去。
+fn set_clipboard_text(text: &str) {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * size_of::<u16>()) else {
+            let _ = CloseClipboard();
+            return;
+        };
+        let data = GlobalLock(memory) as *mut u16;
+        if data.is_null() {
+            let _ = GlobalFree(Some(memory));
+            let _ = CloseClipboard();
+            return;
+        }
+        ptr::copy_nonoverlapping(units.as_ptr(), data, units.len());
+        let _ = GlobalUnlock(memory);
+        // 交给系统后这块内存归系统所有
+        if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_err() {
+            let _ = GlobalFree(Some(memory));
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// WGestures 的做法：选中的是网址就直接打开，否则截到 100 个字符再套搜索模板。
+fn search_target(template: &str, text: &str) -> String {
+    let text = text.trim();
+    if is_absolute_url(text) {
+        return text.to_string();
+    }
+    let query: String = text.chars().take(MAX_QUERY_CHARS).collect();
+    search_url(template, &query)
+}
+
+fn is_absolute_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !text.contains(char::is_whitespace)
 }
 
 /// 把 {query} 换成百分号编码后的查询词。
@@ -187,5 +361,42 @@ mod tests {
     #[test]
     fn unreserved_characters_stay_readable() {
         assert_eq!(percent_encode("aZ0-_.~"), "aZ0-_.~");
+    }
+
+    #[test]
+    fn a_selected_url_is_opened_as_is() {
+        assert_eq!(
+            search_target("https://www.google.com/search?q={query}", "  https://example.com/a?b=1  "),
+            "https://example.com/a?b=1"
+        );
+    }
+
+    #[test]
+    fn a_long_selection_is_truncated_before_searching() {
+        let text = "字".repeat(150);
+        let target = search_target("https://example.com/?q={query}", &text);
+        assert_eq!(target.matches("%E5%AD%97").count(), MAX_QUERY_CHARS);
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_url_is_still_searched() {
+        assert!(is_absolute_url("https://example.com"));
+        assert!(!is_absolute_url("http://example.com 有空格"));
+        assert!(!is_absolute_url("example.com"));
+        assert_eq!(
+            search_target("https://example.com/?q={query}", "http://有 空格"),
+            "https://example.com/?q=http%3A%2F%2F%E6%9C%89%20%E7%A9%BA%E6%A0%BC"
+        );
+    }
+
+    #[test]
+    fn every_trigger_button_has_a_down_and_an_up_event() {
+        for trigger in [TriggerKey::Right, TriggerKey::Middle, TriggerKey::X1, TriggerKey::X2] {
+            let (down, up, data) = button_events(trigger);
+            assert_ne!(down, up, "{trigger:?}");
+            if matches!(trigger, TriggerKey::X1 | TriggerKey::X2) {
+                assert!(data > 0, "{trigger:?} 需要 X 键编号");
+            }
+        }
     }
 }

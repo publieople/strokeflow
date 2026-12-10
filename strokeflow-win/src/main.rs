@@ -32,7 +32,8 @@ fn main() {
     let (input_tx, input_rx) = mpsc::channel();
     let (draw_tx, draw_rx) = mpsc::channel();
     overlay::spawn(draw_rx);
-    hook::spawn(input_tx);
+    // 只捕获配置里真的用到的起手键，没用到的鼠标键一律不碰
+    hook::spawn(input_tx, config.triggers(), config.recognizer.initial_stay_timeout_ms);
     engine::spawn(config, input_rx, draw_tx);
 
     eprintln!("strokeflow: 已启动，{gestures} 条手势");
