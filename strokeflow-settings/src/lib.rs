@@ -7,16 +7,16 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gesture_core::action::Action;
 use gesture_core::config::{modifier_mask, Config, GestureRule};
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 use serde::Serialize;
-use strokeflow_win::{config_file, keys};
+use strokeflow_win::{config_file, keys, window_info};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -25,7 +25,8 @@ use windows::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT, VIRTUAL_KEY};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
 
 /// 常驻进程的可执行文件名；设置界面只重启与自己同目录的那一个。
 const RESIDENT_EXE: &str = "strokeflow-win.exe";
@@ -205,6 +206,42 @@ pub fn key_names() -> Vec<String> {
     names.extend((1..=12).map(|number| format!("f{number}")));
     names.retain(|name| keys::virtual_key(name).is_some());
     names
+}
+
+/// 拾取器最多等这么久：用户按住不放超过这个时间就当取消。
+const PICK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 拾取器：等左键松开，读光标下的窗口所属进程的可执行文件名。
+/// 只读光标位置与窗口信息，不注入输入、不动任何窗口；松手处是设置窗口自己时返回 None。
+pub fn pick_window() -> Result<Option<String>, String> {
+    let deadline = Instant::now() + PICK_TIMEOUT;
+    while is_down(VK_LBUTTON) {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.map_err(|error| format!("读不到光标位置（{error}）"))?;
+    Ok(unsafe { process_under(WindowFromPoint(point)) })
+}
+
+/// 窗口所属进程的可执行文件名；自己的窗口返回 None。
+unsafe fn process_under(window: HWND) -> Option<String> {
+    if window.0.is_null() {
+        return None;
+    }
+    let root = window_info::root(window);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(root, Some(&mut pid));
+    if pid == std::process::id() {
+        return None;
+    }
+    window_info::process_name(root)
+}
+
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0 as i32) as u16 & 0x8000 != 0 }
 }
 
 /// 重启时对常驻进程的处理方式。
@@ -438,8 +475,49 @@ fn wide(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use gesture_core::action::{KeySequence, WindowOp};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetShellWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WS_POPUP,
+    };
     use gesture_core::config::{AppRule, DisplayConfig, GeneralConfig, Modifier, NamePosition, RecognizerConfig, TriggerKey};
     use gesture_core::direction::Direction::*;
+
+    /// 测试用：自己进程里的一个隐藏消息窗口。
+    fn hidden_window() -> HWND {
+        let class = wide("STATIC");
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .expect("创建测试窗口失败")
+        }
+    }
+
+    #[test]
+    fn our_own_window_is_never_picked() {
+        let window = hidden_window();
+        assert_eq!(unsafe { process_under(window) }, None);
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn another_process_window_resolves_to_its_executable_name() {
+        // 外壳窗口属于 explorer：普通进程，读得到进程名
+        let name = unsafe { process_under(GetShellWindow()) }.expect("外壳窗口属于 explorer");
+        assert!(name.to_lowercase().ends_with(".exe"), "{name}");
+    }
 
     #[test]
     fn the_command_line_picks_the_page() {
@@ -589,6 +667,34 @@ action = { type = "task_switcher" }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn saving_an_untouched_config_neither_adds_nor_rewrites_the_timeouts() {
+        let dir = temp_dir("timeouts");
+        let path = dir.join("config.toml");
+        // 配置里没写超时：默认关闭，保存后也不该多出这两行
+        let off = Config::from_toml(
+            "[[gestures]]\nstroke = [\"N\"]\naction = { type = \"window\", op = \"maximize\" }\n",
+        )
+        .unwrap();
+        assert_eq!(off.recognizer.initial_stay_timeout_ms, 0);
+        std::fs::write(&path, "原文件").unwrap();
+        save_to(&path, &off).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("stay_timeout_ms"), "{saved}");
+        assert_eq!(Config::from_toml(&saved).unwrap(), off);
+
+        // 配置里本来就写了 150：原样保留，不被改写
+        let on = Config::from_toml(
+            "[recognizer]\ninitial_stay_timeout_ms = 150\n\n[[gestures]]\nstroke = [\"N\"]\naction = { type = \"window\", op = \"maximize\" }\n",
+        )
+        .unwrap();
+        save_to(&path, &on).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("initial_stay_timeout_ms = 150"), "{saved}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
