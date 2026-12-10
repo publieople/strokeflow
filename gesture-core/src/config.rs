@@ -19,23 +19,32 @@ pub struct Config {
 pub struct RecognizerConfig {
     /// 一段方向至少要移动的像素数
     pub min_segment_px: f64,
-    /// 方向容差（度）：与最近扇区中心的最大夹角，取值 (0, 22.5]
-    pub tolerance_deg: f64,
-    /// 模糊匹配允许的方向差异数；0 表示必须完全一致
+    /// 模糊匹配允许的方向差异数；0 表示必须完全一致（WGestures 是精确匹配）
     pub fuzz: usize,
     /// 触发键按下后静止这么久再移动，就还原成普通拖拽（毫秒）；0 表示关闭。
     /// WGestures 的对应选项默认 150，这里默认关闭以免改变已有手势的行为。
     pub initial_stay_timeout_ms: u64,
+    /// 手势中途静止这么久就取消这次手势（毫秒）；0 表示关闭。
+    /// 对应 WGestures 的 PathTrackerStayTimeout（默认 500）。
+    pub stay_timeout_ms: u64,
 }
 
 impl Default for RecognizerConfig {
     fn default() -> Self {
         Self {
             min_segment_px: 24.0,
-            tolerance_deg: 22.5,
             fuzz: 1,
             initial_stay_timeout_ms: 0,
+            stay_timeout_ms: 0,
         }
+    }
+}
+
+impl RecognizerConfig {
+    /// 一段方向至少要移动的像素数：WGestures 的 EffectiveMove 是起手屏幕宽度的 2.5%，
+    /// 这里取它与配置值的较大者；平台给不出屏幕宽度时用配置值。
+    pub fn effective_move(&self, screen_width: Option<f64>) -> f64 {
+        screen_width.map_or(self.min_segment_px, |width| (width * 0.025).max(self.min_segment_px))
     }
 }
 
@@ -96,7 +105,8 @@ pub enum Modifier {
 }
 
 impl Modifier {
-    fn bit(self) -> u16 {
+    /// 位掩码里的位，平台用它判断要不要放行某个修饰键。
+    pub fn bit(self) -> u16 {
         1 << match self {
             Modifier::Ctrl => 0,
             Modifier::Alt => 1,
@@ -118,10 +128,14 @@ impl Modifier {
     }
 }
 
-/// 修饰键集合，顺序与重复无关。
-fn modifier_mask(modifiers: &[Modifier]) -> u16 {
+/// 修饰键集合的位掩码，顺序与重复无关。
+pub fn modifier_mask(modifiers: &[Modifier]) -> u16 {
     modifiers.iter().fold(0, |mask, m| mask | m.bit())
 }
+
+/// WGestures 的 InitialValidMove：应用层默认 4 像素（用户的 plist 没设这个键）。
+/// 指针离开起点超过这个距离才算「起手」。
+pub const INITIAL_MOVE_PX: f64 = 4.0;
 
 /// 按应用匹配：写了的字段都要满足（AND），没写的字段不限；全空等同于全局。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -253,7 +267,6 @@ mod tests {
     const CONFIG: &str = r#"
 [recognizer]
 min_segment_px = 24.0
-tolerance_deg = 22.5
 fuzz = 1
 
 [[gestures]]
@@ -495,6 +508,22 @@ action = { type = "keys", sequence = ["ctrl", "t"] }
     }
 
     #[test]
+    fn the_effective_move_follows_the_screen_width() {
+        let config = RecognizerConfig { min_segment_px: 24.0, ..Default::default() };
+        // 不知道屏幕宽度就用配置值
+        assert_eq!(config.effective_move(None), 24.0);
+        // 2560 宽的屏幕：2.5% = 64，比配置值大
+        assert_eq!(config.effective_move(Some(2560.0)), 64.0);
+        // 窄屏幕：配置值是下限
+        assert_eq!(config.effective_move(Some(800.0)), 24.0);
+    }
+
+    #[test]
+    fn the_initial_move_matches_wgestures_default() {
+        assert_eq!(INITIAL_MOVE_PX, 4.0);
+    }
+
+    #[test]
     fn mouse_modifiers_are_flagged_and_keyboard_ones_are_not() {
         for mouse in [
             Modifier::WheelForward,
@@ -543,9 +572,9 @@ action = { type = "window", op = "close" }
         assert!(value["properties"]["gestures"].is_object());
         for key in [
             "min_segment_px",
-            "tolerance_deg",
             "fuzz",
             "initial_stay_timeout_ms",
+            "stay_timeout_ms",
             "stroke",
             "modifiers",
             "trigger",

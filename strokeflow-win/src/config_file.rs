@@ -9,10 +9,8 @@ pub const DEFAULT_CONFIG: &str = r#"# strokeflow 配置，改完重启 strokeflo
 # 动作类型：keys（按键序列）、shell（命令行）、window（窗口操作）、launch（启动应用）、web_search（网页搜索）。
 
 [recognizer]
-# 一段方向至少要移动的像素数
+# 一段方向至少要移动的像素数；实际取它与「起手屏幕宽度的 2.5%」的较大者
 min_segment_px = 24.0
-# 方向容差（度），取值 (0, 22.5]
-tolerance_deg = 22.5
 # 模糊匹配允许的方向差异数。默认 0：否则随手画的两段笔画也会命中「关闭」
 fuzz = 0
 

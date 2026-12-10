@@ -8,9 +8,9 @@ use gesture_core::recognizer::Point;
 use windows::Win32::Foundation::HWND;
 
 use crate::executor;
-use crate::hook::InputEvent;
+use crate::hook::{self, InputEvent};
 use crate::overlay::DrawCmd;
-use crate::session::{Outcome, Session};
+use crate::session::{ModifierOutcome, Outcome, Session};
 use crate::window_info;
 
 /// 正在进行的一笔手势。
@@ -42,15 +42,26 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                     trigger,
                     modifiers,
                     window_info::describe(target),
+                    window_info::screen_width_at(point.x as i32, point.y as i32),
                 );
                 current = Some(Current { session, target, start: point, last: point, label: None });
                 let _ = draw.send(DrawCmd::Begin(point));
             }
             InputEvent::Modifier { modifier } => {
                 let Some(active) = current.as_mut() else { continue };
-                // 要求在修饰键上执行的规则：事件一到就执行，不等松手
-                if let Some(action) = active.session.modifier_event(modifier, &config) {
-                    executor::run(&action, active.target, active.start, active.last);
+                match active.session.modifier_event(modifier, &config) {
+                    ModifierOutcome::Nothing => {}
+                    ModifierOutcome::Run(action) => {
+                        executor::run(&action, active.target, active.start, active.last)
+                    }
+                    ModifierOutcome::Takeover(action) => {
+                        // 动作接管后续修饰键：它不关心的修饰键放行给目标窗口
+                        executor::takeover_start(&action);
+                        hook::set_passed_through(&action.passed_through_modifiers());
+                    }
+                    ModifierOutcome::TakeoverModifier(action) => {
+                        executor::run(&action, active.target, active.start, active.last)
+                    }
                 }
                 update_label(active, &config, &draw);
             }
@@ -64,13 +75,19 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
             InputEvent::Up { point } => {
                 let Some(active) = current.take() else { continue };
                 let _ = draw.send(DrawCmd::End);
+                let takeover = active.session.takeover().cloned();
                 let trigger = active.session.trigger();
-                match active.session.finish(point, &config) {
+                let outcome = active.session.finish(point, &config);
+                if let Some(action) = takeover {
+                    executor::takeover_end(&action);
+                }
+                hook::set_passed_through(&[]);
+                match outcome {
                     Outcome::Action(action) => {
                         executor::run(&action, active.target, active.start, point)
                     }
-                    // 已经在修饰键事件上执行过，松手不再重复
-                    Outcome::ExecutedOnModifier => {}
+                    // 已经在修饰键事件上执行过，或起手了却没命中：都吞掉，不放行点击
+                    Outcome::ExecutedOnModifier | Outcome::Canceled => {}
                     Outcome::PassThroughClick => executor::replay_click(trigger),
                 }
             }
@@ -78,6 +95,7 @@ fn run(config: Config, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                 // 起手前静止超时：这次按下还原成普通拖拽
                 current = None;
                 let _ = draw.send(DrawCmd::End);
+                hook::set_passed_through(&[]);
                 executor::replay_button_down(trigger);
             }
         }

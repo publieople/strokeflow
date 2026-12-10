@@ -5,11 +5,11 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gesture_core::config::{Modifier, TriggerKey};
+use gesture_core::config::{modifier_mask, Modifier, TriggerKey, INITIAL_MOVE_PX};
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
@@ -31,8 +31,17 @@ pub const REPLAY_MARK: u32 = 0x5354_4F4B;
 const WHEEL_MODIFIER_INTERVAL: Duration = Duration::from_millis(100);
 /// 手势结束后这段时间内的滚轮仍然吞掉，免得被目标窗口解释成别的功能（WGestures 用 300 ms）。
 const WHEEL_AFTER_MODIFIER: Duration = Duration::from_millis(300);
-/// 起手前指针至少要离开起点这么多像素才算移动（WGestures 的 InitialValidMove）。
-const INITIAL_VALID_MOVE: f64 = 5.0;
+/// 接管期间放行给目标窗口的修饰键位掩码：这些事件不拦也不上报。
+static PASSED_THROUGH: AtomicU16 = AtomicU16::new(0);
+
+/// 设置接管期间要放行的修饰键（WGestures 的 filteredModifiers）；传空表示全部拦下。
+pub fn set_passed_through(modifiers: &[Modifier]) {
+    PASSED_THROUGH.store(modifier_mask(modifiers), Ordering::Relaxed);
+}
+
+fn passed_through(modifier: Modifier) -> bool {
+    PASSED_THROUGH.load(Ordering::Relaxed) & modifier.bit() != 0
+}
 
 pub enum InputEvent {
     Down {
@@ -165,8 +174,7 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
             let button = button_of(message, info);
             if state.capture.is_some() {
                 // 手势进行中，另一个鼠标键按下就是修饰键
-                send_modifier(state, modifier_of(button), now);
-                return true;
+                return send_modifier(state, modifier_of(button), now);
             }
             if !state.triggers.contains(&button) {
                 return false;
@@ -190,8 +198,7 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
         }
         WM_LBUTTONDOWN => {
             if state.capture.is_some() {
-                send_modifier(state, Modifier::LeftButtonDown, now);
-                return true;
+                return send_modifier(state, Modifier::LeftButtonDown, now);
             }
             false
         }
@@ -199,6 +206,9 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
             let delta = (info.mouseData >> 16) as i16;
             if state.capture.is_some() {
                 let modifier = if delta > 0 { Modifier::WheelForward } else { Modifier::WheelBackward };
+                if passed_through(modifier) {
+                    return false;
+                }
                 let fresh = state
                     .last_wheel_modifier
                     .is_none_or(|last| now.duration_since(last) >= WHEEL_MODIFIER_INTERVAL);
@@ -258,12 +268,17 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
     }
 }
 
-unsafe fn send_modifier(state: &mut State, modifier: Modifier, now: Instant) {
+/// 上报一次修饰键事件；返回是否拦下它（放行给目标窗口的不拦也不上报）。
+unsafe fn send_modifier(state: &mut State, modifier: Modifier, now: Instant) -> bool {
+    if passed_through(modifier) {
+        return false;
+    }
     state.last_modifier = Some(now);
     if let Some(capture) = state.capture.as_mut() {
         capture.started = true;
     }
     let _ = state.events.send(InputEvent::Modifier { modifier });
+    true
 }
 
 /// 鼠标键按下或抬起对应哪个起手键；X 键看高 16 位是 1 还是 2。
@@ -293,7 +308,7 @@ fn modifier_of(button: TriggerKey) -> Modifier {
 
 /// 指针是否已经离开起点足够远。
 fn leaves_start(start: Point, point: Point) -> bool {
-    (point.x - start.x).hypot(point.y - start.y) > INITIAL_VALID_MOVE
+    (point.x - start.x).hypot(point.y - start.y) > INITIAL_MOVE_PX
 }
 
 /// 起手前静止超时后又移动：这次按下应当还原成普通拖拽。

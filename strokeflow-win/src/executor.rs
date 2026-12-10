@@ -57,7 +57,54 @@ pub fn run(action: &Action, target: HWND, start: Point, end: Point) {
                 open(&search_target(template, &text));
             }
         }
+        // WGestures 的 ChangeAudioVolume.Execute：按一次静音
+        Action::Volume { .. } => send_chord(&["volume_mute".to_string()]),
+        Action::TaskSwitcher => task_switcher(),
     }
+}
+
+/// 接管开始（WGestures 的 GestureRecognized）。
+pub fn takeover_start(action: &Action) {
+    match action {
+        // 先加后减一次音量，净效果为零
+        Action::Volume { .. } => send_keys(&KeySequence::Chords(vec![
+            vec!["volume_up".to_string()],
+            vec!["volume_down".to_string()],
+        ])),
+        // 按住 Alt 并按一下 Tab，Alt 一直按到手势结束
+        Action::TaskSwitcher => {
+            send_key("alt", false);
+            send_key("tab", false);
+            send_key("tab", true);
+        }
+        _ => {}
+    }
+}
+
+/// 接管结束（WGestures 的 GestureEnded）。
+pub fn takeover_end(action: &Action) {
+    if let Action::TaskSwitcher = action {
+        send_key("alt", true);
+    }
+}
+
+/// WGestures 的 TaskSwitcher.Execute：Alt+Tab，Tab 按下后等 20 ms 再松开。
+fn task_switcher() {
+    send_key("alt", false);
+    send_key("tab", false);
+    std::thread::sleep(Duration::from_millis(20));
+    send_key("tab", true);
+    send_key("alt", true);
+}
+
+/// 单独按下或松开一个键。
+fn send_key(name: &str, release: bool) {
+    let Some(code) = keys::virtual_key(name) else {
+        eprintln!("strokeflow: 认不出的键：{name}");
+        return;
+    };
+    let inputs = [key_input(code, release)];
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
 /// 没命中规则时把这次按键原样放行：在当前位置补发一次按下 + 抬起。

@@ -1,14 +1,16 @@
 //! 目标窗口 → 进程名与标题，喂给 gesture-core 的按应用匹配；
 //! 另给执行器提供根窗口、进程号、进程目录，以及「是不是终端窗口」的判断。
 
+use std::mem::size_of;
 use std::path::PathBuf;
 
 use gesture_core::config::WindowInfo;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, GA_ROOT,
@@ -31,6 +33,23 @@ pub fn describe(window: HWND) -> WindowInfo {
     // 上一笔手势的覆盖层可能还没隐藏，命中自己的窗口就退回前台窗口
     let target = if is_own(window) { unsafe { GetForegroundWindow() } } else { window };
     WindowInfo { process: process_name(target), app_id: None, title: title(target) }
+}
+
+/// 起手点所在屏幕的宽度（像素）；取不到返回 None。
+/// WGestures 用它算有效移动阈值（屏幕宽度的 2.5%）。
+pub fn screen_width_at(x: i32, y: i32) -> Option<f64> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let width = info.rcMonitor.right - info.rcMonitor.left;
+        (width > 0).then_some(width as f64)
+    }
 }
 
 /// 顶层根窗口：窗口操作要作用在它上面，命中子窗口时往上找。

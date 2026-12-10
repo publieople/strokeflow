@@ -5,7 +5,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
@@ -14,14 +15,15 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
-    OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, PeekMessageW, RegisterClassExW, ShowWindow, UpdateLayeredWindow, MSG,
-    PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, PeekMessageW, RegisterClassExW, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::wide;
@@ -44,10 +46,19 @@ const SLACK: i32 = 128;
 /// 轨迹颜色 #2f5bff。
 const COLOR: (u32, u32, u32) = (47, 91, 255);
 
-/// 手势名提示窗的尺寸与相对光标的偏移。
-const HINT_WIDTH: i32 = 480;
-const HINT_HEIGHT: i32 = 40;
-const HINT_OFFSET: i32 = 18;
+/// 手势名提示：字号、底框与留白。
+const HINT_WIDTH: i32 = 640;
+const HINT_HEIGHT: i32 = 72;
+const HINT_FONT_PX: i32 = 28;
+const HINT_PADDING: i32 = 12;
+/// 提示框相对光标的位置：右上角，避开轨迹。
+const HINT_OFFSET_X: i32 = 22;
+const HINT_OFFSET_Y: i32 = 14;
+/// 底框颜色与不透明度。
+const HINT_BOX: (u32, u32, u32) = (24, 24, 28);
+const HINT_BOX_ALPHA: u32 = 215;
+/// 松手后提示再留多久。
+const HINT_LINGER: Duration = Duration::from_millis(900);
 
 pub fn spawn(commands: Receiver<DrawCmd>) {
     std::thread::Builder::new()
@@ -62,16 +73,18 @@ unsafe fn run(commands: Receiver<DrawCmd>) {
     let mut layer: Option<Layer> = None;
     let mut trail: Vec<(i32, i32)> = Vec::new();
     let mut cursor = (0, 0);
-    for command in commands {
-        match command {
-            DrawCmd::Begin(point) => {
+    let mut hint_until: Option<Instant> = None;
+    loop {
+        match commands.recv_timeout(Duration::from_millis(50)) {
+            Ok(DrawCmd::Begin(point)) => {
                 trail.clear();
                 cursor = (point.x as i32, point.y as i32);
                 trail.push(cursor);
                 layer = None;
+                hint_until = None;
                 hint.show(None, cursor);
             }
-            DrawCmd::Point(point) => {
+            Ok(DrawCmd::Point(point)) => {
                 let current = (point.x as i32, point.y as i32);
                 cursor = current;
                 let Some(&previous) = trail.last() else { continue };
@@ -93,12 +106,24 @@ unsafe fn run(commands: Receiver<DrawCmd>) {
                 updated.present();
                 layer = Some(updated);
             }
-            DrawCmd::Label(name) => hint.show(name.as_deref(), cursor),
-            DrawCmd::End => {
+            Ok(DrawCmd::Label(name)) => {
+                hint.show(name.as_deref(), cursor);
+                hint_until = None;
+            }
+            Ok(DrawCmd::End) => {
                 layer = None;
                 trail.clear();
                 let _ = ShowWindow(trail_window, SW_HIDE);
+                // 提示不跟着轨迹一起消失，留一会儿让人看清
+                hint_until = Some(Instant::now() + HINT_LINGER);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some(deadline) = hint_until {
+            if Instant::now() >= deadline {
                 hint.show(None, cursor);
+                hint_until = None;
             }
         }
         drain_messages();
@@ -230,8 +255,9 @@ impl Drop for Layer {
     }
 }
 
-/// 手势名提示：单独的分层窗口。GDI 只会往 32 位位图里写 RGB、不写 alpha，
-/// 所以先画进两块颜色通道（红=文字、蓝=描边），再按通道亮度补上 alpha 并预乘。
+/// 手势名提示：单独的分层窗口，白字加深色底框，放在光标右上角避开轨迹。
+/// GDI 只会往 32 位位图里写 RGB、不写 alpha，所以用两个颜色通道分别标记文字和底框，
+/// 画完再按通道亮度补上 alpha 并预乘。
 struct Hint {
     hwnd: HWND,
     dc: HDC,
@@ -247,7 +273,7 @@ impl Hint {
         let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
         let face = wide("Microsoft YaHei");
         let font = CreateFontW(
-            -18,
+            -HINT_FONT_PX,
             0,
             0,
             0,
@@ -265,7 +291,7 @@ impl Hint {
         Self { hwnd, dc, bitmap, previous, font, bits }
     }
 
-    /// 显示或收起手势名；文字画在光标右下方。
+    /// 显示或收起手势名；文字画在光标右上角的深色底框里。
     unsafe fn show(&self, text: Option<&str>, at: (i32, i32)) {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -275,40 +301,65 @@ impl Hint {
         let previous_font = SelectObject(self.dc, HGDIOBJ(self.font.0));
         SetBkMode(self.dc, TRANSPARENT);
         let mut text = wide(text);
-        // 先在四个方向上画蓝色描边，再画红色文字
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            SetTextColor(self.dc, COLORREF(0x00FF_0000));
-            let mut rect = RECT { left: dx, top: dy, right: HINT_WIDTH + dx, bottom: HINT_HEIGHT + dy };
-            DrawTextW(
-                self.dc,
-                &mut text,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+        let mut measured = RECT { left: 0, top: 0, right: HINT_WIDTH, bottom: HINT_HEIGHT };
+        DrawTextW(self.dc, &mut text, &mut measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        let text_width = measured.right - measured.left;
+        let text_height = measured.bottom - measured.top;
+        let box_width = (text_width + HINT_PADDING * 2).min(HINT_WIDTH);
+        let box_height = (text_height + HINT_PADDING * 2).min(HINT_HEIGHT);
+        // 底框走蓝色通道
+        for y in 0..box_height {
+            for x in 0..box_width {
+                *self.bits.add((y * HINT_WIDTH + x) as usize) = 0x0000_00FF;
+            }
         }
+        // 文字走红色通道
         SetTextColor(self.dc, COLORREF(0x0000_00FF));
-        let mut rect = RECT { left: 0, top: 0, right: HINT_WIDTH, bottom: HINT_HEIGHT };
-        DrawTextW(
-            self.dc,
-            &mut text,
-            &mut rect,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        let mut rect = RECT {
+            left: HINT_PADDING,
+            top: HINT_PADDING,
+            right: HINT_PADDING + text_width,
+            bottom: HINT_PADDING + text_height,
+        };
+        DrawTextW(self.dc, &mut text, &mut rect, DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(self.dc, previous_font);
         for index in 0..(HINT_WIDTH * HINT_HEIGHT) as usize {
             let pixel = self.bits.add(index);
             let text_alpha = (*pixel >> 16) & 0xff;
-            let outline_alpha = *pixel & 0xff;
+            let box_alpha = (*pixel & 0xff) * HINT_BOX_ALPHA / 255;
             *pixel = if text_alpha > 0 {
                 // 白字：预乘后三个通道都等于 alpha
-                (text_alpha << 24) | (text_alpha << 16) | (text_alpha << 8) | text_alpha
+                let alpha = text_alpha.max(box_alpha);
+                (alpha << 24) | (alpha << 16) | (alpha << 8) | alpha
+            } else if box_alpha > 0 {
+                let (red, green, blue) = HINT_BOX;
+                (box_alpha << 24)
+                    | (red * box_alpha / 255) << 16
+                    | (green * box_alpha / 255) << 8
+                    | (blue * box_alpha / 255)
             } else {
-                // 黑描边：预乘后只剩 alpha
-                outline_alpha << 24
+                0
             };
         }
+        // 放在光标右上角；顶部放不下就改放光标下方
+        let left = at.0 + HINT_OFFSET_X;
+        let top = if at.1 - box_height - HINT_OFFSET_Y >= 0 {
+            at.1 - box_height - HINT_OFFSET_Y
+        } else {
+            at.1 + HINT_OFFSET_Y
+        };
         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-        present(self.hwnd, self.dc, (at.0 + HINT_OFFSET, at.1 + HINT_OFFSET), (HINT_WIDTH, HINT_HEIGHT));
+        present(self.hwnd, self.dc, (left, top), (HINT_WIDTH, HINT_HEIGHT));
+        // 压在轨迹之上
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -403,5 +454,13 @@ mod tests {
     fn the_trail_bounds_leave_room_for_the_line_width() {
         let (left, top, right, bottom) = bounds(&[(10, 20), (30, 40)]);
         assert_eq!((left, top, right, bottom), (10 - PADDING, 20 - PADDING, 30 + PADDING, 40 + PADDING));
+    }
+
+    #[test]
+    fn the_hint_stays_up_long_enough_to_read() {
+        // 提示在松手后至少留 0.5 秒
+        assert!(HINT_LINGER >= Duration::from_millis(500));
+        // 字号比上一轮的 18 像素大
+        assert!(HINT_FONT_PX > 18);
     }
 }

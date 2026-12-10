@@ -2,8 +2,9 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN,
-    VK_VOLUME_MUTE, VK_VOLUME_UP,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_5,
+    VK_OEM_6, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 /// 单个按键名对应的虚拟键码；认不出返回 `None`。
@@ -35,6 +36,18 @@ pub fn virtual_key(name: &str) -> Option<u16> {
         "volume_up" | "vol_up" => VK_VOLUME_UP.0,
         "volume_down" | "vol_down" => VK_VOLUME_DOWN.0,
         "volume_mute" | "mute" => VK_VOLUME_MUTE.0,
+        // 键盘符号键与多媒体键：名字与 WGestures 配置里的 VirtualKeyCode 一致
+        "oem_plus" => VK_OEM_PLUS.0,
+        "oem_minus" => VK_OEM_MINUS.0,
+        "oem_period" => VK_OEM_PERIOD.0,
+        "oem_4" => VK_OEM_4.0,
+        "oem_5" => VK_OEM_5.0,
+        "oem_6" => VK_OEM_6.0,
+        "oem_7" => VK_OEM_7.0,
+        "numpad0" => VK_NUMPAD0.0,
+        "media_next_track" => VK_MEDIA_NEXT_TRACK.0,
+        "media_prev_track" => VK_MEDIA_PREV_TRACK.0,
+        "media_play_pause" => VK_MEDIA_PLAY_PAUSE.0,
         "pagedown" | "pgdn" => VK_NEXT.0,
         // 字母和数字的虚拟键码就是 ASCII 大写
         single if single.len() == 1 && single.as_bytes()[0].is_ascii_alphanumeric() => {
@@ -88,5 +101,22 @@ mod tests {
         assert_eq!(virtual_key("volume_up"), Some(0xAF));
         assert_eq!(virtual_key("volume_down"), Some(0xAE));
         assert_eq!(virtual_key("volume_mute"), Some(0xAD));
+    }
+
+    #[test]
+    fn symbol_and_media_keys_match_the_wgestures_key_codes() {
+        assert_eq!(virtual_key("oem_plus"), Some(187));
+        assert_eq!(virtual_key("oem_minus"), Some(189));
+        assert_eq!(virtual_key("oem_period"), Some(190));
+        assert_eq!(virtual_key("oem_4"), Some(219));
+        assert_eq!(virtual_key("oem_5"), Some(220));
+        assert_eq!(virtual_key("oem_6"), Some(221));
+        assert_eq!(virtual_key("oem_7"), Some(222));
+        assert_eq!(virtual_key("numpad0"), Some(96));
+        assert_eq!(virtual_key("media_next_track"), Some(176));
+        assert_eq!(virtual_key("media_prev_track"), Some(177));
+        assert_eq!(virtual_key("media_play_pause"), Some(179));
+        // 名字忽略大小写
+        assert_eq!(virtual_key("OEM_PLUS"), Some(187));
     }
 }

@@ -3,6 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::Modifier;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
@@ -24,7 +26,22 @@ pub enum Action {
     Launch { command: String },
     /// 用默认浏览器打开搜索页；模板里的 {query} 由后端替换为选中的文字
     WebSearch { template: String },
+    /// 音量控制（对应 WGestures 的 ChangeAudioVolume）：普通执行按一次静音；
+    /// 命中后接管滚轮与中键，滚轮前滚加音量、后滚减音量、中键静音。
+    Volume { delta: u32 },
+    /// 任务切换（对应 WGestures 的 TaskSwitcher）：Alt+Tab；
+    /// 命中后按住 Alt 并按 Tab，手势结束时才松开 Alt。
+    TaskSwitcher,
 }
+
+/// WGestures 的 GestureModifier.All：钩子会拦下的鼠标修饰键（不含 X1/X2）。
+pub const HOOKED_MODIFIERS: [Modifier; 5] = [
+    Modifier::WheelForward,
+    Modifier::WheelBackward,
+    Modifier::MiddleButtonDown,
+    Modifier::LeftButtonDown,
+    Modifier::RightButtonDown,
+];
 
 /// 一段组合键，或按顺序执行的多段组合键。
 /// 写成 ["ctrl", "w"] 就是一段；写成 [["ctrl", "tab"], ["ctrl", "w"]] 就是多段。
@@ -33,6 +50,51 @@ pub enum Action {
 pub enum KeySequence {
     Chord(Vec<String>),
     Chords(Vec<Vec<String>>),
+}
+
+impl Action {
+    /// 命中后是否接管后续的鼠标修饰键事件，以及继续观察哪些修饰键
+    /// （对应 WGestures 的 IGestureModifiersAware.observeModifiers）。
+    pub fn observed_modifiers(&self) -> Option<Vec<Modifier>> {
+        match self {
+            Action::Volume { .. } => Some(vec![
+                Modifier::WheelForward,
+                Modifier::WheelBackward,
+                Modifier::MiddleButtonDown,
+            ]),
+            Action::TaskSwitcher => Some(vec![]),
+            _ => None,
+        }
+    }
+
+    /// 接管期间某个修饰键事件对应的动作（对应 ModifierTriggered）。
+    pub fn on_modifier(&self, modifier: Modifier) -> Option<Action> {
+        match self {
+            Action::Volume { delta } => {
+                let key = match modifier {
+                    Modifier::WheelForward => "volume_up",
+                    Modifier::WheelBackward => "volume_down",
+                    Modifier::MiddleButtonDown => "volume_mute",
+                    _ => return None,
+                };
+                let times = (*delta).max(1) as usize;
+                Some(Action::Keys { sequence: KeySequence::Chords(vec![vec![key.to_string()]; times]) })
+            }
+            _ => None,
+        }
+    }
+
+    /// 接管期间要放行给目标窗口的修饰键：WGestures 的 All 减去它继续观察的。
+    pub fn passed_through_modifiers(&self) -> Vec<Modifier> {
+        match self.observed_modifiers() {
+            None => vec![],
+            Some(observed) => HOOKED_MODIFIERS
+                .iter()
+                .copied()
+                .filter(|modifier| !observed.contains(modifier))
+                .collect(),
+        }
+    }
 }
 
 impl KeySequence {
@@ -129,6 +191,64 @@ mod tests {
                 auto_set_working_dir: true,
             }
         );
+    }
+
+    #[test]
+    fn volume_takes_over_the_wheel_and_the_middle_button() {
+        let volume = Action::Volume { delta: 2 };
+        assert_eq!(
+            volume.observed_modifiers(),
+            Some(vec![Modifier::WheelForward, Modifier::WheelBackward, Modifier::MiddleButtonDown])
+        );
+        // 接管期间滚轮前滚 = 加音量，按 delta 的次数发
+        assert_eq!(
+            volume.on_modifier(Modifier::WheelForward),
+            Some(Action::Keys {
+                sequence: KeySequence::Chords(vec![vec!["volume_up".into()], vec!["volume_up".into()]])
+            })
+        );
+        assert_eq!(
+            volume.on_modifier(Modifier::WheelBackward),
+            Some(Action::Keys {
+                sequence: KeySequence::Chords(vec![vec!["volume_down".into()], vec!["volume_down".into()]])
+            })
+        );
+        assert_eq!(
+            volume.on_modifier(Modifier::MiddleButtonDown),
+            Some(Action::Keys {
+                sequence: KeySequence::Chords(vec![vec!["volume_mute".into()], vec!["volume_mute".into()]])
+            })
+        );
+        // 不观察的修饰键不响应
+        assert_eq!(volume.on_modifier(Modifier::LeftButtonDown), None);
+        // 左右键按下放行给目标窗口
+        assert_eq!(
+            volume.passed_through_modifiers(),
+            vec![Modifier::LeftButtonDown, Modifier::RightButtonDown]
+        );
+    }
+
+    #[test]
+    fn the_task_switcher_observes_nothing_and_passes_everything_through() {
+        let switcher = Action::TaskSwitcher;
+        assert_eq!(switcher.observed_modifiers(), Some(vec![]));
+        assert_eq!(switcher.on_modifier(Modifier::WheelForward), None);
+        assert_eq!(switcher.passed_through_modifiers(), HOOKED_MODIFIERS.to_vec());
+    }
+
+    #[test]
+    fn ordinary_actions_do_not_take_over() {
+        let keys = Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".into(), "c".into()]) };
+        assert_eq!(keys.observed_modifiers(), None);
+        assert!(keys.passed_through_modifiers().is_empty());
+    }
+
+    #[test]
+    fn the_new_actions_parse_from_toml() {
+        let volume: Action = toml::from_str("type = \"volume\"\ndelta = 1").unwrap();
+        assert_eq!(volume, Action::Volume { delta: 1 });
+        let switcher: Action = toml::from_str("type = \"task_switcher\"").unwrap();
+        assert_eq!(switcher, Action::TaskSwitcher);
     }
 
     #[test]
