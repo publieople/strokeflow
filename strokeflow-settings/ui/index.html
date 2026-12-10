@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>strokeflow 设置</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="side">
+      <div class="brand">
+        <svg viewBox="0 0 128 128" width="22" height="22" aria-hidden="true">
+          <rect x="4" y="4" width="120" height="120" rx="28" fill="#6474c7"/>
+          <polyline points="36,42 92,42 36,86 92,86" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>strokeflow</span>
+      </div>
+      <nav id="nav"></nav>
+      <div class="side-foot" id="version"></div>
+    </aside>
+    <main id="main">
+      <header id="head">
+        <h1 id="title"></h1>
+        <p id="subtitle"></p>
+      </header>
+      <div id="page" class="scroll"></div>
+    </main>
+    <footer id="bar">
+      <span id="status"></span>
+      <span class="hint">改动保存后，重启 strokeflow 才生效</span>
+      <button class="btn" id="revert">放弃更改</button>
+      <button class="btn" id="save">保存</button>
+      <button class="btn" id="restart">重启 strokeflow</button>
+    </footer>
+  </div>
+  <div id="modal" hidden>
+    <div class="dialog" role="dialog" aria-modal="true">
+      <h3 id="modal-title"></h3>
+      <p id="modal-text"></p>
+      <div class="dialog-actions">
+        <button class="btn" data-act="modal-cancel">取消</button>
+        <button class="btn danger" data-act="modal-ok">删除</button>
+      </div>
+    </div>
+  </div>
+  <datalist id="keynames"></datalist>
+  <script src="app.js"></script>
+</body>
+</html>

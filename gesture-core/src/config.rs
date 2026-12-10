@@ -79,6 +79,9 @@ pub struct GestureRule {
     /// 命中后不等松手，修饰键事件一到就执行，并且之后不再跟踪移动（WGestures 的 ExecuteOnModifier）
     #[serde(default)]
     pub execute_on_modifier: bool,
+    /// 关掉的规则不参与匹配、也不占用起手键；写回配置时只有关掉的才落盘
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
     /// 手势名，识别出来时显示在屏幕上
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -86,6 +89,14 @@ pub struct GestureRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppRule>,
     pub action: Action,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 /// 起手用的鼠标键，与 WGestures 的 GestureTriggerButton 对应。
@@ -253,6 +264,9 @@ pub struct GeneralConfig {
     pub pause_resume_hotkey: Vec<String>,
     /// 开机自动运行
     pub auto_start: bool,
+    /// 整体禁用手势的应用：可执行文件名，忽略大小写；空表示不启用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_apps: Vec<String>,
 }
 
 impl Default for GeneralConfig {
@@ -260,6 +274,7 @@ impl Default for GeneralConfig {
         Self {
             pause_resume_hotkey: vec!["ctrl".into(), "shift".into(), "alt".into(), "w".into()],
             auto_start: false,
+            disabled_apps: Vec::new(),
         }
     }
 }
@@ -308,6 +323,13 @@ impl AppRule {
     }
 }
 
+/// 整体禁用手势的名单里有没有这个进程名；按可执行文件名忽略大小写比较。
+///
+/// 名单里的应用不匹配任何规则（包括只对这个应用生效的规则）；拿不到进程名时不算命中。
+pub fn app_disabled(disabled_apps: &[String], process: Option<&str>) -> bool {
+    process.is_some_and(|name| disabled_apps.iter().any(|app| app.eq_ignore_ascii_case(name)))
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Config, toml::de::Error> {
         toml::from_str(text)
@@ -321,6 +343,9 @@ impl Config {
     pub fn triggers(&self) -> Vec<TriggerKey> {
         let mut found = Vec::new();
         for rule in &self.gestures {
+            if !rule.enabled {
+                continue;
+            }
             if !found.contains(&rule.trigger) {
                 found.push(rule.trigger);
             }
@@ -337,11 +362,14 @@ impl Config {
         trigger: TriggerKey,
         window: &WindowInfo,
     ) -> Option<&GestureRule> {
+        if app_disabled(&self.general.disabled_apps, window.process.as_deref()) {
+            return None;
+        }
         let mask = modifier_mask(modifiers);
         let mut best: Option<((bool, usize), &GestureRule)> = None;
         let mut ambiguous = false;
         for rule in &self.gestures {
-            if rule.trigger != trigger || modifier_mask(&rule.modifiers) != mask {
+            if !rule.enabled || rule.trigger != trigger || modifier_mask(&rule.modifiers) != mask {
                 continue;
             }
             let scoped = rule.app.is_some();
@@ -438,6 +466,39 @@ action = { type = "shell", command = "echo hi" }
         );
         // 默认不启用起始停留超时，已有配置的行为不变
         assert_eq!(cfg.recognizer.initial_stay_timeout_ms, 0);
+    }
+
+    #[test]
+    fn a_disabled_app_matches_no_rule() {
+        let mut cfg = config();
+        cfg.general.disabled_apps = vec!["Game.EXE".into()];
+        let game = WindowInfo { process: Some("game.exe".into()), ..Default::default() };
+        assert!(cfg.lookup(&[E, S], &[], TriggerKey::Right, &game).is_none());
+        // 只对这个应用生效的规则同样不触发
+        cfg.general.disabled_apps = vec!["chrome.exe".into()];
+        let chrome = WindowInfo { process: Some("Chrome.EXE".into()), ..Default::default() };
+        assert!(cfg.lookup(&[W], &[], TriggerKey::Right, &chrome).is_none());
+    }
+
+    #[test]
+    fn apps_outside_the_list_still_match() {
+        let mut cfg = config();
+        cfg.general.disabled_apps = vec!["game.exe".into()];
+        let chrome = WindowInfo { process: Some("chrome.exe".into()), ..Default::default() };
+        assert!(cfg.lookup(&[E, S], &[], TriggerKey::Right, &chrome).is_some());
+        // 拿不到进程名时照常匹配，不因为查不到就整体禁掉
+        assert!(cfg.lookup(&[E, S], &[], TriggerKey::Right, &WindowInfo::default()).is_some());
+    }
+
+    #[test]
+    fn an_empty_list_behaves_exactly_as_before() {
+        // 旧配置里没有这个字段：解析出来是空名单，往返也不多写一段
+        let parsed = config();
+        assert!(parsed.general.disabled_apps.is_empty());
+        assert!(!parsed.to_toml().contains("disabled_apps"));
+        assert_eq!(Config::from_toml(&parsed.to_toml()).unwrap(), parsed);
+        let chrome = WindowInfo { process: Some("chrome.exe".into()), ..Default::default() };
+        assert!(parsed.lookup(&[W], &[], TriggerKey::Right, &chrome).is_some());
     }
 
     #[test]
@@ -615,6 +676,61 @@ action = { type = "keys", sequence = ["volume_up"] }
         assert!(cfg
             .lookup(&[E], &[], TriggerKey::Middle, &window)
             .is_none());
+    }
+
+    #[test]
+    fn a_disabled_rule_never_fires_and_does_not_claim_its_trigger() {
+        let cfg = Config::from_toml(
+            r#"
+[recognizer]
+fuzz = 0
+
+[[gestures]]
+stroke = ["E"]
+enabled = false
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["W"]
+trigger = "x1"
+enabled = false
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["N"]
+action = { type = "window", op = "maximize" }
+"#,
+        )
+        .unwrap();
+        let window = WindowInfo::default();
+        // 关掉的规则不命中，也不再让钩子捕获它的起手键
+        assert!(cfg.lookup(&[E], &[], TriggerKey::Right, &window).is_none());
+        assert!(cfg.lookup(&[W], &[], TriggerKey::X1, &window).is_none());
+        assert_eq!(cfg.triggers(), vec![TriggerKey::Right]);
+        // 没写 enabled 的规则照常生效
+        assert_eq!(
+            cfg.lookup(&[N], &[], TriggerKey::Right, &window).unwrap().action,
+            Action::Window { op: WindowOp::Maximize }
+        );
+    }
+
+    #[test]
+    fn rules_are_enabled_by_default_and_only_disabled_ones_are_written() {
+        let on = Config::from_toml(
+            "[[gestures]]\nstroke = [\"N\"]\naction = { type = \"window\", op = \"close\" }",
+        )
+        .unwrap();
+        assert!(on.gestures[0].enabled);
+        assert!(!on.to_toml().contains("enabled"));
+
+        let off = Config::from_toml(
+            "[[gestures]]\nstroke = [\"N\"]\nenabled = false\naction = { type = \"window\", op = \"close\" }",
+        )
+        .unwrap();
+        assert!(!off.gestures[0].enabled);
+        let text = off.to_toml();
+        assert!(text.contains("enabled = false"), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), off);
     }
 
     #[test]
@@ -838,6 +954,7 @@ action = { type = "window", op = "close" }
             "modifiers",
             "trigger",
             "execute_on_modifier",
+            "enabled",
             "name",
             "app",
             "action",

@@ -1,0 +1,111 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! 设置界面入口：把前端的调用转给 strokeflow_settings，自身只负责窗口。
+
+use gesture_core::config::Config;
+use gesture_core::direction::Direction;
+use serde::Serialize;
+use strokeflow_settings::{self as settings, Issue, Page};
+use tauri::Manager;
+
+#[derive(Serialize)]
+struct Loaded {
+    path: String,
+    backup: String,
+    config: Config,
+}
+
+#[derive(Serialize)]
+struct AppInfo {
+    name: &'static str,
+    version: &'static str,
+    license: &'static str,
+    config_path: String,
+    backup_path: String,
+    gestures: usize,
+}
+
+#[tauri::command]
+fn load_config() -> Result<Loaded, String> {
+    let path = settings::config_path()?;
+    let config = settings::load()?;
+    Ok(Loaded { backup: settings::backup_path(&path).display().to_string(), path: path.display().to_string(), config })
+}
+
+#[tauri::command]
+fn save_config(config: Config) -> Result<(), Issue> {
+    settings::save(&config)
+}
+
+#[tauri::command]
+fn restart_strokeflow() -> Result<String, String> {
+    settings::restart()
+}
+
+#[tauri::command]
+fn recognize_stroke(points: Vec<(f64, f64)>, min_segment_px: f64, allow_diagonal: bool) -> Vec<Direction> {
+    settings::recognize(&points, min_segment_px, allow_diagonal)
+}
+
+#[tauri::command]
+fn key_names() -> Vec<String> {
+    settings::key_names()
+}
+
+#[tauri::command]
+fn app_info() -> Result<AppInfo, String> {
+    let path = settings::config_path()?;
+    let gestures = settings::load().map(|config| config.gestures.len()).unwrap_or(0);
+    Ok(AppInfo {
+        name: "strokeflow",
+        version: env!("CARGO_PKG_VERSION"),
+        license: "Apache-2.0",
+        backup_path: settings::backup_path(&path).display().to_string(),
+        config_path: path.display().to_string(),
+        gestures,
+    })
+}
+
+/// 启动时要显示哪一页：托盘菜单的「快速入门」会带参数。
+#[tauri::command]
+fn initial_page(page: tauri::State<'_, Page>) -> &'static str {
+    page.id()
+}
+
+fn main() {
+    let page = settings::page_from_args(&std::env::args().skip(1).collect::<Vec<_>>());
+    let _instance = match settings::acquire() {
+        settings::Instance::AlreadyRunning => {
+            // 已经有窗口开着：把它叫到前面，自己退出，不再开第二个
+            settings::signal(page);
+            return;
+        }
+        settings::Instance::Primary(handle) => handle,
+    };
+    tauri::Builder::default()
+        .manage(page)
+        .invoke_handler(tauri::generate_handler![
+            load_config,
+            save_config,
+            restart_strokeflow,
+            recognize_stroke,
+            key_names,
+            app_info,
+            initial_page
+        ])
+        .setup(move |app| {
+            let window = app.get_webview_window("main").expect("找不到主窗口");
+            // 托盘菜单再点一次：把窗口叫到前面并切到对应页面
+            std::thread::spawn(move || {
+                while let Some(page) = settings::wait_for_show() {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                    let _ = window.eval(&format!("window.strokeflowShow('{}')", page.id()));
+                }
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("启动设置界面失败");
+}

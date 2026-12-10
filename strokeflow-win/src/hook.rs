@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gesture_core::config::{modifier_mask, Modifier, TriggerKey};
+use gesture_core::config::{app_disabled, modifier_mask, Modifier, TriggerKey};
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONUP,
 };
 
-use crate::keys;
 use crate::window_info;
+use strokeflow_win::keys;
 
 /// 放行点击时注入的事件带上这个标记，钩子据此不把它当成新手势。
 /// 实测注入事件的 dwExtraInfo 到钩子里只剩低 32 位，所以标记取 32 位值、也只比低 32 位。
@@ -68,6 +68,8 @@ pub struct HookConfig {
     pub enable_windows_key: bool,
     /// 暂停/继续快捷键；空表示不设
     pub pause_resume_hotkey: Vec<String>,
+    /// 整体禁用手势的应用（可执行文件名，忽略大小写）；空表示不启用
+    pub disabled_apps: Vec<String>,
 }
 
 struct Capture {
@@ -91,6 +93,8 @@ struct State {
     enable_windows_key: bool,
     /// 暂停/继续快捷键的键码，最后一个是主键
     hotkey: Vec<u16>,
+    /// 整体禁用手势的应用（可执行文件名，忽略大小写）
+    disabled_apps: Vec<String>,
     /// 快捷键主键已经按下并切换过：按住不放的重复按键不再反复切换
     hotkey_down: bool,
     capture: Option<Capture>,
@@ -135,6 +139,7 @@ pub fn spawn(events: Sender<InputEvent>, config: HookConfig) {
                     disable_in_fullscreen: config.disable_in_fullscreen,
                     enable_windows_key: config.enable_windows_key,
                     hotkey,
+                    disabled_apps: config.disabled_apps,
                     hotkey_down: false,
                     capture: None,
                     virtual_gesturing: false,
@@ -181,6 +186,29 @@ pub fn print_stats() {
     let average = TOTAL_NANOS.load(Ordering::Relaxed) as f64 / count as f64 / 1_000_000.0;
     let over = OVER_BUDGET.load(Ordering::Relaxed);
     eprintln!("strokeflow: 钩子回调 {count} 次，最长 {max:.3} ms，平均 {average:.4} ms，超过 1 ms 的 {over} 次");
+}
+
+/// 暂停与继续的唯一入口：全局快捷键和托盘菜单都走这里；返回切换后的状态。
+pub fn toggle_pause() -> bool {
+    let paused = !PAUSED.load(Ordering::Relaxed);
+    PAUSED.store(paused, Ordering::Relaxed);
+    eprintln!("strokeflow: {}", if paused { "已暂停手势" } else { "已继续手势" });
+    crate::tray::refresh();
+    paused
+}
+
+/// 当前是否处于暂停。
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+/// 把进行中的手势收尾：发一次 Up，并清掉捕获与 Windows 键触发状态。
+fn finish_capture(state: &mut State, point: Point) {
+    if state.capture.is_some() {
+        let _ = state.events.send(InputEvent::Up { point });
+        state.capture = None;
+    }
+    state.virtual_gesturing = false;
 }
 
 /// 设置接管期间要放行的修饰键（WGestures 的 filteredModifiers）；传空表示全部拦下。
@@ -260,6 +288,8 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
     }
     state.last_point = point;
     if PAUSED.load(Ordering::Relaxed) {
+        // 托盘菜单切到暂停时钩子线程不知道，这里把进行中的手势收尾
+        finish_capture(state, point);
         return false;
     }
     let now = Instant::now();
@@ -362,10 +392,16 @@ unsafe fn start_capture(
     raw: POINT,
     virtual_gesture: bool,
 ) -> bool {
+    let window = target_window(raw);
+    // 名单里的应用整体禁用手势：这次按下原样放行，右键菜单与拖拽照常；名单为空时不查进程名
+    if !state.disabled_apps.is_empty()
+        && app_disabled(&state.disabled_apps, window_info::process_name(HWND(window as *mut c_void)).as_deref())
+    {
+        return false;
+    }
     if state.disable_in_fullscreen && window_info::is_fullscreen() {
         return false;
     }
-    let window = target_window(raw);
     let mut modifiers = held_modifiers();
     if virtual_gesture {
         modifiers.retain(|modifier| *modifier != Modifier::Meta);
@@ -393,16 +429,9 @@ unsafe fn handle_key(state: &mut State, key: VIRTUAL_KEY, down: bool, up: bool) 
             let modifiers = &state.hotkey[..state.hotkey.len() - 1];
             if down && !state.hotkey_down && modifiers.iter().all(|code| is_down(VIRTUAL_KEY(*code))) {
                 state.hotkey_down = true;
-                let paused = !PAUSED.load(Ordering::Relaxed);
-                PAUSED.store(paused, Ordering::Relaxed);
-                eprintln!("strokeflow: {}", if paused { "已暂停手势" } else { "已继续手势" });
-                if paused {
+                if toggle_pause() {
                     // 暂停时把进行中的手势收尾
-                    if state.capture.is_some() {
-                        let _ = state.events.send(InputEvent::Up { point: state.last_point });
-                        state.capture = None;
-                    }
-                    state.virtual_gesturing = false;
+                    finish_capture(state, state.last_point);
                 }
                 return true;
             }
@@ -546,6 +575,15 @@ mod tests {
 
     fn at(x: f64, y: f64) -> Point {
         Point { x, y }
+    }
+
+    #[test]
+    fn toggling_pause_flips_the_flag() {
+        let before = is_paused();
+        assert_eq!(toggle_pause(), !before);
+        assert_eq!(is_paused(), !before);
+        assert_eq!(toggle_pause(), before);
+        assert_eq!(is_paused(), before);
     }
 
     #[test]

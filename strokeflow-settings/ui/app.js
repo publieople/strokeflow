@@ -1,0 +1,982 @@
+'use strict';
+
+const { invoke } = window.__TAURI__.core;
+
+// ── 词表 ──────────────────────────────────────────────────────────
+const ARROW = { N: '↑', NE: '↗', E: '→', SE: '↘', S: '↓', SW: '↙', W: '←', NW: '↖' };
+const VEC = {
+  N: [0, -1], NE: [0.7071, -0.7071], E: [1, 0], SE: [0.7071, 0.7071],
+  S: [0, 1], SW: [-0.7071, 0.7071], W: [-1, 0], NW: [-0.7071, -0.7071],
+};
+const TRIGGERS = [['right', '右键'], ['middle', '中键'], ['x1', 'X1'], ['x2', 'X2']];
+const KEY_MODS = [['ctrl', 'Ctrl'], ['alt', 'Alt'], ['shift', 'Shift'], ['meta', 'Win']];
+const MOUSE_MODS = [
+  ['wheel_forward', '滚轮前滚'], ['wheel_backward', '滚轮后滚'], ['left_button_down', '左键按下'],
+  ['middle_button_down', '中键按下'], ['right_button_down', '右键按下'], ['x1', 'X1 按下'], ['x2', 'X2 按下'],
+];
+const MOD_SHORT = {
+  ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', meta: 'Win', wheel_forward: '滚轮↑', wheel_backward: '滚轮↓',
+  left_button_down: '左键', middle_button_down: '中键', right_button_down: '右键', x1: 'X1', x2: 'X2',
+};
+const WINDOW_OPS = [
+  ['maximize', '最大化 / 还原'], ['minimize', '最小化'], ['close', '关闭'],
+  ['top_most', '置顶 / 取消置顶'], ['show_desktop', '显示桌面'],
+];
+const ACTION_TYPES = [
+  ['keys', '按键序列'], ['window', '窗口操作'], ['shell', '命令行'], ['launch', '启动应用'],
+  ['web_search', '网页搜索'], ['volume', '音量'], ['task_switcher', '任务切换'],
+];
+const POSITIONS = [['bottom_center', '底部居中'], ['top_center', '顶部居中'], ['center', '屏幕正中'], ['cursor', '跟随光标']];
+const TRAIL_SWITCHES = [
+  ['show_path_right', '右键'], ['show_path_middle', '中键'], ['show_path_x1', 'X1'], ['show_path_x2', 'X2'], ['show_path_unrecognized', '未识别'],
+];
+const TRAIL_COLORS = [
+  ['path_color_right', '右键'], ['path_color_middle', '中键'], ['path_color_x', 'X 键'], ['path_color_unrecognized', '未识别'],
+];
+const PAGES = {
+  options: { title: '选项', sub: '通用、参数与显示。改动保存后重启 strokeflow 才生效。' },
+  gestures: { title: '手势', sub: '' },
+  quickstart: { title: '快速入门', sub: '怎么划、怎么暂停、怎么改。' },
+  about: { title: '关于', sub: '名称、版本、许可与配置位置。' },
+};
+const ICONS = {
+  options: '<path d="M4 6h8M16 6h4M4 12h2M10 12h10M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
+  gestures: '<path d="M4 17c4 0 4-10 8-10s4 6 8 6"/><circle cx="4" cy="17" r="1.6"/>',
+  about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+  quickstart: '<path d="M4 5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2z"/><path d="M8 7h6M8 11h6"/>',
+  general: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
+  tune: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+  display: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+};
+
+// 选项页：每行对应配置里的一个字段
+const OPTION_GROUPS = [
+  {
+    title: '通用', icon: 'general', desc: '开机启动，以及暂停手势的快捷键。',
+    rows: [
+      { path: 'general.auto_start', type: 'switch', title: '开机自动运行', desc: '登录 Windows 后自动启动 strokeflow。' },
+      { type: 'hotkey', title: '暂停/继续快捷键', desc: '按下后暂停或继续识别手势；不设就清空。' },
+      { path: 'general.disabled_apps', type: 'app-list', title: '禁用手势的应用', desc: '这些应用里所有手势都不触发，鼠标照常使用；填可执行文件名，多个用逗号分隔。' },
+    ],
+  },
+  {
+    title: '参数', icon: 'tune', desc: '什么算一次手势、什么时候放弃。',
+    rows: [
+      { path: 'recognizer.initial_move_px', type: 'number', step: 'any', min: 1, title: '起始移动距离（像素）', desc: '指针离开起点超过这个距离才算起手。' },
+      { path: 'recognizer.initial_stay_timeout_ms', type: 'timeout', fallback: 150, title: '起手超时（毫秒）', desc: '按下后静止这么久再移动，就还原成普通拖拽。' },
+      { path: 'recognizer.stay_timeout_ms', type: 'timeout', fallback: 500, title: '停留超时（毫秒）', desc: '手势中途静止这么久就取消这次手势。' },
+      { path: 'recognizer.disable_in_fullscreen', type: 'switch', title: '全屏时自动禁用手势', desc: '全屏窗口里右键照常弹出菜单。' },
+      { path: 'recognizer.allow_diagonal', type: 'switch', title: '允许使用斜线手势', desc: '关掉后只识别上下左右四个方向。' },
+      { path: 'recognizer.enable_windows_key', type: 'switch', title: '启用 Windows 键触发', desc: '按住 Windows 键划动，等价于右键起手。' },
+      { path: 'recognizer.min_segment_px', type: 'number', step: 'any', min: 1, title: '最小分段距离（像素）', desc: '一段方向至少要移动的像素数；实际取它与起手屏幕宽度 2.5% 的较大者。' },
+      { path: 'recognizer.fuzz', type: 'number', step: 1, min: 0, title: '模糊匹配差异数', desc: '允许划出来的方向与规则不同的个数；0 表示必须完全一致。' },
+    ],
+  },
+  {
+    title: '显示', icon: 'display', desc: '轨迹与手势名称怎么画。',
+    rows: [
+      { type: 'trail-switches', title: '轨迹', desc: '每个起手键单独开关；未识别指还没匹配到规则时。' },
+      { type: 'trail-colors', title: '轨迹颜色', desc: '点色块改颜色，滑块调不透明度；X1 与 X2 共用一个颜色。' },
+      { path: 'display.show_gesture_name', type: 'switch', title: '手势名称', desc: '识别出规则时在屏幕上显示它的名称。' },
+      { path: 'display.gesture_name_position', type: 'seg', options: POSITIONS, title: '手势名称位置', desc: '固定位置，或跟着光标走。' },
+      { path: 'display.gesture_name_opacity', type: 'percent', title: '手势名称透明度', desc: '0% 完全透明，100% 不透明。' },
+      { path: 'display.fade_out', type: 'switch', title: '执行后淡出', desc: '命中后轨迹与名称淡出，而不是立刻消失。' },
+    ],
+  },
+];
+
+const S = {
+  config: null, saved: '', keys: [], info: null,
+  page: 'options', selected: -1, search: '', trigger: 'all',
+  recording: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
+};
+
+// ── 小工具 ────────────────────────────────────────────────────────
+const $ = (selector, root = document) => root.querySelector(selector);
+const esc = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const icon = (name, size = 16) => `<svg class="icon" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+const read = (path) => path.split('.').reduce((value, key) => value?.[key], S.config);
+const write = (path, value) => {
+  const keys = path.split('.');
+  const last = keys.pop();
+  keys.reduce((object, key) => object[key], S.config)[last] = value;
+};
+const isDirty = () => JSON.stringify(S.config) !== S.saved;
+const current = () => S.config.gestures[S.selected];
+const prettyKey = (name) => ({ ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', win: 'Win' }[name] ?? (name.length === 1 ? name.toUpperCase() : name));
+const hex = (n) => n.toString(16).padStart(2, '0');
+const strokeText = (stroke) => (stroke.length ? stroke.map((dir) => ARROW[dir]).join(' ') : '不移动');
+const appKey = (rule) => (rule.app ? rule.app.process || rule.app.app_id || rule.app.title : '');
+const appLabel = (rule) => appKey(rule) || '全局';
+const chordsOf = (sequence) => (Array.isArray(sequence[0]) ? sequence : [sequence]);
+const parseChord = (text) => text.split(/[s+,]+/).map((part) => part.trim().toLowerCase()).filter(Boolean);
+const setChords = (rule, chords) => { rule.action.sequence = chords.length === 1 ? chords[0] : chords; };
+// 名单输入：逗号或换行分隔；没带路径的条目再按空白拆开；一律只取可执行文件名，匹配按文件名比
+const parseList = (text) => text
+  .split(/[,，\n]+/)
+  .flatMap((part) => (part.trim().match(/[\\/]/) ? [part.trim()] : part.trim().split(/\s+/)))
+  .map((part) => part.split(/[\\/]/).pop())
+  .filter(Boolean);
+
+function glyph(stroke, size = 26) {
+  if (!stroke.length) {
+    return `<svg class="glyph" viewBox="0 0 26 26" width="${size}" height="${size}"><circle cx="13" cy="13" r="2.4" fill="currentColor"/></svg>`;
+  }
+  const points = [[0, 0]];
+  for (const dir of stroke) {
+    const [vx, vy] = VEC[dir];
+    const [x, y] = points[points.length - 1];
+    points.push([x + vx, y + vy]);
+  }
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const inner = 18;
+  const scale = inner / Math.max(maxX - minX, maxY - minY, 0.0001);
+  const left = 4 + (inner - (maxX - minX) * scale) / 2 - minX * scale;
+  const top = 4 + (inner - (maxY - minY) * scale) / 2 - minY * scale;
+  const at = ([x, y]) => `${(left + x * scale).toFixed(1)},${(top + y * scale).toFixed(1)}`;
+  const [startX, startY] = at(points[0]).split(',');
+  return `<svg class="glyph" viewBox="0 0 26 26" width="${size}" height="${size}"><polyline points="${points.map(at).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${startX}" cy="${startY}" r="2.4" fill="currentColor"/></svg>`;
+}
+
+function actionText(rule) {
+  const a = rule.action;
+  switch (a.type) {
+    case 'keys': return '按键 ' + chordsOf(a.sequence).map((chord) => chord.map(prettyKey).join(' + ')).join('，再 ');
+    case 'window': return '窗口 · ' + (WINDOW_OPS.find(([value]) => value === a.op)?.[1] ?? a.op);
+    case 'shell': return '命令行 ' + a.command + (a.show_window ? '（显示窗口）' : '');
+    case 'launch': return '启动 ' + a.command;
+    case 'web_search': return '搜索 ' + a.template;
+    case 'volume': return '音量';
+    default: return '任务切换';
+  }
+}
+
+function defaultAction(type) {
+  switch (type) {
+    case 'keys': return { type, sequence: ['ctrl', 'c'] };
+    case 'window': return { type, op: 'close' };
+    case 'shell': return { type, command: '', show_window: false, auto_set_working_dir: false };
+    case 'launch': return { type, command: '' };
+    case 'web_search': return { type, template: 'https://www.bing.com/search?q={query}' };
+    case 'volume': return { type, delta: 1 };
+    default: return { type: 'task_switcher' };
+  }
+}
+
+function keyName(event) {
+  const code = event.code;
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();
+  return {
+    ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Enter: 'enter', Tab: 'tab', Space: 'space',
+    Backspace: 'backspace', Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+    Numpad0: 'numpad0', Equal: 'oem_plus', Minus: 'oem_minus', Period: 'oem_period', BracketLeft: 'oem_4',
+    Backslash: 'oem_5', BracketRight: 'oem_6', Quote: 'oem_7', MediaNextTrack: 'media_next_track',
+    MediaPreviousTrack: 'media_prev_track', MediaPlayPause: 'media_play_pause',
+  }[code] ?? null;
+}
+
+// ── 骨架 ──────────────────────────────────────────────────────────
+function renderAll() {
+  renderNav();
+  renderHead();
+  renderPage();
+  renderBar();
+}
+
+function renderNav() {
+  $('#nav').innerHTML = [['options', '选项'], ['gestures', '手势'], ['quickstart', '快速入门'], ['about', '关于']]
+    .map(([id, label]) => `<button class="nav ${S.page === id ? 'on' : ''}" data-page="${id}">${icon(id)}${label}</button>`).join('');
+  $('#version').textContent = S.info ? `strokeflow ${S.info.version}` : '';
+}
+
+function renderHead() {
+  $('#title').textContent = PAGES[S.page].title;
+  const total = S.config.gestures.length;
+  const scoped = S.config.gestures.filter((rule) => rule.app).length;
+  $('#subtitle').textContent = S.page === 'gestures'
+    ? `共 ${total} 条：全局 ${total - scoped} 条，按应用 ${scoped} 条。选中一条在右侧编辑。`
+    : PAGES[S.page].sub;
+}
+
+function renderPage() {
+  const page = $('#page');
+  page.className = S.page === 'gestures' ? 'fixed' : 'scroll';
+  if (S.page === 'options') renderOptions(page);
+  else if (S.page === 'gestures') renderGestures(page);
+  else if (S.page === 'quickstart') renderQuickStart(page);
+  else renderAbout(page);
+}
+
+function renderBar() {
+  const dirty = isDirty();
+  const status = $('#status');
+  status.textContent = S.status || (dirty ? '有未保存的更改' : '没有未保存的更改');
+  status.className = S.statusKind || (dirty ? 'warn' : '');
+  $('#revert').disabled = !dirty;
+  $('#save').classList.toggle('primary', dirty);
+  $('#restart').classList.toggle('primary', !dirty && S.justSaved);
+}
+
+function changed() {
+  S.status = '';
+  S.statusKind = '';
+  S.justSaved = false;
+  renderBar();
+}
+
+function setStatus(text, kind = '') {
+  S.status = text;
+  S.statusKind = kind;
+  renderBar();
+}
+
+function openModal(title, text, ok) {
+  S.modalOk = ok;
+  $('#modal-title').textContent = title;
+  $('#modal-text').textContent = text;
+  $('#modal').hidden = false;
+}
+
+function closeModal() {
+  S.modalOk = null;
+  $('#modal').hidden = true;
+}
+
+// ── 选项页 ────────────────────────────────────────────────────────
+function renderOptions(page) {
+  page.innerHTML = OPTION_GROUPS.map((group) => `
+    <section class="sec">
+      <div class="sec-info">
+        <div class="tile">${icon(group.icon, 17)}</div>
+        <div class="sec-title">${group.title}</div>
+        <div class="sec-desc">${group.desc}</div>
+      </div>
+      <div class="col"><div class="card">${group.rows.map(optionRow).join('')}</div></div>
+    </section>`).join('');
+}
+
+function optionRow(row) {
+  return `<div class="row${row.type === 'trail-colors' || row.type === 'app-list' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${row.title}</div><div class="row-desc">${row.desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
+}
+
+function optionControl(row) {
+  const value = row.path ? read(row.path) : null;
+  switch (row.type) {
+    case 'switch':
+      return `<button class="switch ${value ? 'on' : ''}" role="switch" aria-checked="${!!value}" aria-label="${row.title}" data-act="switch" data-path="${row.path}"></button>`;
+    case 'timeout':
+      return `<button class="switch ${value > 0 ? 'on' : ''}" role="switch" aria-checked="${value > 0}" aria-label="${row.title}" data-act="switch" data-path="${row.path}" data-fallback="${row.fallback}"></button>
+        <input class="num" type="number" step="1" min="1" required value="${value > 0 ? value : row.fallback}" data-path="${row.path}" data-kind="number" aria-label="${row.title}" ${value > 0 ? '' : 'disabled'}>`;
+    case 'number':
+      return `<input class="num" type="number" step="${row.step}" min="${row.min}" required value="${value}" data-path="${row.path}" data-kind="number" aria-label="${row.title}">`;
+    case 'seg':
+      return `<div class="seg">${row.options.map(([v, label]) => `<button class="${v === value ? 'on' : ''}" data-act="seg" data-path="${row.path}" data-value="${v}">${label}</button>`).join('')}</div>`;
+    case 'percent': {
+      const percent = Math.round(value * 100);
+      return `<input class="range" type="range" min="0" max="100" step="1" value="${percent}" data-path="${row.path}" data-kind="percent" aria-label="${row.title}"><span class="readout" data-for="${row.path}">${percent}%</span>`;
+    }
+    case 'trail-switches':
+      return `<div class="checks">${TRAIL_SWITCHES.map(([key, label]) => `<label class="check"><input type="checkbox" ${S.config.display[key] ? 'checked' : ''} data-path="display.${key}" data-kind="bool"><span>${label}</span></label>`).join('')}</div>`;
+    case 'trail-colors':
+      return `<div class="colors">${TRAIL_COLORS.map(([key, label]) => {
+        const [r, g, b, a] = S.config.display[key];
+        return `<div class="color"><span class="color-name">${label}</span>
+          <label class="swatch" style="--c: rgba(${r},${g},${b},${(a / 255).toFixed(3)})"><input type="color" value="#${hex(r)}${hex(g)}${hex(b)}" data-path="display.${key}" data-kind="color" aria-label="${label}轨迹颜色"></label>
+          <input class="range slim" type="range" min="0" max="255" step="1" value="${a}" data-path="display.${key}" data-kind="alpha" aria-label="${label}轨迹不透明度">
+          <span class="readout">${a}</span></div>`;
+      }).join('')}</div>`;
+    case 'app-list':
+      return `<input class="text mono" type="text" value="${esc(value.join(', '))}" data-path="${row.path}" data-kind="list" aria-label="${row.title}" placeholder="java.exe, hades.exe">`;
+    case 'hotkey': {
+      const keys = S.config.general.pause_resume_hotkey;
+      const text = S.recording ? '按下要用的组合键，Esc 取消' : keys.length ? keys.map(prettyKey).join(' + ') : '未设置';
+      return `<span class="hotkey-text ${S.recording ? 'rec' : ''}">${esc(text)}</span>
+        <button class="btn sm" data-act="hotkey">${S.recording ? '取消' : '录入快捷键'}</button>
+        <button class="btn sm" data-act="hotkey-clear" ${keys.length ? '' : 'disabled'}>清除</button>`;
+    }
+  }
+  return '';
+}
+
+function optionsClick(el) {
+  const act = el.dataset.act;
+  const path = el.dataset.path;
+  if (act === 'switch') {
+    const value = read(path);
+    const fallback = el.dataset.fallback;
+    write(path, fallback ? (value > 0 ? 0 : Number(fallback)) : !value);
+  } else if (act === 'seg') {
+    write(path, el.dataset.value);
+  } else if (act === 'hotkey') {
+    S.recording = !S.recording;
+  } else if (act === 'hotkey-clear') {
+    S.config.general.pause_resume_hotkey = [];
+  } else {
+    return;
+  }
+  changed();
+  renderPage();
+}
+
+function optionsInput(target) {
+  const path = target.dataset.path;
+  if (!path) return;
+  const kind = target.dataset.kind;
+  if (kind === 'bool') {
+    write(path, target.checked);
+  } else if (kind === 'number') {
+    write(path, target.value === '' ? NaN : Number(target.value));
+  } else if (kind === 'percent') {
+    write(path, Number(target.value) / 100);
+    $(`[data-for="${path}"]`).textContent = target.value + '%';
+  } else if (kind === 'list') {
+    write(path, parseList(target.value));
+  } else if (kind === 'color' || kind === 'alpha') {
+    const color = read(path).slice();
+    if (kind === 'color') {
+      [1, 3, 5].forEach((at, index) => { color[index] = parseInt(target.value.slice(at, at + 2), 16); });
+    } else {
+      color[3] = Number(target.value);
+    }
+    write(path, color);
+    const box = target.closest('.color');
+    box.querySelector('.swatch').style.setProperty('--c', `rgba(${color[0]},${color[1]},${color[2]},${(color[3] / 255).toFixed(3)})`);
+    box.querySelector('.readout').textContent = color[3];
+  }
+  changed();
+}
+
+function recordHotkey(event) {
+  event.preventDefault();
+  if (event.code === 'Escape') {
+    S.recording = false;
+    renderPage();
+    return;
+  }
+  const modifiers = [];
+  if (event.ctrlKey) modifiers.push('ctrl');
+  if (event.shiftKey) modifiers.push('shift');
+  if (event.altKey) modifiers.push('alt');
+  if (event.metaKey) modifiers.push('win');
+  const main = keyName(event);
+  if (!main || modifiers.includes(main)) return;
+  S.config.general.pause_resume_hotkey = [...modifiers, main];
+  S.recording = false;
+  changed();
+  renderPage();
+}
+
+// ── 手势页 ────────────────────────────────────────────────────────
+function renderGestures(page) {
+  page.innerHTML = `
+    <div class="g-wrap">
+      <div class="g-list">
+        <div class="g-toolbar">
+          <div class="search">${icon('search', 14)}<input id="g-search" type="search" placeholder="搜索名称、方向、动作或应用" value="${esc(S.search)}" spellcheck="false" aria-label="搜索手势"></div>
+          <div class="seg" id="g-trigger">${[['all', '全部'], ...TRIGGERS].map(([value, label]) => `<button class="${S.trigger === value ? 'on' : ''}" data-act="filter" data-value="${value}">${label}</button>`).join('')}</div>
+          <button class="btn primary sm" data-act="add">${icon('plus', 13)}新增手势</button>
+        </div>
+        <div class="g-rows" id="g-rows"></div>
+      </div>
+      <div class="g-editor" id="g-editor"></div>
+    </div>`;
+  renderHead();
+  renderList();
+  renderEditor();
+}
+
+function renderList() {
+  const box = $('#g-rows');
+  if (!box) return;
+  const top = box.scrollTop;
+  const query = S.search.trim().toLowerCase();
+  const groups = new Map();
+  for (const [index, rule] of S.config.gestures.entries()) {
+    if (S.trigger !== 'all' && rule.trigger !== S.trigger) continue;
+    if (query && ![rule.name, strokeText(rule.stroke), appLabel(rule), actionText(rule)].join(' ').toLowerCase().includes(query)) continue;
+    const key = appKey(rule);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(index);
+  }
+  const order = [...groups.keys()].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
+  let html = '';
+  for (const key of order) {
+    const indexes = groups.get(key);
+    html += `<div class="g-group"><b>${esc(key || '全局')}</b><span class="count">${indexes.length} 条</span></div>`;
+    for (const index of indexes) html += ruleRow(index);
+  }
+  box.innerHTML = html || '<div class="g-empty">没有匹配的手势</div>';
+  box.scrollTop = top;
+}
+
+function ruleRow(index) {
+  const rule = S.config.gestures[index];
+  const badges = [];
+  if (rule.trigger !== 'right') badges.push(`<span class="badge">${TRIGGERS.find(([value]) => value === rule.trigger)[1]}</span>`);
+  for (const modifier of rule.modifiers) badges.push(`<span class="badge dim">+${MOD_SHORT[modifier] ?? modifier}</span>`);
+  if (rule.execute_on_modifier) badges.push('<span class="badge dim">即执</span>');
+  return `<div class="g-row ${index === S.selected ? 'sel' : ''} ${rule.enabled ? '' : 'off'}" data-index="${index}">
+    <button class="switch sm ${rule.enabled ? 'on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${index}"></button>
+    ${glyph(rule.stroke)}
+    <div class="g-name">${esc(rule.name || '未命名')}</div>
+    <div class="g-action">${esc(actionText(rule))}</div>
+    <div class="g-badges">${badges.join('')}</div>
+    <button class="icon-btn danger" data-act="delete" data-index="${index}" title="删除" aria-label="删除">${icon('trash', 15)}</button>
+  </div>`;
+}
+
+function renderEditor() {
+  const box = $('#g-editor');
+  if (!box) return;
+  const rule = current();
+  if (!rule) {
+    box.innerHTML = '<div class="ed-empty">在左侧选一条手势来编辑，<br>或点「新增手势」。</div>';
+    return;
+  }
+  const scoped = !!rule.app;
+  box.innerHTML = `
+    <div class="ed-head">
+      ${glyph(rule.stroke, 38)}
+      <div class="ed-title"><div class="ed-name">${esc(rule.name || '未命名')}</div><div class="ed-sub">${esc(strokeText(rule.stroke))} · ${esc(appLabel(rule))}</div></div>
+      <button class="switch ${rule.enabled ? 'on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${S.selected}"></button>
+    </div>
+    ${S.issue && S.issue.rule === S.selected ? `<div class="ed-error">${esc(S.issue.message)}</div>` : ''}
+    <div class="ed-block">
+      <div class="ed-label">方向序列</div>
+      <div class="pad-wrap"><canvas id="pad"></canvas><div class="pad-result" id="pad-result">${glyph(rule.stroke, 44)}<span>${esc(strokeText(rule.stroke))}</span></div></div>
+      <div class="ed-hint">${rule.stroke.length
+        ? '在虚线框里按住鼠标左键划动，松手后用划出来的方向替换当前序列。'
+        : '还没有方向：在虚线框里按住鼠标左键划动录入。空方向又没有修饰键的规则会在原地点击时就触发，保存时会被拦下。'}</div>
+      <div class="ed-actions">
+        <button class="btn sm" data-act="stroke-pop" ${rule.stroke.length ? '' : 'disabled'}>删掉最后一段</button>
+        <button class="btn sm" data-act="stroke-clear" ${rule.stroke.length ? '' : 'disabled'}>清空</button>
+      </div>
+    </div>
+    <div class="ed-block">
+      <label class="ed-label" for="ed-name">名称</label>
+      <input class="text" id="ed-name" type="text" data-field="name" value="${esc(rule.name || '')}" placeholder="识别出来时显示在屏幕上；可不填">
+    </div>
+    <div class="ed-block">
+      <div class="ed-label">起手键</div>
+      <div class="seg">${TRIGGERS.map(([value, label]) => `<button class="${rule.trigger === value ? 'on' : ''}" data-act="trigger" data-value="${value}">${label}</button>`).join('')}</div>
+    </div>
+    <div class="ed-block">
+      <div class="ed-label">键盘修饰键 <small>起手时按住</small></div>
+      <div class="checks">${KEY_MODS.map(([value, label]) => `<label class="check"><input type="checkbox" ${rule.modifiers.includes(value) ? 'checked' : ''} data-act="mod" data-value="${value}"><span>${label}</span></label>`).join('')}</div>
+      <div class="ed-label">鼠标修饰键 <small>手势过程中发生，一移动就清空</small></div>
+      <div class="checks">${MOUSE_MODS.map(([value, label]) => `<label class="check"><input type="checkbox" ${rule.modifiers.includes(value) ? 'checked' : ''} data-act="mod" data-value="${value}"><span>${label}</span></label>`).join('')}</div>
+      <div class="ed-inline"><span>在修饰键上执行</span><button class="switch ${rule.execute_on_modifier ? 'on' : ''}" role="switch" aria-checked="${rule.execute_on_modifier}" data-act="eom"></button></div>
+      <div class="ed-hint">修饰键一到就执行，之后不再跟踪移动，松手也不会再执行一次。</div>
+    </div>
+    <div class="ed-block">
+      <div class="ed-label">作用范围</div>
+      <div class="seg"><button class="${scoped ? '' : 'on'}" data-act="scope" data-value="global">全局</button><button class="${scoped ? 'on' : ''}" data-act="scope" data-value="app">指定应用</button></div>
+      ${scoped ? scopeFields(rule) : '<div class="ed-hint">在所有窗口里都生效。</div>'}
+    </div>
+    <div class="ed-block">
+      <div class="ed-label">动作</div>
+      <div class="chips">${ACTION_TYPES.map(([value, label]) => `<button class="chip ${rule.action.type === value ? 'on' : ''}" data-act="atype" data-value="${value}">${label}</button>`).join('')}</div>
+      ${actionFields(rule)}
+    </div>
+    <div class="ed-block">
+      <button class="btn danger sm" data-act="delete" data-index="${S.selected}">${icon('trash', 14)}删除这条手势</button>
+    </div>`;
+  drawPad();
+  bindPad();
+}
+
+function scopeFields(rule) {
+  const app = rule.app;
+  return `
+    <label class="field"><span>进程名</span><input class="text" type="text" data-field="process" value="${esc(app.process || '')}" placeholder="Windows 取可执行文件名，如 chrome.exe"></label>
+    <label class="field"><span>应用 ID</span><input class="text" type="text" data-field="app_id" value="${esc(app.app_id || '')}" placeholder="Wayland 的 app_id 或桌面文件 ID"></label>
+    <label class="field"><span>窗口标题</span><input class="text" type="text" data-field="title" value="${esc(app.title || '')}" placeholder="标题里包含这段文字的窗口"></label>
+    <div class="ed-hint">写了的都要满足；进程名与应用 ID 忽略大小写精确匹配，标题是包含匹配。</div>`;
+}
+
+function actionFields(rule) {
+  const a = rule.action;
+  switch (a.type) {
+    case 'keys': {
+      const chords = chordsOf(a.sequence);
+      return `<div class="chords">${chords.map((chord, i) => `
+        <div class="chord"><span class="index">${i + 1}</span>
+          <input class="text mono" type="text" list="keynames" data-field="chord" data-i="${i}" value="${esc(chord.map(prettyKey).join(' + '))}" placeholder="如 ctrl + shift + t" spellcheck="false">
+          ${chords.length > 1 ? `<button class="icon-btn danger" data-act="chord-del" data-i="${i}" aria-label="删掉这一段">${icon('close', 14)}</button>` : ''}
+        </div>`).join('')}</div>
+        <div class="ed-actions"><button class="btn sm" data-act="chord-add">添加一段</button></div>
+        <div class="ed-hint">一段就是一个组合键，键名用加号或空格隔开；多段按顺序依次发送。输入时会有可用键名提示，认不出的键保存时会被拦下。</div>`;
+    }
+    case 'window':
+      return `<div class="chips">${WINDOW_OPS.map(([value, label]) => `<button class="chip ${a.op === value ? 'on' : ''}" data-act="op" data-value="${value}">${label}</button>`).join('')}</div>`;
+    case 'shell':
+      return `<input class="text mono" type="text" required data-field="command" value="${esc(a.command)}" placeholder="交给 cmd.exe 执行的命令行" spellcheck="false">
+        <div class="ed-inline"><span>执行完保留窗口</span><button class="switch ${a.show_window ? 'on' : ''}" role="switch" aria-checked="${a.show_window}" data-act="flag" data-value="show_window"></button></div>
+        <div class="ed-inline"><span>工作目录设成目标程序所在目录</span><button class="switch ${a.auto_set_working_dir ? 'on' : ''}" role="switch" aria-checked="${a.auto_set_working_dir}" data-act="flag" data-value="auto_set_working_dir"></button></div>
+        <div class="ed-hint">手势的起止点与目标窗口会通过环境变量 WG_STARTPOINT_X 等交给命令行。</div>`;
+    case 'launch':
+      return `<input class="text mono" type="text" required data-field="command" value="${esc(a.command)}" placeholder="可执行文件、文档或网址" spellcheck="false">
+        <div class="ed-hint">用系统默认方式打开。</div>`;
+    case 'web_search':
+      return `<input class="text mono" type="text" required data-field="template" value="${esc(a.template)}" placeholder="https://example.com/search?q={query}" spellcheck="false">
+        <div class="ed-hint">用默认浏览器打开；{query} 会换成选中的文字，选中的本身是网址就直接打开。</div>`;
+    case 'volume':
+      return `<label class="field"><span>每次</span><input class="num" type="number" min="1" step="1" required data-field="delta" value="${a.delta}"></label>
+        <div class="ed-hint">命中时静音一次并接管滚轮：前滚加音量，后滚减音量，中键静音；滚轮每次按上面的格数调整。</div>`;
+    default:
+      return '<div class="ed-hint">命中后按住 Alt 并按一下 Tab，手势结束时才松开 Alt。</div>';
+  }
+}
+
+function drawPad(points = []) {
+  const canvas = $('#pad');
+  if (!canvas) return;
+  const ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = 'rgba(255,255,255,0.07)';
+  for (let x = 16; x < width; x += 16) {
+    for (let y = 16; y < height; y += 16) ctx.fillRect(x, y, 1, 1);
+  }
+  if (points.length < 2) return;
+  ctx.strokeStyle = '#909bd7';
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(points[0][0], points[0][1], 3.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function bindPad() {
+  const canvas = $('#pad');
+  if (!canvas) return;
+  let points = [];
+  let drawing = false;
+  let lastAsk = 0;
+  let busy = false;
+  let again = null;
+  const ask = async (commit) => {
+    if (!points.length) return;
+    if (busy) {
+      again = commit;
+      return;
+    }
+    busy = true;
+    try {
+      // 面板比屏幕小得多，分段距离按配置值封顶到 24 像素，划得动
+      const segment = Math.min(Math.max(S.config.recognizer.min_segment_px || 24, 4), 24);
+      const dirs = await invoke('recognize_stroke', { points, minSegmentPx: segment, allowDiagonal: S.config.recognizer.allow_diagonal });
+      const result = $('#pad-result');
+      if (commit && !drawing) {
+        if (dirs.length) {
+          current().stroke = dirs;
+          changed();
+          renderList();
+          renderEditor();
+          return;
+        }
+        if (result) result.innerHTML = '<span class="warn">没划出方向，保持原样</span>';
+      } else if (result) {
+        result.innerHTML = dirs.length ? `${glyph(dirs, 44)}<span>${esc(strokeText(dirs))}</span>` : '<span class="dim">继续划…</span>';
+      }
+    } catch (error) {
+      setStatus(String(error), 'err');
+    } finally {
+      busy = false;
+      if (again !== null) {
+        const pending = again;
+        again = null;
+        ask(pending);
+      }
+    }
+  };
+  canvas.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    drawing = true;
+    points = [[event.offsetX, event.offsetY]];
+    canvas.setPointerCapture(event.pointerId);
+    drawPad(points);
+  });
+  canvas.addEventListener('pointermove', (event) => {
+    if (!drawing) return;
+    points.push([event.offsetX, event.offsetY]);
+    drawPad(points);
+    const now = performance.now();
+    if (now - lastAsk > 90) {
+      lastAsk = now;
+      ask(false);
+    }
+  });
+  canvas.addEventListener('pointerup', () => {
+    if (!drawing) return;
+    drawing = false;
+    ask(true);
+  });
+  canvas.addEventListener('pointercancel', () => { drawing = false; });
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+}
+
+function addRule() {
+  S.config.gestures.push({
+    stroke: [], modifiers: [], trigger: 'right', execute_on_modifier: false, enabled: true,
+    name: null, app: null, action: { type: 'keys', sequence: ['ctrl', 'c'] },
+  });
+  S.selected = S.config.gestures.length - 1;
+  S.search = '';
+  S.trigger = 'all';
+  S.issue = null;
+  changed();
+  renderGestures($('#page'));
+  $(`.g-row[data-index="${S.selected}"]`)?.scrollIntoView({ block: 'center' });
+}
+
+function confirmDelete(index) {
+  const rule = S.config.gestures[index];
+  openModal(`删除手势「${rule.name || '未命名'}」？`, '删除后要点保存才会写入配置；保存前的备份里还留着它。', () => {
+    S.config.gestures.splice(index, 1);
+    if (S.selected === index) S.selected = -1;
+    else if (S.selected > index) S.selected -= 1;
+    S.issue = null;
+    changed();
+    renderGestures($('#page'));
+  });
+}
+
+function gesturesClick(el) {
+  const act = el.dataset.act;
+  const index = el.dataset.index !== undefined ? Number(el.dataset.index) : S.selected;
+  const rule = act === 'enable' || act === 'delete' ? S.config.gestures[index] : current();
+  const rerender = (editor = true) => {
+    changed();
+    renderList();
+    if (editor) renderEditor();
+  };
+  switch (act) {
+    case 'filter':
+      S.trigger = el.dataset.value;
+      document.querySelectorAll('#g-trigger button').forEach((button) => button.classList.toggle('on', button.dataset.value === S.trigger));
+      renderList();
+      break;
+    case 'add':
+      addRule();
+      break;
+    case 'enable':
+      rule.enabled = !rule.enabled;
+      rerender(index === S.selected);
+      break;
+    case 'delete':
+      confirmDelete(index);
+      break;
+    case 'stroke-pop':
+      rule.stroke.pop();
+      rerender();
+      break;
+    case 'stroke-clear':
+      rule.stroke = [];
+      rerender();
+      break;
+    case 'trigger':
+      rule.trigger = el.dataset.value;
+      rerender();
+      break;
+    case 'mod':
+      if (el.checked) {
+        if (!rule.modifiers.includes(el.dataset.value)) rule.modifiers.push(el.dataset.value);
+      } else {
+        rule.modifiers = rule.modifiers.filter((modifier) => modifier !== el.dataset.value);
+      }
+      rerender(false);
+      break;
+    case 'eom':
+      rule.execute_on_modifier = !rule.execute_on_modifier;
+      rerender();
+      break;
+    case 'scope':
+      rule.app = el.dataset.value === 'app' ? rule.app || { process: null, app_id: null, title: null } : null;
+      rerender();
+      break;
+    case 'atype':
+      rule.action = defaultAction(el.dataset.value);
+      rerender();
+      break;
+    case 'op':
+      rule.action.op = el.dataset.value;
+      rerender();
+      break;
+    case 'flag':
+      rule.action[el.dataset.value] = !rule.action[el.dataset.value];
+      rerender();
+      break;
+    case 'chord-add': {
+      const chords = chordsOf(rule.action.sequence).map((chord) => [...chord]);
+      chords.push([]);
+      setChords(rule, chords);
+      rerender();
+      const inputs = document.querySelectorAll('[data-field="chord"]');
+      inputs[inputs.length - 1]?.focus();
+      break;
+    }
+    case 'chord-del': {
+      const chords = chordsOf(rule.action.sequence).map((chord) => [...chord]);
+      chords.splice(Number(el.dataset.i), 1);
+      setChords(rule, chords);
+      rerender();
+      break;
+    }
+  }
+}
+
+function gesturesInput(target) {
+  if (target.id === 'g-search') {
+    S.search = target.value;
+    renderList();
+    return;
+  }
+  const field = target.dataset.field;
+  const rule = current();
+  if (!field || !rule) return;
+  switch (field) {
+    case 'name':
+      rule.name = target.value || null;
+      $('.ed-name').textContent = rule.name || '未命名';
+      break;
+    case 'chord': {
+      const chords = chordsOf(rule.action.sequence).map((chord) => [...chord]);
+      chords[Number(target.dataset.i)] = parseChord(target.value);
+      setChords(rule, chords);
+      break;
+    }
+    case 'command':
+      rule.action.command = target.value;
+      break;
+    case 'template':
+      rule.action.template = target.value;
+      break;
+    case 'delta':
+      rule.action.delta = target.value === '' ? 0 : Number(target.value);
+      break;
+    case 'process':
+    case 'app_id':
+    case 'title':
+      rule.app[field] = target.value || null;
+      break;
+  }
+  changed();
+  renderList();
+}
+
+// ── 快速入门 ──────────────────────────────────────────────────────
+function renderQuickStart(page) {
+  const hotkey = S.config.general.pause_resume_hotkey;
+  const tip = (title, desc) => `<div class="row"><div class="row-main"><div class="row-title">${title}</div><div class="row-desc">${desc}</div></div></div>`;
+  page.innerHTML = `
+    <section class="sec">
+      <div class="sec-info">
+        <div class="tile">${icon('quickstart', 17)}</div>
+        <div class="sec-title">上手</div>
+        <div class="sec-desc">怎么划、怎么暂停、怎么改。</div>
+      </div>
+      <div class="col"><div class="card">
+        ${tip('划手势', '按住手势指定的起手键（多数是鼠标右键）移动，划完松开就执行；识别出的手势名会显示在屏幕上。')}
+        ${tip('中途加修饰键', '手势进行中可以按键盘修饰键、滚动滚轮或按下其他鼠标键，它们算这条手势的修饰键。')}
+        ${tip('暂停与继续', `托盘图标右键菜单里切换${hotkey.length ? '，或按 ' + hotkey.map(prettyKey).join(' + ') : ''}；暂停后托盘悬停提示会写着「已暂停」。`)}
+        ${tip('改手势', '在「手势」页新增、编辑、删除或关掉某条手势，改完点保存。')}
+        ${tip('整体禁用的应用', '在「选项」页的「禁用手势的应用」里填可执行文件名，这些应用里所有手势都不触发，鼠标照常使用。')}
+        ${tip('改动何时生效', '保存后要重启 strokeflow 才生效，底栏有「重启 strokeflow」按钮；保存前的原文件会留一份备份。')}
+      </div></div>
+    </section>`;
+}
+
+// ── 关于页 ────────────────────────────────────────────────────────
+function renderAbout(page) {
+  const info = S.info;
+  const row = (title, value, mono) => (mono
+    ? `<div class="row wide"><div class="row-main"><div class="row-title">${title}</div></div><div class="row-ctl"><span class="path">${esc(value)}</span></div></div>`
+    : `<div class="row"><div class="row-main"><div class="row-title">${title}</div></div><div class="row-ctl"><span>${esc(value)}</span></div></div>`);
+  page.innerHTML = `
+    <section class="sec">
+      <div class="sec-info">
+        <div class="tile">${icon('info', 17)}</div>
+        <div class="sec-title">关于与诊断</div>
+        <div class="sec-desc">名称、版本、许可与配置位置。</div>
+      </div>
+      <div class="col">
+        <div class="card">
+          ${row('名称', info.name)}
+          ${row('版本', info.version)}
+          ${row('许可', info.license)}
+          ${row('手势', info.gestures + ' 条')}
+          ${row('配置文件', info.config_path, true)}
+          ${row('保存前的备份', info.backup_path, true)}
+        </div>
+        <div class="note">改动保存后需要重启 strokeflow 才生效。设置界面不含自动更新。保存会按当前内容重写配置文件，原文件里的注释会丢失；上一份原文件留在备份里。</div>
+      </div>
+    </section>`;
+}
+
+// ── 保存、重启、放弃 ──────────────────────────────────────────────
+async function save() {
+  if (!S.config) return;
+  if ($('#page :invalid')) {
+    setStatus('有没填完或填错的项，先改好再保存', 'err');
+    return;
+  }
+  try {
+    await invoke('save_config', { config: S.config });
+    S.saved = JSON.stringify(S.config);
+    S.issue = null;
+    S.justSaved = true;
+    setStatus('已保存。重启 strokeflow 后生效', 'ok');
+    if (S.page === 'gestures') renderEditor();
+  } catch (error) {
+    const issue = typeof error === 'string' ? { message: error, rule: null } : error;
+    S.issue = issue;
+    setStatus('保存失败：' + issue.message, 'err');
+    if (issue.rule != null && S.page === 'gestures') {
+      S.selected = issue.rule;
+      renderList();
+      renderEditor();
+      $(`.g-row[data-index="${issue.rule}"]`)?.scrollIntoView({ block: 'center' });
+    }
+  }
+}
+
+function revert() {
+  S.config = JSON.parse(S.saved);
+  S.selected = -1;
+  S.issue = null;
+  S.justSaved = false;
+  S.recording = false;
+  setStatus('已放弃未保存的更改');
+  renderAll();
+}
+
+async function restart() {
+  setStatus('正在重启 strokeflow…');
+  try {
+    setStatus((await invoke('restart_strokeflow')) + '。新配置已生效', 'ok');
+  } catch (error) {
+    setStatus(String(error), 'err');
+  }
+}
+
+// ── 事件接线 ──────────────────────────────────────────────────────
+function onPageClick(event) {
+  const el = event.target.closest('[data-act]');
+  if (!el) {
+    const row = event.target.closest('.g-row');
+    if (row) {
+      S.selected = Number(row.dataset.index);
+      S.issue = null;
+      renderList();
+      renderEditor();
+    }
+    return;
+  }
+  if (S.page === 'options') optionsClick(el);
+  else if (S.page === 'gestures') gesturesClick(el);
+}
+
+function onPageInput(event) {
+  if (S.page === 'options') optionsInput(event.target);
+  else if (S.page === 'gestures') gesturesInput(event.target);
+}
+
+function onKey(event) {
+  if (event.key === 'Escape' && !$('#modal').hidden) {
+    closeModal();
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault();
+    save();
+  } else if (S.recording) {
+    recordHotkey(event);
+  }
+}
+
+function normalize(config) {
+  for (const rule of config.gestures) {
+    rule.modifiers ??= [];
+    rule.trigger ??= 'right';
+    rule.execute_on_modifier ??= false;
+    rule.enabled ??= true;
+    rule.name ??= null;
+    rule.app ??= null;
+  }
+  return config;
+}
+
+async function boot() {
+  try {
+    const [loaded, keys, info, page] = await Promise.all([
+      invoke('load_config'), invoke('key_names'), invoke('app_info'), invoke('initial_page'),
+    ]);
+    S.config = normalize(loaded.config);
+    S.page = PAGES[page] ? page : 'options';
+    S.saved = JSON.stringify(S.config);
+    S.keys = keys;
+    S.info = info;
+    $('#keynames').innerHTML = keys.map((name) => `<option value="${esc(name)}"></option>`).join('');
+    renderAll();
+  } catch (error) {
+    document.body.innerHTML = `<div class="fatal">${icon('info', 22)}<div><b>读不到配置</b><p>${esc(String(error))}</p></div></div>`;
+  }
+}
+
+$('#page').addEventListener('click', onPageClick);
+$('#page').addEventListener('input', onPageInput);
+$('#nav').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-page]');
+  if (!button) return;
+  S.page = button.dataset.page;
+  S.recording = false;
+  renderAll();
+});
+$('#save').addEventListener('click', save);
+$('#revert').addEventListener('click', revert);
+$('#restart').addEventListener('click', restart);
+$('#modal').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-act]');
+  if (button?.dataset.act === 'modal-ok') {
+    const ok = S.modalOk;
+    closeModal();
+    ok?.();
+  } else if (button || event.target.id === 'modal') {
+    closeModal();
+  }
+});
+window.addEventListener('keydown', onKey);
+window.addEventListener('resize', () => drawPad());
+// 界面自己出了错也要让用户看见，不然只会看到一片空白
+window.addEventListener('error', (event) => setStatus('界面出错：' + event.message, 'err'));
+
+// 托盘菜单再点一次：切到指定页面（后端把窗口叫到前面之后调用）
+window.strokeflowShow = (page) => {
+  if (!S.config || !PAGES[page]) return;
+  S.page = page;
+  S.recording = false;
+  renderAll();
+};
+
+boot();

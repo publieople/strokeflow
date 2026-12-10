@@ -1,26 +1,112 @@
-//! 托盘图标与退出菜单。主线程在这里跑消息循环，用户选「退出」时返回。
+//! 托盘图标与右键菜单。主线程在这里跑消息循环，用户选「退出」时返回。
 
+use std::ffi::c_void;
 use std::mem::size_of;
+use std::process::Command;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HMENU, HWND_MESSAGE, IDI_APPLICATION, MF_STRING, MSG, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+    GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, HMENU, HWND_MESSAGE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
 };
 
+use crate::hook;
 use crate::wide;
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
-const ID_EXIT: usize = 1;
+/// 暂停状态变了（快捷键或菜单）：把悬停提示改成当前状态。
+const REFRESH_MESSAGE: u32 = WM_APP + 2;
+const ID_PAUSE: usize = 1;
+const ID_SETTINGS: usize = 2;
+const ID_QUICK_START: usize = 3;
+const ID_EXIT: usize = 4;
+/// 设置界面的可执行文件名；必须和常驻进程放在同一个目录。
+const SETTINGS_EXE: &str = "strokeflow-settings.exe";
 
-pub fn run() {
+static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static HOTKEY: OnceLock<Vec<String>> = OnceLock::new();
+
+/// 菜单里的一项：文字加命令，或者一条分隔线。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Separator,
+    Command { id: usize, label: String },
+}
+
+/// 托盘菜单的内容：四项，顺序与分隔线照 WGestures。
+pub fn items(paused: bool, hotkey: &[String]) -> Vec<Item> {
+    vec![
+        Item::Command { id: ID_PAUSE, label: pause_label(paused, hotkey) },
+        Item::Separator,
+        Item::Command { id: ID_SETTINGS, label: "设置".into() },
+        Item::Command { id: ID_QUICK_START, label: "快速入门".into() },
+        Item::Separator,
+        Item::Command { id: ID_EXIT, label: "退出".into() },
+    ]
+}
+
+/// 暂停/继续那一项的文字：运行中显示「暂停」，暂停后显示「继续」，括号里是当前配置的快捷键。
+fn pause_label(paused: bool, hotkey: &[String]) -> String {
+    let action = if paused { "继续" } else { "暂停" };
+    match hotkey_text(hotkey) {
+        Some(text) => format!("{action} ({text})"),
+        None => action.to_string(),
+    }
+}
+
+/// 快捷键的文字：修饰键之间用 -，主键前面用「 + 」；没设就返回 None。
+fn hotkey_text(hotkey: &[String]) -> Option<String> {
+    let (main, modifiers) = hotkey.split_last()?;
+    let main = pretty_key(main);
+    Some(if modifiers.is_empty() {
+        main
+    } else {
+        format!("{} + {main}", modifiers.iter().map(|name| pretty_key(name)).collect::<Vec<_>>().join("-"))
+    })
+}
+
+/// 键名的显示写法，与设置界面一致。
+fn pretty_key(name: &str) -> String {
+    match name.to_lowercase().as_str() {
+        "ctrl" | "control" => "Ctrl".into(),
+        "alt" => "Alt".into(),
+        "shift" => "Shift".into(),
+        "win" | "meta" | "super" => "Win".into(),
+        single if single.len() == 1 => single.to_uppercase(),
+        _ => name.to_string(),
+    }
+}
+
+/// 悬停提示：暂停与否一眼能看出来。
+fn tip_text(paused: bool) -> String {
+    if paused {
+        "strokeflow（已暂停）".into()
+    } else {
+        "strokeflow".into()
+    }
+}
+
+/// 暂停状态变了：让托盘线程把悬停提示改成当前状态。快捷键与菜单都走这里。
+pub fn refresh() {
+    let raw = TRAY_WINDOW.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut c_void)), REFRESH_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn run(hotkey: Vec<String>) {
+    let _ = HOTKEY.set(hotkey);
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败").0);
         let class = wide("strokeflow-tray");
@@ -48,6 +134,7 @@ pub fn run() {
             None,
         )
         .expect("创建托盘窗口失败");
+        TRAY_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
 
         let icon = LoadIconW(None, IDI_APPLICATION).expect("加载图标失败");
         let data = NOTIFYICONDATAW {
@@ -57,7 +144,7 @@ pub fn run() {
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY_MESSAGE,
             hIcon: icon,
-            szTip: tip("strokeflow"),
+            szTip: tip(&tip_text(hook::is_paused())),
             ..Default::default()
         };
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
@@ -68,6 +155,7 @@ pub fn run() {
             DispatchMessageW(&message);
         }
 
+        TRAY_WINDOW.store(0, Ordering::Relaxed);
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
 }
@@ -80,22 +168,68 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         return LRESULT(0);
     }
+    if msg == REFRESH_MESSAGE {
+        refresh_tip(hwnd);
+        return LRESULT(0);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe fn show_menu(hwnd: HWND) {
+    let hotkey = HOTKEY.get().map(Vec::as_slice).unwrap_or_default();
     let menu: HMENU = CreatePopupMenu().expect("创建菜单失败");
-    let label = wide("退出");
-    AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(label.as_ptr())).expect("添加菜单项失败");
+    for item in items(hook::is_paused(), hotkey) {
+        let added = match item {
+            Item::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+            Item::Command { id, label } => {
+                let label = wide(&label);
+                AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()))
+            }
+        };
+        added.expect("添加菜单项失败");
+    }
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
     // 不把窗口设成前台，菜单在别处点击时不会自动收起
     let _ = SetForegroundWindow(hwnd);
     let chosen = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, cursor.x, cursor.y, None, hwnd, None);
     let _ = DestroyMenu(menu);
-    if chosen.0 as usize == ID_EXIT {
-        PostQuitMessage(0);
+    match chosen.0 as usize {
+        ID_PAUSE => {
+            hook::toggle_pause();
+        }
+        ID_SETTINGS => open_settings(false),
+        ID_QUICK_START => open_settings(true),
+        ID_EXIT => PostQuitMessage(0),
+        _ => {}
     }
+}
+
+/// 打开设置界面；已经开着时由设置界面自己把窗口叫到前面，不会开第二个。
+fn open_settings(quick_start: bool) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let settings = exe.with_file_name(SETTINGS_EXE);
+    if !settings.exists() {
+        eprintln!("strokeflow: 找不到设置界面 {}", settings.display());
+        return;
+    }
+    let mut command = Command::new(settings);
+    if quick_start {
+        command.arg("--quick-start");
+    }
+    let _ = command.spawn();
+}
+
+unsafe fn refresh_tip(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_TIP,
+        szTip: tip(&tip_text(hook::is_paused())),
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
 fn tip(text: &str) -> [u16; 128] {
@@ -104,4 +238,45 @@ fn tip(text: &str) -> [u16; 128] {
         *slot = unit;
     }
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn the_menu_has_the_four_wgestures_items_in_order() {
+        let hotkey = names(&["ctrl", "shift", "alt", "w"]);
+        assert_eq!(
+            items(false, &hotkey),
+            vec![
+                Item::Command { id: ID_PAUSE, label: "暂停 (Ctrl-Shift-Alt + W)".into() },
+                Item::Separator,
+                Item::Command { id: ID_SETTINGS, label: "设置".into() },
+                Item::Command { id: ID_QUICK_START, label: "快速入门".into() },
+                Item::Separator,
+                Item::Command { id: ID_EXIT, label: "退出".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_pause_item_follows_the_state_and_the_configured_hotkey() {
+        assert_eq!(pause_label(true, &names(&["ctrl", "shift", "alt", "w"])), "继续 (Ctrl-Shift-Alt + W)");
+        // 配置里改了快捷键，菜单文字跟着变
+        assert_eq!(pause_label(false, &names(&["alt", "x"])), "暂停 (Alt + X)");
+        // 没设快捷键就不带括号
+        assert_eq!(pause_label(false, &[]), "暂停");
+        assert_eq!(hotkey_text(&names(&["f4"])).unwrap(), "f4");
+    }
+
+    #[test]
+    fn the_tip_shows_the_pause_state() {
+        assert_eq!(tip_text(false), "strokeflow");
+        assert_eq!(tip_text(true), "strokeflow（已暂停）");
+    }
 }

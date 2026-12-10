@@ -1,0 +1,770 @@
+//! strokeflow 设置界面的后端逻辑：读写配置、校验、备份、重启常驻进程。
+//! 配置模型一律用 gesture-core 的，界面层不再另立一套。
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
+
+use gesture_core::action::Action;
+use gesture_core::config::{modifier_mask, Config, GestureRule};
+use gesture_core::direction::Direction;
+use gesture_core::recognizer::{Point, Recognizer};
+use serde::Serialize;
+use strokeflow_win::{config_file, keys};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenProcess, QueryFullProcessImageNameW, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
+
+/// 常驻进程的可执行文件名；设置界面只重启与自己同目录的那一个。
+const RESIDENT_EXE: &str = "strokeflow-win.exe";
+
+/// 校验不通过的原因；`rule` 是出问题的规则下标。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Issue {
+    pub message: String,
+    pub rule: Option<usize>,
+}
+
+impl Issue {
+    fn general(message: impl Into<String>) -> Self {
+        Issue { message: message.into(), rule: None }
+    }
+
+    fn rule(index: usize, rule: &GestureRule, message: impl AsRef<str>) -> Self {
+        let name = rule.name.as_ref().map(|name| format!("「{name}」")).unwrap_or_default();
+        Issue { message: format!("第 {} 条规则{name}：{}", index + 1, message.as_ref()), rule: Some(index) }
+    }
+}
+
+pub fn config_path() -> Result<PathBuf, String> {
+    config_file::config_path().ok_or_else(|| "找不到 %APPDATA%，无法定位配置文件".to_string())
+}
+
+/// 备份路径：config.toml 旁边加一个 .bak。
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+/// 读配置。文件不存在就按常驻进程的做法生成一份默认配置；解析失败直接报错，不悄悄换成默认值。
+pub fn load() -> Result<Config, String> {
+    let path = config_path()?;
+    if !path.exists() {
+        return Ok(config_file::load_or_create());
+    }
+    let text =
+        std::fs::read_to_string(&path).map_err(|error| format!("读配置失败（{error}）：{}", path.display()))?;
+    Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))
+}
+
+/// 保存前的校验：数值范围、键名、命令、作用范围，以及会让两条规则同时失效的重复。
+pub fn validate(config: &Config) -> Result<(), Issue> {
+    let recognizer = &config.recognizer;
+    positive("最小分段距离", recognizer.min_segment_px)?;
+    positive("起始移动距离", recognizer.initial_move_px)?;
+    if !(0.0..=1.0).contains(&config.display.gesture_name_opacity) {
+        return Err(Issue::general("手势名称不透明度必须在 0 到 1 之间"));
+    }
+    let hotkey = &config.general.pause_resume_hotkey;
+    for name in hotkey {
+        if keys::virtual_key(name).is_none() {
+            return Err(Issue::general(format!("暂停/继续快捷键里有认不出的键：{name}")));
+        }
+    }
+    if hotkey.last().is_some_and(|main| is_modifier(main)) {
+        return Err(Issue::general("暂停/继续快捷键的最后一个必须是主键，不能是修饰键"));
+    }
+
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (index, rule) in config.gestures.iter().enumerate() {
+        check_action(index, rule)?;
+        if rule.name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+            return Err(Issue::rule(index, rule, "名称不能为空；不需要名称就清空这一项"));
+        }
+        if rule.stroke.is_empty() && rule.modifiers.is_empty() {
+            return Err(Issue::rule(index, rule, "方向序列为空，又没有修饰键：这条规则会在原地点击时就触发。先录入方向，或加上修饰键"));
+        }
+        if let Some(app) = &rule.app {
+            let fields = [("进程名", &app.process), ("应用 ID", &app.app_id), ("窗口标题", &app.title)];
+            if fields.iter().all(|(_, value)| value.is_none()) {
+                return Err(Issue::rule(index, rule, "作用范围至少要填一项；不限应用就选「全局」"));
+            }
+            if let Some((label, _)) = fields.iter().find(|(_, value)| value.as_deref().is_some_and(|text| text.trim().is_empty())) {
+                return Err(Issue::rule(index, rule, format!("作用范围里的{label}不能为空")));
+            }
+        }
+        // 关掉的规则不占位，两条相同的规则里有一条开着就能触发
+        if rule.enabled {
+            let key = format!("{:?}|{}|{:?}|{:?}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke, rule.app);
+            if let Some(first) = seen.insert(key, index) {
+                return Err(Issue::rule(
+                    index,
+                    rule,
+                    format!("与第 {} 条规则完全相同（起手键、修饰键、方向、作用范围都一致），保存后两条都不会触发", first + 1),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_action(index: usize, rule: &GestureRule) -> Result<(), Issue> {
+    let bad = |message: String| Issue::rule(index, rule, message);
+    match &rule.action {
+        Action::Keys { sequence } => {
+            let chords = sequence.chords();
+            if chords.is_empty() || chords.iter().any(|chord| chord.is_empty()) {
+                return Err(bad("按键序列不能为空".into()));
+            }
+            for chord in chords {
+                if let Some(name) = chord.iter().find(|name| keys::virtual_key(name).is_none()) {
+                    return Err(bad(format!("认不出的键：{name}")));
+                }
+            }
+        }
+        Action::Shell { command, .. } | Action::Launch { command } => {
+            if command.trim().is_empty() {
+                return Err(bad("命令不能为空".into()));
+            }
+        }
+        Action::WebSearch { template } => {
+            if template.trim().is_empty() {
+                return Err(bad("搜索地址模板不能为空".into()));
+            }
+        }
+        Action::Window { .. } | Action::Volume { .. } | Action::TaskSwitcher => {}
+    }
+    Ok(())
+}
+
+fn positive(name: &str, value: f64) -> Result<(), Issue> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(Issue::general(format!("{name}必须是大于 0 的数")))
+    }
+}
+
+fn is_modifier(name: &str) -> bool {
+    keys::virtual_key(name).is_some_and(|code| [VK_CONTROL.0, VK_MENU.0, VK_SHIFT.0, VK_LWIN.0].contains(&code))
+}
+
+pub fn save(config: &Config) -> Result<(), Issue> {
+    save_to(&config_path().map_err(Issue::general)?, config)
+}
+
+/// 校验、备份、写盘；任何一步不过都不动原文件。
+pub fn save_to(path: &Path, config: &Config) -> Result<(), Issue> {
+    validate(config)?;
+    // 序列化器出错或 panic 都不能写盘；写盘前再解析一遍，确认落盘内容与内存一致
+    let text = std::panic::catch_unwind(|| config.to_toml()).map_err(|_| Issue::general("配置无法序列化，未写盘"))?;
+    match Config::from_toml(&text) {
+        Ok(back) if &back == config => {}
+        _ => return Err(Issue::general("配置序列化结果与内存中的不一致，未写盘")),
+    }
+    if path.exists() {
+        std::fs::copy(path, backup_path(path))
+            .map_err(|error| Issue::general(format!("备份原配置失败（{error}），未写盘")))?;
+    }
+    std::fs::write(path, text).map_err(|error| Issue::general(format!("写配置失败（{error}）")))
+}
+
+/// 用 gesture-core 的识别器把划出来的点列变成方向序列。
+pub fn recognize(points: &[(f64, f64)], min_segment_px: f64, allow_diagonal: bool) -> Vec<Direction> {
+    let mut recognizer = Recognizer::new(min_segment_px, allow_diagonal);
+    for &(x, y) in points {
+        recognizer.push(Point { x, y });
+    }
+    recognizer.directions().to_vec()
+}
+
+/// 编辑器里提示用的按键名：只列常驻进程认得的。
+pub fn key_names() -> Vec<String> {
+    let fixed = [
+        "ctrl", "alt", "shift", "win", "left", "right", "up", "down", "enter", "esc", "tab", "space", "backspace",
+        "delete", "home", "end", "pageup", "pagedown", "volume_up", "volume_down", "volume_mute", "oem_plus",
+        "oem_minus", "oem_period", "oem_4", "oem_5", "oem_6", "oem_7", "numpad0", "media_next_track",
+        "media_prev_track", "media_play_pause",
+    ];
+    let mut names: Vec<String> = fixed.iter().map(|name| name.to_string()).collect();
+    names.extend(('a'..='z').map(|letter| letter.to_string()));
+    names.extend(('0'..='9').map(|digit| digit.to_string()));
+    names.extend((1..=12).map(|number| format!("f{number}")));
+    names.retain(|name| keys::virtual_key(name).is_some());
+    names
+}
+
+/// 重启时对常驻进程的处理方式。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Plan {
+    /// 同目录的实例正在跑：结束它们再启动
+    Restart(Vec<u32>),
+    /// 没有实例在跑：直接启动
+    Start,
+    /// 别的目录有实例在跑：什么都不做
+    Refuse(String),
+}
+
+/// 只动与设置界面同目录的 strokeflow；别的目录有实例在跑时拒绝，免得出现两个实例。
+pub fn plan(running: &[(u32, PathBuf)], sibling: &Path) -> Plan {
+    let ours: Vec<u32> = running
+        .iter()
+        .filter(|(_, path)| same_path(path, sibling))
+        .map(|(pid, _)| *pid)
+        .collect();
+    if !ours.is_empty() {
+        return Plan::Restart(ours);
+    }
+    match running.first() {
+        Some((pid, path)) => Plan::Refuse(format!(
+            "已有另一个 strokeflow 在运行（PID {pid}，{}）。请从它所在的目录启动设置界面，再点重启。",
+            path.display()
+        )),
+        None => Plan::Start,
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// 重启与设置界面同目录的 strokeflow；没在跑就直接启动。
+pub fn restart() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("取不到本程序路径（{error}）"))?;
+    let sibling = exe.with_file_name(RESIDENT_EXE);
+    if !sibling.exists() {
+        return Err(format!("同目录下找不到 {RESIDENT_EXE}：{}", sibling.display()));
+    }
+    match plan(&running_instances(), &sibling) {
+        Plan::Refuse(reason) => Err(reason),
+        Plan::Restart(pids) => {
+            for pid in pids {
+                terminate(pid)?;
+            }
+            spawn(&sibling, "已重启")
+        }
+        Plan::Start => spawn(&sibling, "已启动"),
+    }
+}
+
+/// 正在运行的 strokeflow：进程号与可执行文件完整路径。
+fn running_instances() -> Vec<(u32, PathBuf)> {
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let name = String::from_utf16_lossy(&entry.szExeFile);
+            let name = name.split('\0').next().unwrap_or_default();
+            if name.eq_ignore_ascii_case(RESIDENT_EXE) {
+                if let Some(path) = image_path(entry.th32ProcessID) {
+                    found.push((entry.th32ProcessID, path));
+                }
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    found
+}
+
+fn image_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let queried = QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buffer.as_mut_ptr()), &mut size);
+        let _ = CloseHandle(handle);
+        queried.ok().map(|()| PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])))
+    }
+}
+
+fn terminate(pid: u32) -> Result<(), String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
+            .map_err(|error| format!("打不开 strokeflow 进程 {pid}（{error}）"))?;
+        let ended = TerminateProcess(handle, 0).map_err(|error| format!("结束 strokeflow 进程 {pid} 失败（{error}）"));
+        // 等它真正退出：单实例互斥量要等进程结束才释放
+        let _ = WaitForSingleObject(handle, 5000);
+        let _ = CloseHandle(handle);
+        ended
+    }
+}
+
+fn spawn(exe: &Path, verb: &str) -> Result<String, String> {
+    // 刚结束旧实例时互斥量可能还没释放，新实例会立刻退出：隔一会儿重试几次
+    for _ in 0..5 {
+        let mut child = Command::new(exe).spawn().map_err(|error| format!("启动 {} 失败（{error}）", exe.display()))?;
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(400));
+        if child.try_wait().is_ok_and(|status| status.is_none()) {
+            return Ok(format!("{verb} strokeflow（PID {pid}）"));
+        }
+    }
+    Err("strokeflow 启动后立刻退出了，请查看它的日志".to_string())
+}
+
+/// 设置界面要显示哪一页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// 选项页：托盘菜单里的「设置」
+    Options,
+    /// 快速入门：托盘菜单里的「快速入门」
+    QuickStart,
+}
+
+impl Page {
+    /// 前端页面 id。
+    pub fn id(self) -> &'static str {
+        match self {
+            Page::Options => "options",
+            Page::QuickStart => "quickstart",
+        }
+    }
+
+    fn event(self) -> &'static str {
+        match self {
+            Page::Options => "show",
+            Page::QuickStart => "quick-start",
+        }
+    }
+}
+
+/// 命令行指定的页：`--quick-start` 打开快速入门，其余打开选项页。
+pub fn page_from_args(args: &[String]) -> Page {
+    if args.iter().any(|arg| arg == "--quick-start") {
+        Page::QuickStart
+    } else {
+        Page::Options
+    }
+}
+
+/// 单实例：同一个配置目录只开一个设置窗口。
+pub enum Instance {
+    /// 第一个实例；句柄要一直留着，进程退出才释放互斥量。
+    Primary(HANDLE),
+    /// 已经有窗口开着：调 [`signal`] 把已有窗口叫到前面，自己退出。
+    AlreadyRunning,
+}
+
+static SHOW_EVENT: AtomicIsize = AtomicIsize::new(0);
+static QUICK_EVENT: AtomicIsize = AtomicIsize::new(0);
+
+/// 抢单实例，并把「显示窗口」用的事件建好（事件对象要一直留着，别的实例才发得进来）。
+pub fn acquire() -> Instance {
+    let name = wide(&format!("Local\\strokeflow-settings-{:016x}", fnv1a(&config_dir_key())));
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) else {
+            // 抢不到互斥量就别拦着用户：照常开窗口，只是没法被叫到前面
+            return Instance::Primary(HANDLE(std::ptr::null_mut()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return Instance::AlreadyRunning;
+        }
+        SHOW_EVENT.store(open_event(Page::Options), Ordering::Relaxed);
+        QUICK_EVENT.store(open_event(Page::QuickStart), Ordering::Relaxed);
+        Instance::Primary(handle)
+    }
+}
+
+/// 通知已经开着的窗口显示指定页面；没有窗口在听时什么也不做。
+pub fn signal(page: Page) {
+    let raw = open_event(page);
+    if raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(raw as *mut c_void));
+            let _ = CloseHandle(HANDLE(raw as *mut c_void));
+        }
+    }
+}
+
+/// 阻塞到别的实例要求显示窗口，返回它要哪一页；事件没建起来时返回 None。
+pub fn wait_for_show() -> Option<Page> {
+    let show = SHOW_EVENT.load(Ordering::Relaxed);
+    let quick = QUICK_EVENT.load(Ordering::Relaxed);
+    if show == 0 || quick == 0 {
+        return None;
+    }
+    let handles = [HANDLE(show as *mut c_void), HANDLE(quick as *mut c_void)];
+    let index = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0;
+    if index == WAIT_OBJECT_0.0 {
+        Some(Page::Options)
+    } else if index == WAIT_OBJECT_0.0 + 1 {
+        Some(Page::QuickStart)
+    } else {
+        None
+    }
+}
+
+fn open_event(page: Page) -> isize {
+    let name = wide(&format!(
+        "Local\\strokeflow-settings-{:016x}-{}",
+        fnv1a(&config_dir_key()),
+        page.event()
+    ));
+    unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).map(|handle| handle.0 as isize).unwrap_or(0) }
+}
+
+/// 配置目录的规范化写法：%APPDATA% 的小写形式；与常驻进程的单实例互斥量同一套算法。
+fn config_dir_key() -> String {
+    std::env::var("APPDATA").unwrap_or_default().to_lowercase()
+}
+
+/// FNV-1a 64 位哈希，只用来把配置目录变成内核对象名的一部分。
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gesture_core::action::{KeySequence, WindowOp};
+    use gesture_core::config::{AppRule, DisplayConfig, GeneralConfig, Modifier, NamePosition, RecognizerConfig, TriggerKey};
+    use gesture_core::direction::Direction::*;
+
+    #[test]
+    fn the_command_line_picks_the_page() {
+        assert_eq!(page_from_args(&[]), Page::Options);
+        assert_eq!(page_from_args(&["--quick-start".to_string()]), Page::QuickStart);
+        assert_eq!(page_from_args(&["--other".to_string()]), Page::Options);
+        assert_eq!(Page::QuickStart.id(), "quickstart");
+    }
+
+    #[test]
+    fn the_hash_matches_the_published_fnv1a_vectors() {
+        assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// 没有任何样本时用的内置配置，七种动作各一条。
+    const BUILT_IN: &str = r#"
+[recognizer]
+min_segment_px = 24.0
+fuzz = 0
+initial_stay_timeout_ms = 150
+stay_timeout_ms = 500
+initial_move_px = 4.0
+allow_diagonal = true
+disable_in_fullscreen = false
+enable_windows_key = false
+
+[display]
+show_path_right = true
+path_color_right = [39, 217, 248, 255]
+gesture_name_position = "bottom_center"
+gesture_name_opacity = 0.85
+fade_out = true
+
+[general]
+pause_resume_hotkey = ["ctrl", "shift", "alt", "w"]
+auto_start = false
+
+[[gestures]]
+stroke = ["N"]
+name = "复制"
+action = { type = "keys", sequence = ["ctrl", "c"] }
+
+[[gestures]]
+stroke = ["E", "S"]
+name = "多段按键"
+action = { type = "keys", sequence = [["ctrl", "tab"], ["enter"]] }
+
+[[gestures]]
+stroke = ["S", "N"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "关闭"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["W"]
+trigger = "x1"
+name = "命令行"
+action = { type = "shell", command = "notepad", show_window = true, auto_set_working_dir = true }
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "explorer.exe" }
+name = "启动"
+action = { type = "launch", command = "notepad.exe" }
+
+[[gestures]]
+stroke = ["NW"]
+name = "搜索"
+action = { type = "web_search", template = "https://example.com/search?q={query}" }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_forward"]
+name = "音量"
+action = { type = "volume", delta = 2 }
+
+[[gestures]]
+stroke = ["N", "E"]
+name = "任务切换"
+action = { type = "task_switcher" }
+"#;
+
+    /// 往返测试用哪份配置：STROKEFLOW_TEST_CONFIG 指定的那份（可以拿自己的配置跑），否则用内置样例。
+    fn sample() -> (String, Config) {
+        match std::env::var_os("STROKEFLOW_TEST_CONFIG") {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("读 {} 失败：{error}", Path::new(&path).display()));
+                let config = Config::from_toml(&text).expect("样本配置必须能解析");
+                (text, config)
+            }
+            None => (BUILT_IN.to_string(), Config::from_toml(BUILT_IN).unwrap()),
+        }
+    }
+
+    /// 造一份规则各不相同的配置：方向由序号编码，起手键、修饰键、方向、作用范围的组合不会撞车。
+    fn many_rules(count: usize) -> Config {
+        let directions = [N, NE, E, SE, S, SW, W, NW];
+        let triggers = [TriggerKey::Right, TriggerKey::Middle, TriggerKey::X1, TriggerKey::X2];
+        let modifier_sets = [
+            vec![],
+            vec![Modifier::Ctrl],
+            vec![Modifier::WheelForward],
+            vec![Modifier::LeftButtonDown, Modifier::Shift],
+        ];
+        let scopes = [
+            None,
+            Some(AppRule { process: Some("a.exe".into()), ..Default::default() }),
+            Some(AppRule { title: Some("报告".into()), ..Default::default() }),
+        ];
+        let gestures = (0..count)
+            .map(|i| GestureRule {
+                stroke: vec![directions[i % 8], directions[(i / 8) % 8], directions[(i / 64) % 8]],
+                modifiers: modifier_sets[i % 4].clone(),
+                trigger: triggers[(i / 4) % 4],
+                execute_on_modifier: i % 5 == 0,
+                enabled: i % 17 != 0,
+                name: Some(format!("规则 {i}")),
+                app: scopes[(i / 16) % 3].clone(),
+                action: match i % 8 {
+                    0 => Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".into(), "c".into()]) },
+                    1 => Action::Keys {
+                        sequence: KeySequence::Chords(vec![vec!["ctrl".into(), "tab".into()], vec!["enter".into()]]),
+                    },
+                    2 => Action::Window { op: WindowOp::Close },
+                    3 => Action::Shell { command: "echo hi".into(), show_window: true, auto_set_working_dir: false },
+                    4 => Action::Launch { command: "notepad.exe".into() },
+                    5 => Action::WebSearch { template: "https://example.com/?q={query}".into() },
+                    6 => Action::Volume { delta: 2 },
+                    _ => Action::TaskSwitcher,
+                },
+            })
+            .collect();
+        Config {
+            recognizer: RecognizerConfig::default(),
+            display: DisplayConfig::default(),
+            general: GeneralConfig::default(),
+            gestures,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strokeflow-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_without_changes_keeps_every_rule_and_action() {
+        let (original, config) = sample();
+        println!("往返样本：{} 条规则", config.gestures.len());
+        let dir = temp_dir("round-trip");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, &original).unwrap();
+
+        save_to(&path, &config).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let back = Config::from_toml(&saved).unwrap();
+        assert_eq!(back.gestures.len(), config.gestures.len());
+        for (before, after) in config.gestures.iter().zip(&back.gestures) {
+            assert_eq!(before, after);
+            assert_eq!(before.action, after.action);
+        }
+        assert_eq!(back, config);
+        // 原文件整体进了备份（to_toml 会丢掉注释，备份是唯一的退路）
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), original);
+
+        // 再存一次：备份换成上一版
+        let edited = Config { display: gesture_core::config::DisplayConfig { fade_out: !config.display.fade_out, ..config.display.clone() }, ..config.clone() };
+        save_to(&path, &edited).unwrap();
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), saved);
+        assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap(), edited);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_generated_219_rule_config_round_trips_unchanged() {
+        let config = many_rules(219);
+        validate(&config).unwrap();
+        let original = config.to_toml();
+        let dir = temp_dir("219-rules");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, &original).unwrap();
+
+        save_to(&path, &config).unwrap();
+        let back = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.gestures.len(), 219);
+        for (before, after) in config.gestures.iter().zip(&back.gestures) {
+            assert_eq!(before.action, after.action);
+        }
+        assert_eq!(back, config);
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), original);
+        println!("生成的 219 条规则往返不变");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sample_passes_validation() {
+        let (_, config) = sample();
+        validate(&config).unwrap();
+    }
+
+    #[test]
+    fn bad_values_are_refused_before_anything_is_written() {
+        // 用内置样例：下面按序号改第 3、4、5、6 条规则，真实配置里它们的形态不固定
+        let good = Config::from_toml(BUILT_IN).unwrap();
+        let last = good.gestures.len() - 1;
+        let with_rule = |index: usize, edit: &dyn Fn(&mut GestureRule)| {
+            let mut config = good.clone();
+            edit(&mut config.gestures[index]);
+            config
+        };
+        let with_option = |edit: &dyn Fn(&mut Config)| {
+            let mut config = good.clone();
+            edit(&mut config);
+            config
+        };
+        let keys_action = |sequence: KeySequence| Action::Keys { sequence };
+        let cases: Vec<(&str, Config, Option<usize>)> = vec![
+            ("最小分段距离为 0", with_option(&|config| config.recognizer.min_segment_px = 0.0), None),
+            ("起始移动距离是 NaN", with_option(&|config| config.recognizer.initial_move_px = f64::NAN), None),
+            ("不透明度越界", with_option(&|config| config.display.gesture_name_opacity = 1.5), None),
+            ("快捷键里有认不出的键", with_option(&|config| config.general.pause_resume_hotkey = vec!["ctrl".into(), "不存在的键".into()]), None),
+            ("快捷键主键是修饰键", with_option(&|config| config.general.pause_resume_hotkey = vec!["ctrl".into(), "alt".into()]), None),
+            ("认不出的键", with_rule(0, &|rule| rule.action = keys_action(KeySequence::Chord(vec!["ctr".into(), "c".into()]))), Some(0)),
+            ("空的按键序列", with_rule(0, &|rule| rule.action = keys_action(KeySequence::Chord(vec![]))), Some(0)),
+            ("空的命令行", with_rule(3, &|rule| rule.action = Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false }), Some(3)),
+            ("空的启动目标", with_rule(4, &|rule| rule.action = Action::Launch { command: String::new() }), Some(4)),
+            ("空的搜索模板", with_rule(5, &|rule| rule.action = Action::WebSearch { template: String::new() }), Some(5)),
+            ("空的名称", with_rule(1, &|rule| rule.name = Some(" ".into())), Some(1)),
+            ("作用范围全空", with_rule(2, &|rule| rule.app = Some(AppRule::default())), Some(2)),
+            ("作用范围字段是空字符串", with_rule(2, &|rule| rule.app = Some(AppRule { process: Some(" ".into()), ..Default::default() })), Some(2)),
+            ("没有方向也没有修饰键", with_rule(6, &|rule| rule.modifiers.clear()), Some(6)),
+            ("两条规则完全相同", with_option(&|config| { let twin = config.gestures[0].clone(); config.gestures.push(twin); }), Some(last + 1)),
+        ];
+        let dir = temp_dir("bad-values");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "原文件").unwrap();
+        for (name, config, rule) in cases {
+            let issue = save_to(&path, &config).unwrap_err();
+            assert_eq!(issue.rule, rule, "{name}：{}", issue.message);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "原文件", "{name}");
+            assert!(!backup_path(&path).exists(), "{name}：校验不过不该产生备份");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disabled_rule_does_not_count_as_a_duplicate() {
+        let (_, good) = sample();
+        let mut config = good.clone();
+        let mut twin = config.gestures[0].clone();
+        twin.enabled = false;
+        config.gestures.push(twin);
+        validate(&config).unwrap();
+    }
+
+    #[test]
+    fn extreme_but_valid_values_save_and_read_back_unchanged() {
+        // 最大的整数与最大、最小的正浮点数都要原样落盘：序列化器不 panic，回读比对也不会误判
+        let (_, mut config) = sample();
+        config.recognizer.stay_timeout_ms = u64::MAX;
+        config.recognizer.initial_stay_timeout_ms = u64::MAX;
+        config.recognizer.fuzz = usize::MAX;
+        config.recognizer.min_segment_px = f64::MAX;
+        config.recognizer.initial_move_px = f64::MIN_POSITIVE;
+        config.display.gesture_name_opacity = 1.0;
+        let dir = temp_dir("extreme");
+        let path = dir.join("config.toml");
+        save_to(&path, &config).unwrap();
+        assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap(), config);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_recording_panel_uses_the_core_recognizer() {
+        let turn = [(0.0, 0.0), (80.0, 0.0), (80.0, 4.0), (80.0, 60.0)];
+        assert_eq!(recognize(&turn, 24.0, true), vec![E, S]);
+        // 关掉斜线后斜着划只出正向
+        assert_eq!(recognize(&[(0.0, 0.0), (80.0, 80.0)], 24.0, false), vec![S]);
+        // 划得太短没有方向
+        assert!(recognize(&[(0.0, 0.0), (5.0, 5.0)], 24.0, true).is_empty());
+    }
+
+    #[test]
+    fn only_the_resident_next_to_us_is_restarted() {
+        let ours = PathBuf::from(r"C:\apps\strokeflow\strokeflow-win.exe");
+        let theirs = PathBuf::from(r"D:\other\strokeflow-win.exe");
+        assert_eq!(plan(&[(42, ours.clone())], &ours), Plan::Restart(vec![42]));
+        assert_eq!(plan(&[], &ours), Plan::Start);
+        // 路径不区分大小写
+        let upper = PathBuf::from(r"C:\APPS\StrokeFlow\STROKEFLOW-WIN.EXE");
+        assert_eq!(plan(&[(42, upper)], &ours), Plan::Restart(vec![42]));
+        // 别的目录有实例在跑：拒绝
+        assert!(matches!(plan(&[(7, theirs.clone())], &ours), Plan::Refuse(_)));
+        // 两边都有：只重启同目录的
+        assert_eq!(plan(&[(7, theirs), (42, ours.clone())], &ours), Plan::Restart(vec![42]));
+    }
+
+    #[test]
+    fn the_backup_sits_next_to_the_config() {
+        assert_eq!(backup_path(Path::new("C:/x/config.toml")), PathBuf::from("C:/x/config.toml.bak"));
+    }
+
+    #[test]
+    fn the_suggested_key_names_are_all_recognised() {
+        let names = key_names();
+        for name in ["ctrl", "shift", "a", "0", "f12", "left", "volume_up", "oem_4", "media_play_pause"] {
+            assert!(names.iter().any(|candidate| candidate == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_built_in_sample_covers_every_action() {
+        let config = Config::from_toml(BUILT_IN).unwrap();
+        assert_eq!(config.gestures.len(), 8);
+        assert_eq!(config.display.gesture_name_position, NamePosition::BottomCenter);
+        assert_eq!(config.gestures[2].modifiers, vec![Modifier::LeftButtonDown]);
+        assert_eq!(config.gestures[3].trigger, TriggerKey::X1);
+        assert_eq!(config.gestures[2].action, Action::Window { op: WindowOp::Close });
+    }
+}
