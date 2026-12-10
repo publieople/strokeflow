@@ -2928,6 +2928,7 @@ dependencies = [
 name = "strokeflow-win"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gesture-core",
  "windows",
 ]

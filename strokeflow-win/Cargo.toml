@@ -5,6 +5,9 @@ edition = "2021"
 license = "Apache-2.0"
 description = "strokeflow Windows 后端：低层鼠标钩子、轨迹覆盖层、动作执行与托盘"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 gesture-core = { path = "../gesture-core" }
 windows = { version = "0.62", features = [
@@ -16,6 +19,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

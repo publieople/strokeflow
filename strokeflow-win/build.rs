@@ -1,0 +1,8 @@
+//! 把图标嵌进 strokeflow-win.exe：托盘图标与文件图标都取自这份资源。
+
+fn main() {
+    println!("cargo:rerun-if-changed=icons/strokeflow.ico");
+    embed_resource::compile("strokeflow.rc", embed_resource::NONE)
+        .manifest_optional()
+        .expect("嵌入图标资源失败");
+}

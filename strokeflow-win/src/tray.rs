@@ -9,19 +9,23 @@ use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HMENU, HWND_MESSAGE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+    GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::hook;
 use crate::wide;
 
+/// strokeflow.rc 里图标资源的编号。
+const ICON_RESOURCE_ID: usize = 1;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 /// 暂停状态变了（快捷键或菜单）：把悬停提示改成当前状态。
 const REFRESH_MESSAGE: u32 = WM_APP + 2;
@@ -142,14 +146,24 @@ pub fn run() {
         .expect("创建托盘窗口失败");
         TRAY_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        let icon = LoadIconW(None, IDI_APPLICATION).expect("加载图标失败");
+        // 托盘图标取自 exe 资源；进程没有 DPI 感知，SM_CXSMICON 永远是 96 DPI 下的值，得按系统 DPI 放大
+        let size = GetSystemMetrics(SM_CXSMICON) * GetDpiForSystem() as i32 / 96;
+        let icon = LoadImageW(
+            Some(instance),
+            PCWSTR(ICON_RESOURCE_ID as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+        .expect("加载图标失败");
         let data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY_MESSAGE,
-            hIcon: icon,
+            hIcon: HICON(icon.0),
             szTip: tip(&tip_text(hook::is_paused())),
             ..Default::default()
         };
