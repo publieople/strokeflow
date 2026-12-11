@@ -7,7 +7,7 @@ use std::process::Command;
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use gesture_core::action::{Action, KeySequence, WindowOp};
+use gesture_core::action::{text_steps, Action, KeySequence, TextStep, WindowOp};
 use gesture_core::config::TriggerKey;
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
@@ -20,9 +20,9 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, Global
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -42,6 +42,8 @@ const CF_UNICODETEXT: u32 = 13;
 const CHORD_GAP: Duration = Duration::from_millis(12);
 /// 每个按键事件之前的间隔：按下和抬起紧挨着发，Chromium 内核的应用会漏掉。
 const KEY_GAP: Duration = Duration::from_millis(10);
+/// 发送文本时一次注入多少个事件：一长段文字分批发，中间留出间隔。
+const TEXT_BATCH: usize = 32;
 /// 模拟复制后等剪贴板变化的最长时间。
 const SELECTION_TIMEOUT: Duration = Duration::from_millis(400);
 /// WGestures 的做法：搜索词超过 100 个字符就截断。
@@ -50,6 +52,7 @@ const MAX_QUERY_CHARS: usize = 100;
 pub fn run(action: &Action, target: HWND, start: Point, end: Point) {
     match action {
         Action::Keys { sequence } => send_keys(sequence),
+        Action::SendText { text } => send_text(text),
         Action::Shell { command, show_window, auto_set_working_dir } => {
             run_shell(command, *show_window, *auto_set_working_dir, target, start, end)
         }
@@ -159,6 +162,61 @@ fn send_chord(sequence: &[String]) {
     }
     for code in codes.iter().rev() {
         send_event(key_input(*code, true));
+    }
+}
+
+/// 把一段文字打出去；文字里的 `{sleep 毫秒}` 是延时。
+fn send_text(text: &str) {
+    for step in text_steps(text) {
+        match step {
+            TextStep::Sleep(ms) => std::thread::sleep(Duration::from_millis(ms)),
+            TextStep::Text(chunk) => {
+                for batch in text_inputs(&chunk).chunks(TEXT_BATCH) {
+                    unsafe { SendInput(batch, size_of::<INPUT>() as i32) };
+                    std::thread::sleep(KEY_GAP);
+                }
+            }
+        }
+    }
+}
+
+/// 一段文字对应的按键事件：每个字符一按一抬；换行与制表符发真实的回车与 Tab 键。
+fn text_inputs(text: &str) -> Vec<INPUT> {
+    let mut inputs = Vec::new();
+    let mut units = [0u16; 2];
+    for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+        let key = match ch {
+            '\n' => Some(VK_RETURN.0),
+            '\t' => Some(VK_TAB.0),
+            _ => None,
+        };
+        match key {
+            Some(code) => {
+                inputs.push(key_input(code, false));
+                inputs.push(key_input(code, true));
+            }
+            None => {
+                for unit in ch.encode_utf16(&mut units) {
+                    inputs.push(unicode_input(*unit, false));
+                    inputs.push(unicode_input(*unit, true));
+                }
+            }
+        }
+    }
+    inputs
+}
+
+/// 文本注入：虚拟键码留空，扫描码位置放 UTF-16 码元，不依赖键盘布局，中文与表情符号都能打出去。
+fn unicode_input(unit: u16, release: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if release {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
     }
 }
 
@@ -458,6 +516,34 @@ mod tests {
             let usable = scan != 0 && (back == code || matches!(code, 0x10 | 0x11 | 0x12));
             assert_eq!(sent, if usable { scan } else { 0 }, "0x{code:X}");
         }
+    }
+
+    #[test]
+    fn text_is_injected_as_unicode_key_events() {
+        let inputs = text_inputs("你a");
+        assert_eq!(inputs.len(), 4);
+        let (vk, scan, flags) = key_parts(&inputs[0]);
+        assert_eq!((vk, scan), (0, '你' as u16));
+        assert!(has(flags, KEYEVENTF_UNICODE));
+        assert!(!has(flags, KEYEVENTF_KEYUP));
+        assert!(has(key_parts(&inputs[1]).2, KEYEVENTF_KEYUP));
+        assert_eq!((key_parts(&inputs[2]).0, key_parts(&inputs[2]).1), (0, 'a' as u16));
+    }
+
+    #[test]
+    fn newlines_and_tabs_become_real_keys_and_surrogates_stay_paired() {
+        // a 按抬、回车按抬、b 按抬、Tab 按抬、c 按抬
+        let inputs = text_inputs("a\r\nb\tc");
+        let codes: Vec<u16> = inputs.iter().map(|input| key_parts(input).0).collect();
+        assert_eq!(
+            codes,
+            vec![0, 0, VK_RETURN.0, VK_RETURN.0, 0, 0, VK_TAB.0, VK_TAB.0, 0, 0]
+        );
+        // 表情符号在 UTF-16 里是一对代理码元
+        let emoji = text_inputs("😀");
+        assert_eq!(emoji.len(), 4);
+        assert_eq!(key_parts(&emoji[0]).1, 0xD83D);
+        assert_eq!(key_parts(&emoji[2]).1, 0xDE00);
     }
 
     #[test]

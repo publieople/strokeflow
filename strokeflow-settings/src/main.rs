@@ -2,7 +2,7 @@
 
 //! 设置界面入口：把前端的调用转给 strokeflow_settings，自身只负责窗口。
 
-use gesture_core::config::Config;
+use gesture_core::config::{Config, GestureRule};
 use gesture_core::direction::Direction;
 use serde::Serialize;
 use strokeflow_settings::{self as settings, Issue, Page, Pick};
@@ -72,6 +72,24 @@ fn app_info() -> Result<AppInfo, String> {
     })
 }
 
+/// 出厂默认手势库：「恢复默认」拿它换掉当前手势，保存后才写盘。
+#[tauri::command]
+fn default_gestures() -> Vec<GestureRule> {
+    settings::default_gestures()
+}
+
+/// 应用的可读名字：设置界面按路径显示应用名。
+#[tauri::command]
+fn app_label(path: String) -> String {
+    settings::app_label(&path)
+}
+
+/// 「浏览…」：选一个可执行文件，返回完整路径；取消返回 null。
+#[tauri::command(async)]
+fn browse_exe() -> Result<Option<String>, String> {
+    settings::browse_exe()
+}
+
 /// 启动时要显示哪一页：托盘菜单的「快速入门」会带参数。
 #[tauri::command]
 fn initial_page(page: tauri::State<'_, Page>) -> &'static str {
@@ -98,7 +116,10 @@ fn main() {
             pick_window,
             key_names,
             app_info,
-            initial_page
+            initial_page,
+            default_gestures,
+            app_label,
+            browse_exe
         ])
         .setup(move |app| {
             let window = app.get_webview_window("main").expect("找不到主窗口");

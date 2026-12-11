@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+    CS_DBLCLKS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::hook;
@@ -90,6 +90,24 @@ fn pretty_key(name: &str) -> String {
     }
 }
 
+/// 托盘图标上的一次点击要做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Menu,
+    Settings,
+    Nothing,
+}
+
+/// 右键弹四项菜单，左键双击打开设置；左键单击什么都不做。
+/// 单击不弹菜单：菜单是模态的，会把双击的第二次点击吃掉，双击就再也打不开设置。
+pub fn on_event(event: u32) -> TrayAction {
+    match event {
+        WM_RBUTTONUP => TrayAction::Menu,
+        WM_LBUTTONDBLCLK => TrayAction::Settings,
+        _ => TrayAction::Nothing,
+    }
+}
+
 /// 悬停提示：暂停与否一眼能看出来。
 fn tip_text(paused: bool) -> String {
     if paused {
@@ -122,6 +140,8 @@ pub fn run() {
         let class = wide("strokeflow-tray");
         let class_info = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            // 没有这个样式，Windows 不会把第二次点击合成 WM_LBUTTONDBLCLK
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(tray_proc),
             hInstance: instance,
             lpszClassName: PCWSTR(class.as_ptr()),
@@ -182,9 +202,10 @@ pub fn run() {
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == TRAY_MESSAGE {
-        let event = lparam.0 as u32;
-        if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-            show_menu(hwnd);
+        match on_event(lparam.0 as u32) {
+            TrayAction::Menu => show_menu(hwnd),
+            TrayAction::Settings => open_settings(false),
+            TrayAction::Nothing => {}
         }
         return LRESULT(0);
     }
@@ -263,6 +284,7 @@ fn tip(text: &str) -> [u16; 128] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()
@@ -292,6 +314,15 @@ mod tests {
         // 没设快捷键就不带括号
         assert_eq!(pause_label(false, &[]), "暂停");
         assert_eq!(hotkey_text(&names(&["f4"])).unwrap(), "f4");
+    }
+
+    #[test]
+    fn a_right_click_opens_the_menu_and_a_double_click_opens_the_settings() {
+        assert_eq!(on_event(WM_RBUTTONUP), TrayAction::Menu);
+        assert_eq!(on_event(WM_LBUTTONDBLCLK), TrayAction::Settings);
+        // 单击左键与鼠标移动什么都不做：菜单是模态的，单击弹菜单会吃掉双击的第二次点击
+        assert_eq!(on_event(WM_LBUTTONUP), TrayAction::Nothing);
+        assert_eq!(on_event(WM_MOUSEMOVE), TrayAction::Nothing);
     }
 
     #[test]

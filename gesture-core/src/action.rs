@@ -10,6 +10,8 @@ use crate::config::Modifier;
 pub enum Action {
     /// 按键：一段组合键，或按顺序执行的多段组合键
     Keys { sequence: KeySequence },
+    /// 发送文本：打出一段任意文字；文字里的 `{sleep 毫秒}` 是延时
+    SendText { text: String },
     /// 交给平台 shell 执行的命令行
     Shell {
         command: String,
@@ -50,6 +52,34 @@ pub const HOOKED_MODIFIERS: [Modifier; 5] = [
 pub enum KeySequence {
     Chord(Vec<String>),
     Chords(Vec<Vec<String>>),
+}
+
+/// 发送文本拆出来的一步：一段要打出去的文字，或一段延时。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextStep {
+    Text(String),
+    Sleep(u64),
+}
+
+/// 把发送文本的文字拆成步骤：`{sleep 毫秒}` 是延时，其余原样打出去。
+/// 认不出的 `{...}` 当普通文字，不报错。
+pub fn text_steps(text: &str) -> Vec<TextStep> {
+    let mut steps = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{sleep") {
+        let after = &rest[start + "{sleep".len()..];
+        let Some(end) = after.find('}') else { break };
+        let Some(ms) = after[..end].trim().parse::<u64>().ok() else { break };
+        if start > 0 {
+            steps.push(TextStep::Text(rest[..start].to_string()));
+        }
+        steps.push(TextStep::Sleep(ms));
+        rest = &after[end + 1..];
+    }
+    if !rest.is_empty() {
+        steps.push(TextStep::Text(rest.to_string()));
+    }
+    steps
 }
 
 impl Action {
@@ -249,6 +279,28 @@ mod tests {
         assert_eq!(volume, Action::Volume { delta: 1 });
         let switcher: Action = toml::from_str("type = \"task_switcher\"").unwrap();
         assert_eq!(switcher, Action::TaskSwitcher);
+    }
+
+    #[test]
+    fn sending_text_parses_and_round_trips_through_toml() {
+        let action: Action = toml::from_str("type = \"send_text\"\ntext = \"你好{sleep 200}世界\"").unwrap();
+        assert_eq!(action, Action::SendText { text: "你好{sleep 200}世界".into() });
+        let text = toml::to_string(&action).unwrap();
+        assert_eq!(toml::from_str::<Action>(&text).unwrap(), action);
+    }
+
+    #[test]
+    fn text_is_split_into_chunks_and_delays() {
+        assert_eq!(
+            text_steps("你好{sleep 200}世界"),
+            vec![TextStep::Text("你好".into()), TextStep::Sleep(200), TextStep::Text("世界".into())]
+        );
+        assert_eq!(text_steps("{sleep 0}"), vec![TextStep::Sleep(0)]);
+        assert_eq!(text_steps("没有延时"), vec![TextStep::Text("没有延时".into())]);
+        // 认不出的写法原样打出去，不吞字
+        assert_eq!(text_steps("{sleep 一下}"), vec![TextStep::Text("{sleep 一下}".into())]);
+        assert_eq!(text_steps("{sleep 10"), vec![TextStep::Text("{sleep 10".into())]);
+        assert!(text_steps("").is_empty());
     }
 
     #[test]

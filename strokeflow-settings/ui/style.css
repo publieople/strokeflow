@@ -108,6 +108,10 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .text { width: 100%; }
 .text.mono { font-family: var(--mono); font-size: 12px; }
 ::placeholder { color: var(--faint); }
+/* 多行文本：与 .text 同背景、同边框、同圆角；至少三行，只能竖向拉伸 */
+.textarea { width: 100%; min-height: calc(1.5em * 3 + 12px); border: 1px solid #3c3c3f; border-radius: var(--radius-sm); background: var(--ctl); padding: 6px 9px; resize: vertical; font: inherit; color: inherit; user-select: text; }
+/* 路径输入框与「浏览…」按钮 */
+.path-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 
 /* 分段 */
 .seg { display: inline-flex; background: var(--card-2); border: 1px solid #323234; border-radius: 7px; padding: 2px; gap: 2px; flex: none; }

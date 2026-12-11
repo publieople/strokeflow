@@ -3,5 +3,6 @@
 
 pub mod action;
 pub mod config;
+pub mod defaults;
 pub mod direction;
 pub mod recognizer;

@@ -1,11 +1,13 @@
 //! 目标窗口 → 进程名与标题，喂给 gesture-core 的按应用匹配；
 //! 另给执行器提供根窗口、进程号、进程目录，以及「是不是终端窗口」的判断。
 
+use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gesture_core::config::WindowInfo;
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -34,7 +36,10 @@ const CONSOLE_PROCESSES: [&str; 9] = [
 pub fn describe(window: HWND) -> WindowInfo {
     // 上一笔手势的覆盖层可能还没隐藏，命中自己的窗口就退回前台窗口
     let target = if is_own(window) { unsafe { GetForegroundWindow() } } else { window };
-    WindowInfo { process: process_name(target), app_id: None, title: title(target) }
+    // 完整路径只查一次，进程名从路径里取
+    let path = process_path(target);
+    let process = path.as_deref().map(file_name);
+    WindowInfo { path, process, app_id: None, title: title(target) }
 }
 
 /// 起手点所在屏幕的宽度（像素）；取不到返回 None。
@@ -167,8 +172,57 @@ fn title(window: HWND) -> Option<String> {
 
 /// 窗口所属进程的可执行文件名。
 pub fn process_name(window: HWND) -> Option<String> {
-    let path = process_path(window)?;
-    Some(path.rsplit('\\').next().unwrap_or(&path).to_string())
+    Some(file_name(&process_path(window)?))
+}
+
+/// 完整路径里的文件名。
+fn file_name(path: &str) -> String {
+    path.rsplit('\\').next().unwrap_or(path).to_string()
+}
+
+/// 应用的可读名字：可执行文件版本信息里的「文件说明」，读不到就用不带扩展名的文件名。
+pub fn app_label(path: &str) -> String {
+    file_description(path).unwrap_or_else(|| {
+        Path::new(path)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| path.to_string())
+    })
+}
+
+/// 版本信息里的「文件说明」；文件没有版本信息或读不出来时返回 None。
+fn file_description(path: &str) -> Option<String> {
+    let file = wide(path);
+    unsafe {
+        let size = GetFileVersionInfoSizeW(PCWSTR(file.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(file.as_ptr()), None, size, buffer.as_mut_ptr() as *mut c_void).ok()?;
+        let block = buffer.as_ptr() as *const c_void;
+        // 先读语言与代码页，再按它拼出字符串块的路径
+        let mut value: *mut c_void = std::ptr::null_mut();
+        let mut length = 0u32;
+        let translation = wide("\\VarFileInfo\\Translation");
+        if !VerQueryValueW(block, PCWSTR(translation.as_ptr()), &mut value, &mut length).as_bool() || length < 4 {
+            return None;
+        }
+        let pair = std::slice::from_raw_parts(value as *const u16, 2);
+        let query = wide(&format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", pair[0], pair[1]));
+        if !VerQueryValueW(block, PCWSTR(query.as_ptr()), &mut value, &mut length).as_bool() || length == 0 {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(value as *const u16, length as usize);
+        let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..end]).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
@@ -177,8 +231,26 @@ mod tests {
 
     #[test]
     fn a_full_path_reduces_to_its_file_name() {
-        let path = r"C:\Program Files\App\thing.exe";
-        assert_eq!(path.rsplit('\\').next().unwrap(), "thing.exe");
+        assert_eq!(file_name(r"C:\Program Files\App\thing.exe"), "thing.exe");
+    }
+
+    #[test]
+    fn a_program_without_version_info_is_named_after_its_file() {
+        // 不存在的文件读不到版本信息，退回不带扩展名的文件名
+        assert_eq!(app_label(r"C:\Program Files\App\thing.exe"), "thing");
+        assert_eq!(app_label(""), "");
+    }
+
+    #[test]
+    fn a_real_windows_program_gets_a_readable_label() {
+        let explorer = r"C:\Windows\explorer.exe";
+        if !Path::new(explorer).exists() {
+            return;
+        }
+        let label = app_label(explorer);
+        assert!(!label.is_empty(), "{label}");
+        // 资源管理器带版本信息：读得到的是「文件说明」，不是文件名
+        assert_ne!(label, "explorer", "{label}");
     }
 
     #[test]

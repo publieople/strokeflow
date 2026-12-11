@@ -289,6 +289,9 @@ impl Default for GeneralConfig {
 /// 按应用匹配：写了的字段都要满足（AND），没写的字段不限；全空等同于全局。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppRule {
+    /// 可执行文件完整路径，忽略大小写精确匹配；写了它就只认这一个文件，同名不同目录的程序分得开
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// 进程名（Windows 取可执行文件名），忽略大小写精确匹配
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
@@ -303,6 +306,7 @@ pub struct AppRule {
 /// 平台提供的当前窗口信息；哪个字段有值由平台决定（Windows 填 process，Wayland 填 app_id）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowInfo {
+    pub path: Option<String>,
     pub process: Option<String>,
     pub app_id: Option<String>,
     pub title: Option<String>,
@@ -324,7 +328,8 @@ impl AppRule {
                 (Some(_), None) => false,
             }
         }
-        exact(&self.process, &window.process)
+        exact(&self.path, &window.path)
+            && exact(&self.process, &window.process)
             && exact(&self.app_id, &window.app_id)
             && contains(&self.title, &window.title)
     }
@@ -373,13 +378,12 @@ impl Config {
             return None;
         }
         let mask = modifier_mask(modifiers);
-        let mut best: Option<((bool, usize), &GestureRule)> = None;
+        let mut best: Option<((u8, usize), &GestureRule)> = None;
         let mut ambiguous = false;
         for rule in &self.gestures {
             if !rule.enabled || rule.trigger != trigger || modifier_mask(&rule.modifiers) != mask {
                 continue;
             }
-            let scoped = rule.app.is_some();
             if let Some(app) = &rule.app {
                 if !app.matches(window) {
                     continue;
@@ -391,7 +395,13 @@ impl Config {
             if d > self.recognizer.fuzz {
                 continue;
             }
-            let key = (scoped, d);
+            // 按应用规则里写没写完整路径分三档：路径规则先于进程名规则，进程名规则先于全局
+            let rank = match &rule.app {
+                None => 0,
+                Some(app) if app.path.is_some() => 2,
+                Some(_) => 1,
+            };
+            let key = (rank, d);
             match best {
                 None => best = Some((key, rule)),
                 Some((k, _)) if better(key, k) => {
@@ -410,9 +420,9 @@ impl Config {
     }
 }
 
-/// 候选 a 是否严格优于 b：按应用规则优先，其次方向差异更少。
-fn better(a: (bool, usize), b: (bool, usize)) -> bool {
-    a.0 && !b.0 || (a.0 == b.0 && a.1 < b.1)
+/// 候选 a 是否严格优于 b：按应用规则的分档优先，其次方向差异更少。
+fn better(a: (u8, usize), b: (u8, usize)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
 }
 
 /// 配置的 JSON Schema，供编辑器校验与设置界面使用。
@@ -553,11 +563,13 @@ action = { type = "shell", command = "echo hi" }
             process: Some("Chrome.exe".into()),
             app_id: None,
             title: Some("文档".into()),
+            path: None,
         };
         let window = WindowInfo {
             process: Some("chrome.EXE".into()),
             app_id: None,
             title: Some("我的文档 - Chrome".into()),
+            path: None,
         };
         assert!(rule.matches(&window));
         // 标题不含关键字
@@ -609,6 +621,70 @@ action = { type = "window", op = "close" }
             cfg.lookup(&[E, S], &[], TriggerKey::Right, &other)
                 .unwrap()
                 .action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+    }
+
+    #[test]
+    fn a_path_rule_only_matches_that_exact_file() {
+        let rule = AppRule { path: Some(r"C:\Program Files\App\thing.exe".into()), ..Default::default() };
+        let same = WindowInfo {
+            path: Some(r"c:\program files\app\THING.EXE".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert!(rule.matches(&same));
+        // 同名不同目录：路径对不上就不匹配
+        let elsewhere = WindowInfo {
+            path: Some(r"D:\Other\thing.exe".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert!(!rule.matches(&elsewhere));
+        // 规则要路径、窗口给不出路径：不算匹配
+        assert!(!rule.matches(&WindowInfo { process: Some("thing.exe".into()), ..Default::default() }));
+    }
+
+    #[test]
+    fn a_path_rule_wins_and_the_process_name_rule_stays_as_fallback() {
+        let cfg = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = ["E"]
+app = { process = "thing.exe" }
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["E"]
+app = { path = 'D:\Other\thing.exe' }
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        // 两个目录下的同名程序：路径规则只管它自己那个
+        let other = WindowInfo {
+            path: Some(r"D:\Other\thing.exe".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &other).unwrap().action,
+            Action::Window { op: WindowOp::Close }
+        );
+        // 路径对不上就回退到进程名规则，老配置照常生效
+        let here = WindowInfo {
+            path: Some(r"C:\Program Files\App\thing.exe".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &here).unwrap().action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+        // 窗口给不出路径时也只有进程名规则命中
+        let bare = WindowInfo { process: Some("thing.exe".into()), ..Default::default() };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &bare).unwrap().action,
             Action::Window { op: WindowOp::Minimize }
         );
     }
@@ -965,6 +1041,7 @@ action = { type = "window", op = "close" }
             "name",
             "app",
             "action",
+            "path",
             "process",
             "app_id",
             "title",

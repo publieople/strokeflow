@@ -25,6 +25,9 @@ use windows::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
 
@@ -106,7 +109,12 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
             return Err(Issue::rule(index, rule, "方向序列为空，又没有修饰键：这条规则会在原地点击时就触发。先录入方向，或加上修饰键"));
         }
         if let Some(app) = &rule.app {
-            let fields = [("进程名", &app.process), ("应用 ID", &app.app_id), ("窗口标题", &app.title)];
+            let fields = [
+                ("可执行文件路径", &app.path),
+                ("进程名", &app.process),
+                ("应用 ID", &app.app_id),
+                ("窗口标题", &app.title),
+            ];
             if fields.iter().all(|(_, value)| value.is_none()) {
                 return Err(Issue::rule(index, rule, "作用范围至少要填一项；不限应用就选「全局」"));
             }
@@ -151,6 +159,11 @@ fn check_action(index: usize, rule: &GestureRule) -> Result<(), Issue> {
         Action::WebSearch { template } => {
             if template.trim().is_empty() {
                 return Err(bad("搜索地址模板不能为空".into()));
+            }
+        }
+        Action::SendText { text } => {
+            if text.trim().is_empty() {
+                return Err(bad("要发送的文本不能为空".into()));
             }
         }
         Action::Window { .. } | Action::Volume { .. } | Action::TaskSwitcher => {}
@@ -229,7 +242,7 @@ const PICK_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Pick {
-    Process { name: String },
+    Process { name: String, path: Option<String> },
     OwnWindow,
     NoWindow,
     Timeout,
@@ -261,10 +274,48 @@ unsafe fn process_under(window: HWND) -> Pick {
     if pid == std::process::id() {
         return Pick::OwnWindow;
     }
-    match window_info::process_name(root) {
-        Some(name) => Pick::Process { name },
+    match window_info::process_path(root) {
+        Some(path) => {
+            let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+            Pick::Process { name, path: Some(path) }
+        }
         None => Pick::NoWindow,
     }
+}
+
+/// 应用的可读名字：可执行文件版本信息里的「文件说明」，读不到就用不带扩展名的文件名。
+pub fn app_label(path: &str) -> String {
+    window_info::app_label(path)
+}
+
+/// 出厂默认手势库；设置界面的「恢复默认」用它换掉当前手势，选项不动。
+pub fn default_gestures() -> Vec<GestureRule> {
+    gesture_core::defaults::default_gestures()
+}
+
+/// 「浏览…」：选一个可执行文件，返回它的完整路径；用户取消返回 None。
+/// 系统文件对话框，不注入输入、不动别的窗口。
+pub fn browse_exe() -> Result<Option<String>, String> {
+    let mut file = [0u16; 260];
+    // 过滤器是「显示名\0通配符\0…」以双 NUL 结尾
+    let filter = wide("可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0");
+    let title = wide("选择应用的可执行文件");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // 取消与出错都返回假：界面上都当用户没选
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return Ok(None);
+    }
+    let end = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
+    Ok(Some(String::from_utf16_lossy(&file[..end])))
 }
 
 fn is_down(key: VIRTUAL_KEY) -> bool {
@@ -547,10 +598,12 @@ mod tests {
     #[test]
     fn another_process_window_resolves_to_its_executable_name() {
         // 外壳窗口属于 explorer：普通进程，读得到进程名
-        let Pick::Process { name } = (unsafe { process_under(GetShellWindow()) }) else {
+        let Pick::Process { name, path } = (unsafe { process_under(GetShellWindow()) }) else {
             panic!("外壳窗口属于 explorer");
         };
         assert!(name.to_lowercase().ends_with(".exe"), "{name}");
+        let path = path.expect("读得到进程名就读得到完整路径");
+        assert!(path.to_lowercase().ends_with(&name.to_lowercase()), "{path}");
     }
 
     #[test]
@@ -783,6 +836,24 @@ action = { type = "task_switcher" }
     }
 
     #[test]
+    fn the_factory_library_passes_validation() {
+        let config = gesture_core::defaults::default_config();
+        assert_eq!(config.gestures.len(), 66);
+        validate(&config).unwrap();
+    }
+
+    #[test]
+    fn a_text_action_and_a_path_scope_are_accepted() {
+        let (_, mut config) = sample();
+        config.gestures[0].action = Action::SendText { text: "你好{sleep 200}世界".into() };
+        config.gestures[2].app = Some(AppRule {
+            path: Some(r"C:\Program Files\App\thing.exe".into()),
+            ..Default::default()
+        });
+        validate(&config).unwrap();
+    }
+
+    #[test]
     fn the_sample_passes_validation() {
         let (_, config) = sample();
         validate(&config).unwrap();
@@ -812,6 +883,8 @@ action = { type = "task_switcher" }
             ("快捷键主键是修饰键", with_option(&|config| config.general.pause_resume_hotkey = vec!["ctrl".into(), "alt".into()]), None),
             ("认不出的键", with_rule(0, &|rule| rule.action = keys_action(KeySequence::Chord(vec!["ctr".into(), "c".into()]))), Some(0)),
             ("空的按键序列", with_rule(0, &|rule| rule.action = keys_action(KeySequence::Chord(vec![]))), Some(0)),
+            ("空的发送文本", with_rule(0, &|rule| rule.action = Action::SendText { text: "  ".into() }), Some(0)),
+            ("空的路径", with_rule(2, &|rule| rule.app = Some(AppRule { path: Some(" ".into()), ..Default::default() })), Some(2)),
             ("空的命令行", with_rule(3, &|rule| rule.action = Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false }), Some(3)),
             ("空的启动目标", with_rule(4, &|rule| rule.action = Action::Launch { command: String::new() }), Some(4)),
             ("空的搜索模板", with_rule(5, &|rule| rule.action = Action::WebSearch { template: String::new() }), Some(5)),

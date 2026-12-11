@@ -194,11 +194,37 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_file::DEFAULT_CONFIG;
     use gesture_core::action::{KeySequence, WindowOp};
 
+    /// 会话逻辑用的固定配置：会话怎么判与出厂手势库无关，库里条目多了会互相干扰。
+    const FIXTURE: &str = r#"
+[recognizer]
+min_segment_px = 24.0
+fuzz = 0
+
+[[gestures]]
+stroke = ["W"]
+action = { type = "keys", sequence = ["alt", "left"] }
+
+[[gestures]]
+stroke = ["E"]
+action = { type = "keys", sequence = ["alt", "right"] }
+
+[[gestures]]
+stroke = ["N"]
+action = { type = "window", op = "maximize" }
+
+[[gestures]]
+stroke = ["S"]
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["S", "N"]
+action = { type = "window", op = "close" }
+"#;
+
     fn default_config() -> Config {
-        Config::from_toml(DEFAULT_CONFIG).unwrap()
+        Config::from_toml(FIXTURE).unwrap()
     }
 
     fn at(x: f64, y: f64) -> Point {

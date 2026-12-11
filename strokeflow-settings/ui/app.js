@@ -23,7 +23,7 @@ const WINDOW_OPS = [
   ['top_most', '置顶 / 取消置顶'], ['show_desktop', '显示桌面'],
 ];
 const ACTION_TYPES = [
-  ['keys', '按键序列'], ['window', '窗口操作'], ['shell', '命令行'], ['launch', '启动应用'],
+  ['keys', '按键序列'], ['send_text', '发送文本'], ['window', '窗口操作'], ['shell', '命令行'], ['launch', '启动应用'],
   ['web_search', '网页搜索'], ['volume', '音量'], ['task_switcher', '任务切换'],
 ];
 const POSITIONS = [['bottom_center', '底部居中'], ['top_center', '顶部居中'], ['center', '屏幕正中'], ['cursor', '跟随光标']];
@@ -64,6 +64,7 @@ const OPTION_GROUPS = [
     rows: [
       { path: 'general.auto_start', type: 'switch', title: '开机自动运行', desc: '登录 Windows 后自动启动 strokeflow。' },
       { type: 'hotkey', title: '暂停/继续快捷键', desc: '按下后暂停或继续识别手势；不设就清空。' },
+      { type: 'restore', title: '恢复默认手势', desc: '用出厂默认手势库覆盖当前全部手势；选项、参数与显示设置不动。' },
     ],
   },
   {
@@ -93,7 +94,7 @@ const OPTION_GROUPS = [
 ];
 
 const S = {
-  config: null, saved: '', keys: [], info: null,
+  config: null, saved: '', keys: [], info: null, labels: {},
   page: 'options', selected: -1, search: '', trigger: 'all',
   recording: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
 };
@@ -113,8 +114,18 @@ const current = () => S.config.gestures[S.selected];
 const prettyKey = (name) => ({ ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', win: 'Win' }[name] ?? (name.length === 1 ? name.toUpperCase() : name));
 const hex = (n) => n.toString(16).padStart(2, '0');
 const strokeText = (stroke) => (stroke.length ? stroke.map((dir) => ARROW[dir]).join(' ') : '不移动');
-const appKey = (rule) => (rule.app ? rule.app.process || rule.app.app_id || rule.app.title : '');
-const appLabel = (rule) => appKey(rule) || '全局';
+const appKey = (rule) => (rule.app ? rule.app.path || rule.app.process || rule.app.app_id || rule.app.title : '');
+// 应用条目显示可读的名字：路径规则用版本信息里的「文件说明」，其余照旧显示写的那一项
+const appLabel = (rule) => {
+  if (!rule.app) return '全局';
+  return (rule.app.path && S.labels[rule.app.path]) || appKey(rule) || '全局';
+};
+// 路径 → 可读的应用名；后端读版本信息，读不到就用文件名
+async function loadLabels(config) {
+  const paths = [...new Set(config.gestures.map((rule) => rule.app && rule.app.path).filter(Boolean))];
+  const entries = await Promise.all(paths.map(async (path) => [path, await invoke('app_label', { path })]));
+  return Object.fromEntries(entries);
+}
 const chordsOf = (sequence) => (Array.isArray(sequence[0]) ? sequence : [sequence]);
 const parseChord = (text) => text.split(/[s+,]+/).map((part) => part.trim().toLowerCase()).filter(Boolean);
 const setChords = (rule, chords) => { rule.action.sequence = chords.length === 1 ? chords[0] : chords; };
@@ -151,6 +162,7 @@ function actionText(rule) {
   const a = rule.action;
   switch (a.type) {
     case 'keys': return '按键 ' + chordsOf(a.sequence).map((chord) => chord.map(prettyKey).join(' + ')).join('，再 ');
+    case 'send_text': return '文本 ' + a.text;
     case 'window': return '窗口 · ' + (WINDOW_OPS.find(([value]) => value === a.op)?.[1] ?? a.op);
     case 'shell': return '命令行 ' + a.command + (a.show_window ? '（显示窗口）' : '');
     case 'launch': return '启动 ' + a.command;
@@ -163,6 +175,7 @@ function actionText(rule) {
 function defaultAction(type) {
   switch (type) {
     case 'keys': return { type, sequence: ['ctrl', 'c'] };
+    case 'send_text': return { type, text: '' };
     case 'window': return { type, op: 'close' };
     case 'shell': return { type, command: '', show_window: false, auto_set_working_dir: false };
     case 'launch': return { type, command: '' };
@@ -242,10 +255,11 @@ function setStatus(text, kind = '') {
   renderBar();
 }
 
-function openModal(title, text, ok) {
+function openModal(title, text, ok, okLabel = '删除') {
   S.modalOk = ok;
   $('#modal-title').textContent = title;
   $('#modal-text').textContent = text;
+  $('#modal-ok').textContent = okLabel;
   $('#modal').hidden = false;
 }
 
@@ -294,6 +308,8 @@ function optionControl(row) {
           <input class="range slim" type="range" min="0" max="255" step="1" value="${a}" data-path="display.${key}" data-kind="alpha" aria-label="${label}轨迹不透明度">
           <span class="readout">${a}</span></div>`;
       }).join('')}</div>`;
+    case 'restore':
+      return `<button class="btn danger sm" data-act="restore">恢复默认…</button>`;
     case 'hotkey': {
       const keys = S.config.general.pause_resume_hotkey;
       const text = S.recording ? '按下要用的组合键，Esc 取消' : keys.length ? keys.map(prettyKey).join(' + ') : '未设置';
@@ -314,6 +330,9 @@ function optionsClick(el) {
     write(path, el.dataset.value);
   } else if (act === 'hotkey') {
     S.recording = !S.recording;
+  } else if (act === 'restore') {
+    confirmRestore();
+    return;
   } else if (act === 'hotkey-clear') {
     S.config.general.pause_resume_hotkey = [];
   } else {
@@ -479,7 +498,8 @@ function renderList() {
   let html = '';
   for (const key of order) {
     const indexes = groups.get(key);
-    html += `<div class="g-group"><b>${esc(key || '全局')}</b><span class="count">${indexes.length} 条</span></div>`;
+    const first = S.config.gestures[indexes[0]];
+    html += `<div class="g-group"><b title="${esc(key)}">${esc(appLabel(first))}</b><span class="count">${indexes.length} 条</span></div>`;
     for (const index of indexes) html += ruleRow(index);
   }
   box.innerHTML = html || '<div class="g-empty">没有匹配的手势</div>';
@@ -564,11 +584,14 @@ function renderEditor() {
 
 function scopeFields(rule) {
   const app = rule.app;
+  const label = app.path ? S.labels[app.path] || app.path : '';
   return `
+    <label class="field"><span>完整路径</span><span class="path-row"><input class="text mono" type="text" data-field="path" value="${esc(app.path || '')}" placeholder="可执行文件的完整路径" spellcheck="false"><button class="btn sm" data-act="browse">浏览…</button></span></label>
+    ${app.path ? `<div class="ed-hint">应用名：${esc(label)}</div>` : ''}
     <label class="field"><span>进程名</span><input class="text" type="text" data-field="process" value="${esc(app.process || '')}" placeholder="Windows 取可执行文件名，如 chrome.exe"></label>
     <label class="field"><span>应用 ID</span><input class="text" type="text" data-field="app_id" value="${esc(app.app_id || '')}" placeholder="Wayland 的 app_id 或桌面文件 ID"></label>
     <label class="field"><span>窗口标题</span><input class="text" type="text" data-field="title" value="${esc(app.title || '')}" placeholder="标题里包含这段文字的窗口"></label>
-    <div class="ed-hint">写了的都要满足；进程名与应用 ID 忽略大小写精确匹配，标题是包含匹配。</div>`;
+    <div class="ed-hint">写了的都要满足；完整路径、进程名与应用 ID 忽略大小写精确匹配，标题是包含匹配。只写进程名的旧规则照常生效。</div>`;
 }
 
 function actionFields(rule) {
@@ -584,6 +607,9 @@ function actionFields(rule) {
         <div class="ed-actions"><button class="btn sm" data-act="chord-add">添加一段</button></div>
         <div class="ed-hint">一段就是一个组合键，键名用加号或空格隔开；多段按顺序依次发送。输入时会有可用键名提示，认不出的键保存时会被拦下。</div>`;
     }
+    case 'send_text':
+      return `<textarea class="textarea" rows="3" required data-field="text" placeholder="要打出的文字；{sleep 毫秒} 是延时" spellcheck="false">${esc(a.text)}</textarea>
+        <div class="ed-hint">原样打出一段文字，换行会发回车；{sleep 毫秒} 会在那里停一下，例如「你好{sleep 200}世界」。</div>`;
     case 'window':
       return `<div class="chips">${WINDOW_OPS.map(([value, label]) => `<button class="chip ${a.op === value ? 'on' : ''}" data-act="op" data-value="${value}">${label}</button>`).join('')}</div>`;
     case 'shell':
@@ -782,7 +808,7 @@ function gesturesClick(el) {
       rerender();
       break;
     case 'scope':
-      rule.app = el.dataset.value === 'app' ? rule.app || { process: null, app_id: null, title: null } : null;
+      rule.app = el.dataset.value === 'app' ? rule.app || { path: null, process: null, app_id: null, title: null } : null;
       rerender();
       break;
     case 'atype':
@@ -845,6 +871,10 @@ function gesturesInput(target) {
     case 'delta':
       rule.action.delta = target.value === '' ? 0 : Number(target.value);
       break;
+    case 'text':
+      rule.action.text = target.value;
+      break;
+    case 'path':
     case 'process':
     case 'app_id':
     case 'title':
@@ -951,8 +981,54 @@ async function restart() {
 }
 
 // ── 事件接线 ──────────────────────────────────────────────────────
+// 「浏览…」：选一个可执行文件填进完整路径，并取回它的应用名
+async function browsePath() {
+  const rule = current();
+  if (!rule || !rule.app) return;
+  try {
+    const path = await invoke('browse_exe');
+    if (!path) return;
+    rule.app.path = path;
+    S.labels[path] = await invoke('app_label', { path });
+    changed();
+    renderList();
+    renderEditor();
+  } catch (error) {
+    setStatus(String(error), 'err');
+  }
+}
+
+// 恢复默认：二次确认后把当前手势换成出厂默认库，保存后才写盘（保存时照常留一份备份）
+function confirmRestore() {
+  const total = S.config.gestures.length;
+  openModal(
+    '恢复默认手势？',
+    `当前 ${total} 条手势会被出厂默认手势库全部覆盖；选项、参数与显示设置保持不变。点保存后才会写入配置，保存时原文件会留一份备份。`,
+    async () => {
+      try {
+        S.config.gestures = await invoke('default_gestures');
+        S.selected = -1;
+        S.search = '';
+        S.trigger = 'all';
+        S.issue = null;
+        S.labels = await loadLabels(S.config);
+        changed();
+        renderAll();
+        setStatus('已恢复默认，保存后生效', 'warn');
+      } catch (error) {
+        setStatus(String(error), 'err');
+      }
+    },
+    '恢复默认'
+  );
+}
+
 function onPageClick(event) {
   const el = event.target.closest('[data-act]');
+  if (el && el.dataset.act === 'browse') {
+    browsePath();
+    return;
+  }
   if (!el) {
     const row = event.target.closest('.g-row');
     if (row) {
@@ -1004,6 +1080,7 @@ async function boot() {
       invoke('load_config'), invoke('key_names'), invoke('app_info'), invoke('initial_page'),
     ]);
     S.config = normalize(loaded.config);
+    S.labels = await loadLabels(S.config);
     S.page = PAGES[page] ? page : 'options';
     S.saved = JSON.stringify(S.config);
     S.keys = keys;
