@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gesture_core::action::Action;
-use gesture_core::config::{modifier_mask, same_matcher, AppRule, Config, GestureRule};
+use gesture_core::config::{matchers_overlap, modifier_mask, AppRule, Config, GestureRule};
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 use serde::Serialize;
@@ -180,11 +180,11 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
                 let matchers = |wanted: &str| {
                     config.scenes.iter().find(|scene| scene.id == wanted).map(|scene| scene.matches.as_slice()).unwrap_or_default()
                 };
-                if matchers(id).iter().any(|a| matchers(other_id).iter().any(|b| same_matcher(a, b))) {
+                if matchers(id).iter().any(|a| matchers(other_id).iter().any(|b| matchers_overlap(a, b))) {
                     return Err(Issue::rule(
                         *other,
                         &config.gestures[*other],
-                        format!("与第 {} 条规则在同一个程序上会同时命中（起手键、修饰键、方向相同），保存后两条都不会触发", index + 1),
+                        format!("与第 {} 条规则可能命中同一个窗口（起手键、修饰键、方向相同），保存后两条都不会触发", index + 1),
                     ));
                 }
             }
@@ -1115,6 +1115,8 @@ action = { type = "window", op = "minimize" }
         migrated.migrate_legacy_apps();
 
         assert_eq!(original.gestures.len(), 219);
+        // 放宽后的重叠检测不能让用户现有配置变成非法
+        validate(&migrated).expect("迁移后的真实配置仍然合法");
         assert_eq!(migrated.scenes.len(), 19);
         assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 106);
         assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_none()).count(), 113);
@@ -1136,6 +1138,38 @@ action = { type = "window", op = "minimize" }
         }
         assert_eq!(std::fs::read_to_string(&real).unwrap(), text, "原文件被改动了");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_scenes_that_can_hit_the_same_window_with_the_same_gesture_are_refused() {
+        let config = Config::from_toml(
+            r#"
+[[scenes]]
+id = "by-process"
+match = [{ process = "chrome.exe" }]
+
+[[scenes]]
+id = "by-title"
+match = [{ title = "文档" }]
+
+[[gestures]]
+scene = "by-process"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "by-title"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        // 进程名与标题能同时命中同一个窗口：保存后两条都不触发，这里拦下
+        assert_eq!(validate(&config).unwrap_err().rule, Some(1));
+        // 换成互不相干的两个程序就没事
+        let mut other = config.clone();
+        other.scenes[1].matches = vec![AppRule { process: Some("msedge.exe".into()), ..Default::default() }];
+        validate(&other).unwrap();
     }
 
     #[test]

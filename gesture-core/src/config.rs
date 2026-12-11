@@ -376,10 +376,11 @@ impl Config {
         let mut gestures = std::mem::take(&mut self.gestures);
         let mut scenes = std::mem::take(&mut self.scenes);
         for rule in &mut gestures {
-            let Some(app) = rule.app.take() else { continue };
+            // 场景和按应用匹配同时写了：不替用户做决定，留给保存时的校验报错
             if rule.scene.is_some() {
                 continue;
             }
+            let Some(app) = rule.app.take() else { continue };
             let id = match scenes.iter().find(|scene| scene.matches.iter().any(|known| same_matcher(known, &app))) {
                 Some(scene) => scene.id.clone(),
                 None => {
@@ -482,6 +483,15 @@ impl Config {
             best.map(|(_, rule)| rule)
         }
     }
+}
+
+/// 两条匹配会不会命中同一个窗口：路径、进程名、应用 ID 三个精确字段里两边都写了就必须相等，
+/// 标题是包含匹配，两段文字总能出现在同一个标题里。
+pub fn matchers_overlap(a: &AppRule, b: &AppRule) -> bool {
+    fn clash(x: &Option<String>, y: &Option<String>) -> bool {
+        matches!((x, y), (Some(x), Some(y)) if !x.eq_ignore_ascii_case(y))
+    }
+    !clash(&a.path, &b.path) && !clash(&a.process, &b.process) && !clash(&a.app_id, &b.app_id)
 }
 
 /// 两条匹配是不是同一条：匹配本身忽略大小写，大小写不同的写法不该拆成两个场景。
@@ -1014,6 +1024,49 @@ action = { type = "window", op = "close" }
         let text = cfg.to_toml();
         assert!(!text.contains("app = "), "{text}");
         assert_eq!(Config::from_toml(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn matchers_overlap_when_a_window_can_satisfy_both() {
+        let process = |name: &str| AppRule { process: Some(name.into()), ..Default::default() };
+        let title = |text: &str| AppRule { title: Some(text.into()), ..Default::default() };
+        let path = |value: &str| AppRule { path: Some(value.into()), ..Default::default() };
+        assert!(matchers_overlap(&process("chrome.exe"), &process("CHROME.EXE")));
+        // 进程名与标题：一个窗口可以同时满足
+        assert!(matchers_overlap(&process("chrome.exe"), &title("文档")));
+        // 路径与进程名：那个文件就可以叫这个名字
+        assert!(matchers_overlap(&path(r"C:\a\thing.exe"), &process("thing.exe")));
+        // 标题是包含匹配，两段文字总能出现在同一个标题里
+        assert!(matchers_overlap(&title("文档"), &title("报告")));
+        // 两个字段都写了又对不上：不可能同时命中
+        assert!(!matchers_overlap(&process("chrome.exe"), &process("msedge.exe")));
+        assert!(!matchers_overlap(&path(r"C:\a\x.exe"), &path(r"D:\b\x.exe")));
+    }
+
+    #[test]
+    fn a_rule_with_both_scene_and_app_is_left_for_validation() {
+        let mut cfg = Config::from_toml(
+            r#"
+[[scenes]]
+id = "exact"
+match = [{ process = "thing.exe" }]
+
+[[gestures]]
+scene = "exact"
+app = { process = "other.exe" }
+stroke = ["E"]
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        cfg.migrate_legacy_apps();
+        // 两边都写了：迁移不替用户做决定，也不悄悄丢掉 app
+        assert_eq!(cfg.scenes.len(), 1);
+        assert_eq!(cfg.gestures[0].scene.as_deref(), Some("exact"));
+        assert_eq!(
+            cfg.gestures[0].app.as_ref().and_then(|app| app.process.clone()).as_deref(),
+            Some("other.exe")
+        );
     }
 
     #[test]
