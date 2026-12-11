@@ -485,13 +485,26 @@ impl Config {
     }
 }
 
-/// 两条匹配会不会命中同一个窗口：路径、进程名、应用 ID 三个精确字段里两边都写了就必须相等，
-/// 标题是包含匹配，两段文字总能出现在同一个标题里。
+/// 两条匹配会不会命中同一个窗口：路径、进程名、应用 ID 三个精确字段里两边都写了就必须相等；
+/// 标题是包含匹配，只有两段标题有一方包含另一方时才可能出现在同一个窗口标题里。
+/// 互不相干的标题放行：真撞上了运行时仍然并列不触发，这里不提前拦。
 pub fn matchers_overlap(a: &AppRule, b: &AppRule) -> bool {
     fn clash(x: &Option<String>, y: &Option<String>) -> bool {
         matches!((x, y), (Some(x), Some(y)) if !x.eq_ignore_ascii_case(y))
     }
-    !clash(&a.path, &b.path) && !clash(&a.process, &b.process) && !clash(&a.app_id, &b.app_id)
+    fn titles_can_coexist(x: &Option<String>, y: &Option<String>) -> bool {
+        match (x, y) {
+            (Some(x), Some(y)) => {
+                let (x, y) = (x.to_lowercase(), y.to_lowercase());
+                x.contains(&y) || y.contains(&x)
+            }
+            _ => true,
+        }
+    }
+    !clash(&a.path, &b.path)
+        && !clash(&a.process, &b.process)
+        && !clash(&a.app_id, &b.app_id)
+        && titles_can_coexist(&a.title, &b.title)
 }
 
 /// 两条匹配是不是同一条：匹配本身忽略大小写，大小写不同的写法不该拆成两个场景。
@@ -1036,8 +1049,13 @@ action = { type = "window", op = "close" }
         assert!(matchers_overlap(&process("chrome.exe"), &title("文档")));
         // 路径与进程名：那个文件就可以叫这个名字
         assert!(matchers_overlap(&path(r"C:\a\thing.exe"), &process("thing.exe")));
-        // 标题是包含匹配，两段文字总能出现在同一个标题里
-        assert!(matchers_overlap(&title("文档"), &title("报告")));
+        // 标题互不相干：不会同时出现在一个窗口标题里
+        assert!(!matchers_overlap(&title("Excel"), &title("Chrome")));
+        // 一方包含另一方（忽略大小写）：可能同时命中
+        assert!(matchers_overlap(&title("文档"), &title("我的文档")));
+        assert!(matchers_overlap(&title("Excel"), &title("excel 表格")));
+        // 只有一方写了标题：窗口标题随它
+        assert!(matchers_overlap(&title("文档"), &process("chrome.exe")));
         // 两个字段都写了又对不上：不可能同时命中
         assert!(!matchers_overlap(&process("chrome.exe"), &process("msedge.exe")));
         assert!(!matchers_overlap(&path(r"C:\a\x.exe"), &path(r"D:\b\x.exe")));

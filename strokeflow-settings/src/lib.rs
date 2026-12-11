@@ -184,7 +184,7 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
                     return Err(Issue::rule(
                         *other,
                         &config.gestures[*other],
-                        format!("与第 {} 条规则可能命中同一个窗口（起手键、修饰键、方向相同），保存后两条都不会触发", index + 1),
+                        format!("与第 {} 条规则可能命中同一个窗口（起手键、修饰键、方向相同），保存后两条都不会触发；改掉其中一个场景的匹配或手势再保存", index + 1),
                     ));
                 }
             }
@@ -1170,6 +1170,72 @@ action = { type = "window", op = "minimize" }
         let mut other = config.clone();
         other.scenes[1].matches = vec![AppRule { process: Some("msedge.exe".into()), ..Default::default() }];
         validate(&other).unwrap();
+    }
+
+    #[test]
+    fn a_copied_scene_must_be_changed_before_saving() {
+        let config = Config::from_toml(
+            r#"
+[[scenes]]
+id = "browsers"
+name = "浏览器"
+match = [{ process = "chrome.exe" }, { process = "msedge.exe" }]
+
+[[scenes]]
+id = "browsers-copy"
+name = "浏览器 副本"
+match = [{ process = "chrome.exe" }, { process = "msedge.exe" }]
+
+[[gestures]]
+scene = "browsers"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "browsers-copy"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        // 复制出来还没改：保存被拦下，报错要说清该改哪里
+        let issue = validate(&config).unwrap_err();
+        assert_eq!(issue.rule, Some(1));
+        assert!(issue.message.contains("改掉其中一个场景的匹配或手势"), "{}", issue.message);
+    }
+
+    fn titled_scenes(first: &str, second: &str) -> Config {
+        Config::from_toml(&format!(
+            r#"
+[[scenes]]
+id = "one"
+match = [{{ title = "{first}" }}]
+
+[[scenes]]
+id = "two"
+match = [{{ title = "{second}" }}]
+
+[[gestures]]
+scene = "one"
+stroke = ["E"]
+action = {{ type = "window", op = "close" }}
+
+[[gestures]]
+scene = "two"
+stroke = ["E"]
+action = {{ type = "window", op = "minimize" }}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn unrelated_titles_pass_and_nested_titles_are_refused() {
+        // 标题互不相干：放行
+        validate(&titled_scenes("Excel", "Chrome")).unwrap();
+        // 一方包含另一方（忽略大小写）：可能同时命中，拦下
+        assert_eq!(validate(&titled_scenes("Excel", "excel 表格")).unwrap_err().rule, Some(1));
+        assert_eq!(validate(&titled_scenes("我的文档", "文档")).unwrap_err().rule, Some(1));
     }
 
     #[test]
