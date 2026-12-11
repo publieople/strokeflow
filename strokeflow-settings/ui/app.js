@@ -1050,11 +1050,19 @@ function copyScene(at) {
   const clones = S.config.gestures
     .filter((rule) => rule.scene === source.id)
     .map((rule) => ({ ...JSON.parse(JSON.stringify(rule)), scene: id }));
+  const first = S.config.gestures.length;
   S.config.gestures.push(...clones);
   S.collapsed?.delete(id);
+  // 复制出来的东西和原场景一模一样，保存会被拦下：直接选中新场景的第一条，提示用户改
+  S.selected = clones.length ? first : -1;
   changed();
   renderHead();
   renderList();
+  renderEditor();
+  setStatus(`已复制为新场景「${copy.name}」，改掉它的匹配或手势后才能保存`, 'warn');
+  const row = $('.g-row[data-index="' + S.selected + '"]');
+  row?.classList.add('new');
+  row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 // 打开场景里程序所在的文件夹；只有进程名且程序没在运行时后端会说明原因
