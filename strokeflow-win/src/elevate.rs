@@ -5,9 +5,11 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::System::Threading::{CreateEventW, OpenProcessToken, SetEvent, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenEventW, OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -25,12 +27,29 @@ pub fn wait_for_request(event: HANDLE) -> bool {
     unsafe { WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 }
 }
 
-/// 设置界面：要求正在运行的常驻进程提权重启；没有实例在听时什么也不做。
-pub fn request() {
-    let event = request_event();
-    unsafe {
-        let _ = SetEvent(event);
-        let _ = CloseHandle(event);
+/// 设置界面：要求正在运行的常驻进程提权重启。
+/// 只打开不创建：常驻进程没建这个事件（没在跑，或是旧版本）时要说得出来；打不开或发不出信号都返回原因，不静默。
+pub fn request() -> Result<(), String> {
+    let name = event_name(&std::env::var("APPDATA").unwrap_or_default().to_lowercase());
+    let event = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) } {
+        Ok(handle) => handle,
+        Err(_) => return Err(open_failure(unsafe { GetLastError() }.0)),
+    };
+    let signaled = unsafe { SetEvent(event) };
+    let code = unsafe { GetLastError() }.0;
+    let _ = unsafe { CloseHandle(event) };
+    match signaled {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!("提权请求发不出去（错误码 {code}）")),
+    }
+}
+
+/// 打不开提权通道时的说明，按错误码分开说。
+fn open_failure(code: u32) -> String {
+    match code {
+        2 => "strokeflow 没有在监听提权请求：它没在运行，或是旧版本（需要换新版 strokeflow-win.exe）".to_string(),
+        5 => "打不开提权通道（拒绝访问）：strokeflow 以管理员身份运行而设置界面不是，请以管理员身份重新打开设置界面".to_string(),
+        other => format!("打不开提权通道（错误码 {other}）"),
     }
 }
 
@@ -99,6 +118,13 @@ mod tests {
         let one = event_name("c:\\users\\a\\appdata\\roaming");
         assert_eq!(one, event_name("c:\\users\\a\\appdata\\roaming"));
         assert_ne!(one, event_name("d:\\test\\appdata"));
+    }
+
+    #[test]
+    fn a_missing_or_denied_channel_is_explained_instead_of_failing_silently() {
+        assert!(open_failure(2).contains("没有在监听"), "{}", open_failure(2));
+        assert!(open_failure(5).contains("拒绝访问"), "{}", open_failure(5));
+        assert!(open_failure(87).contains("87"), "{}", open_failure(87));
     }
 
     #[test]

@@ -44,7 +44,7 @@ fn restart_strokeflow() -> Result<String, String> {
 /// 「以管理员身份运行」那一行的状态：读的是正在跑的常驻进程，不是设置界面自己。
 #[tauri::command]
 fn elevation_state() -> settings::Elevation {
-    settings::elevation_state()
+    settings::elevation()
 }
 
 /// 通知正在跑的常驻进程提权重启。

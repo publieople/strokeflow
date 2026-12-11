@@ -68,7 +68,7 @@ const OPTION_GROUPS = [
       { path: 'general.auto_start', type: 'switch', title: '开机自动运行', desc: '登录 Windows 后自动启动 strokeflow。' },
       { type: 'hotkey', title: '暂停/继续快捷键', desc: '按下后暂停或继续识别手势；不设就清空。' },
       { type: 'restore', title: '恢复默认手势', desc: '用出厂默认手势库覆盖当前全部手势；选项、参数与显示设置不动。' },
-      { type: 'elevate', title: () => (S.elevation === 'elevated' ? '已以管理员身份运行' : '以管理员身份运行'), desc: '让 strokeflow 以管理员权限重启，之后在以管理员权限运行的程序里手势也能用。' },
+      { type: 'elevate', title: () => (S.elevation.state === 'elevated' ? '已以管理员身份运行' : '以管理员身份运行'), desc: () => elevateDesc() },
     ],
   },
   {
@@ -98,7 +98,7 @@ const OPTION_GROUPS = [
 ];
 
 const S = {
-  config: null, saved: '', keys: [], info: null, labels: {}, elevation: 'unavailable',
+  config: null, saved: '', keys: [], info: null, labels: {}, elevation: { state: 'unavailable', detail: '' }, elevating: false,
   page: 'options', selected: -1, search: '', trigger: 'all',
   recording: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
   // 以下都是会话内的视图状态，不落盘、不进配置
@@ -479,7 +479,8 @@ function renderOptions(page) {
 
 function optionRow(row) {
   const title = typeof row.title === 'function' ? row.title() : row.title;
-  return `<div class="row${row.type === 'trail-colors' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${title}</div><div class="row-desc">${row.desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
+  const desc = typeof row.desc === 'function' ? row.desc() : row.desc;
+  return `<div class="row${row.type === 'trail-colors' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${title}</div><div class="row-desc">${desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
 }
 
 function optionControl(row) {
@@ -508,8 +509,9 @@ function optionControl(row) {
     case 'restore':
       return `<button class="btn danger sm" data-act="restore">恢复默认…</button>`;
     case 'elevate':
-      // 只有常驻进程确实以普通权限在跑时才能点；已提权或读不到它的状态时不可点
-      return `<button class="btn sm" data-act="elevate" ${S.elevation === 'normal' ? '' : 'disabled'}>${S.elevation === 'elevated' ? '已提权' : '以管理员身份运行'}</button>`;
+      // 等待 UAC 期间不能重复点；已提权或读不到常驻进程的状态时也不可点
+      if (S.elevating) return `<button class="btn sm" data-act="elevate" disabled>正在等待 UAC 授权…</button>`;
+      return `<button class="btn sm" data-act="elevate" ${S.elevation.state === 'normal' ? '' : 'disabled'}>${S.elevation.state === 'elevated' ? '已提权' : '以管理员身份运行'}</button>`;
     case 'hotkey': {
       const keys = S.config.general.pause_resume_hotkey;
       const text = S.recording ? '按下要用的组合键，Esc 取消' : keys.length ? keys.map(prettyKey).join(' + ') : '未设置';
@@ -1404,13 +1406,61 @@ function revert() {
   renderAll();
 }
 
-// 提权：UAC 由常驻进程自己弹，这里只负责通知；用户取消时它照常运行
-async function elevate() {
+// 提权：UAC 由常驻进程自己弹，这里只负责通知。点完立刻进入等待状态，轮询到已提权或等超时才给结论。
+const ELEVATE_TIMEOUT_MS = 60000;
+const ELEVATE_POLL_MS = 1000;
+
+function elevateDesc() {
+  const { state, detail } = S.elevation;
+  const now = state === 'elevated' ? '当前：已以管理员身份运行。'
+    : state === 'normal' ? '当前：普通权限。'
+    : `当前：读不到 strokeflow 的权限状态（${detail || '原因未知'}）。`;
+  return `${now}让 strokeflow 以管理员权限重启，之后在以管理员权限运行的程序里手势也能用。`;
+}
+
+async function readElevation() {
   try {
-    setStatus(await invoke('elevate_strokeflow'));
+    return await invoke('elevation_state');
   } catch (error) {
-    setStatus(String(error), 'err');
+    return { state: 'unavailable', detail: String(error) };
   }
+}
+
+// 窗口重新获得焦点时刷新一次：不重开设置窗口也能看到权限变化
+async function refreshElevation() {
+  if (S.elevating) return;
+  const next = await readElevation();
+  if (next.state === S.elevation.state && next.detail === S.elevation.detail) return;
+  S.elevation = next;
+  renderPage();
+}
+
+async function elevate() {
+  if (S.elevating) return;
+  S.elevating = true;
+  renderPage();
+  setStatus('正在等待 UAC 授权：请在弹出的窗口里选「是」；选「否」的话 strokeflow 保持普通权限');
+  try {
+    await invoke('elevate_strokeflow');
+  } catch (error) {
+    S.elevating = false;
+    S.elevation = await readElevation();
+    renderPage();
+    setStatus('提权没有开始：' + String(error), 'err');
+    return;
+  }
+  const deadline = Date.now() + ELEVATE_TIMEOUT_MS;
+  let last = S.elevation;
+  while (S.elevating && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, ELEVATE_POLL_MS));
+    last = await readElevation();
+    if (last.state === 'elevated') break;
+  }
+  S.elevating = false;
+  S.elevation = last;
+  renderPage();
+  if (last.state === 'elevated') setStatus('已提权：strokeflow 已以管理员身份重启', 'ok');
+  else setStatus('未提权：可能取消了 UAC，strokeflow 仍在以普通权限运行；需要的话再点一次', 'warn');
 }
 
 async function restart() {
@@ -1579,7 +1629,7 @@ async function boot() {
     snapshot();
     S.keys = keys;
     S.info = info;
-    S.elevation = elevation;
+    S.elevation = elevation?.state ? elevation : { state: 'unavailable', detail: String(elevation) };
     $('#keynames').innerHTML = keys.map((name) => `<option value="${esc(name)}"></option>`).join('');
     renderAll();
   } catch (error) {
@@ -1588,6 +1638,7 @@ async function boot() {
 }
 
 $('#page').addEventListener('click', onPageClick);
+window.addEventListener('focus', refreshElevation);
 $('#page').addEventListener('input', onPageInput);
 // 准星要在按下时就开始，松开时由后端读光标下的窗口
 $('#page').addEventListener('pointerdown', (event) => {
