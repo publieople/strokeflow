@@ -5,7 +5,7 @@
 use gesture_core::config::Config;
 use gesture_core::direction::Direction;
 use serde::Serialize;
-use strokeflow_settings::{self as settings, Issue, Page};
+use strokeflow_settings::{self as settings, Issue, Page, Pick};
 use tauri::Manager;
 
 #[derive(Serialize)]
@@ -45,6 +45,12 @@ fn restart_strokeflow() -> Result<String, String> {
 #[tauri::command]
 fn recognize_stroke(points: Vec<(f64, f64)>, min_segment_px: f64, allow_diagonal: bool) -> Vec<Direction> {
     settings::recognize(&points, min_segment_px, allow_diagonal)
+}
+
+/// 拾取器：按住准星拖到别的窗口上松开，返回那个窗口所属进程的可执行文件名。
+#[tauri::command(async)]
+fn pick_window() -> Result<Pick, String> {
+    settings::pick_window()
 }
 
 #[tauri::command]
@@ -89,6 +95,7 @@ fn main() {
             save_config,
             restart_strokeflow,
             recognize_stroke,
+            pick_window,
             key_names,
             app_info,
             initial_page

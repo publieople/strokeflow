@@ -11,8 +11,8 @@ mod executor;
 mod hook;
 mod overlay;
 mod session;
+mod reload;
 mod tray;
-mod window_info;
 
 use std::sync::mpsc;
 
@@ -36,24 +36,14 @@ fn main() {
 
     let (input_tx, input_rx) = mpsc::channel();
     let (draw_tx, draw_rx) = mpsc::channel();
+    let shared = engine::shared(config.clone());
     overlay::spawn(draw_rx, config.display.clone());
-    hook::spawn(
-        input_tx,
-        hook::HookConfig {
-            // 只捕获配置里真的用到的起手键，没用到的鼠标键一律不碰
-            triggers: config.triggers(),
-            stay_timeout_ms: config.recognizer.initial_stay_timeout_ms,
-            initial_move_px: config.recognizer.initial_move_px,
-            disable_in_fullscreen: config.recognizer.disable_in_fullscreen,
-            enable_windows_key: config.recognizer.enable_windows_key,
-            pause_resume_hotkey: config.general.pause_resume_hotkey.clone(),
-            disabled_apps: config.general.disabled_apps.clone(),
-        },
-    );
-    let hotkey = config.general.pause_resume_hotkey.clone();
-    engine::spawn(config, input_rx, draw_tx);
+    hook::spawn(input_tx, hook::config_of(&config));
+    engine::spawn(shared.clone(), input_rx, draw_tx.clone());
+    tray::set_hotkey(config.general.pause_resume_hotkey.clone());
+    reload::spawn(shared, draw_tx);
 
-    tray::run(hotkey); // 用户在托盘菜单里选「退出」时返回
+    tray::run(); // 用户在托盘菜单里选「退出」时返回
 
     hook::uninstall();
     hook::print_stats();

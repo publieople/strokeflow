@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gesture_core::config::Config;
 
-pub const DEFAULT_CONFIG: &str = r#"# strokeflow 配置，改完重启 strokeflow 生效。
+pub const DEFAULT_CONFIG: &str = r#"# strokeflow 配置，改完保存即可，strokeflow 会自动重新加载，不用重启。
 # 方向：N 上、S 下、W 左、E 右，另有 NE / SE / SW / NW 四个斜向。
 # 动作类型：keys（按键序列）、shell（命令行）、window（窗口操作）、launch（启动应用）、web_search（网页搜索）。
 

@@ -34,7 +34,8 @@ const TRAIL_COLORS = [
   ['path_color_right', '右键'], ['path_color_middle', '中键'], ['path_color_x', 'X 键'], ['path_color_unrecognized', '未识别'],
 ];
 const PAGES = {
-  options: { title: '选项', sub: '通用、参数与显示。改动保存后重启 strokeflow 才生效。' },
+  options: { title: '选项', sub: '通用、参数与显示。改动保存后立即生效。' },
+  apps: { title: '禁用应用', sub: '名单里的应用里所有手势都不触发，鼠标照常使用。' },
   gestures: { title: '手势', sub: '' },
   quickstart: { title: '快速入门', sub: '怎么划、怎么暂停、怎么改。' },
   about: { title: '关于', sub: '名称、版本、许可与配置位置。' },
@@ -44,6 +45,8 @@ const ICONS = {
   gestures: '<path d="M4 17c4 0 4-10 8-10s4 6 8 6"/><circle cx="4" cy="17" r="1.6"/>',
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
   quickstart: '<path d="M4 5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2z"/><path d="M8 7h6M8 11h6"/>',
+  apps: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9l6 6M15 9l-6 6"/>',
+  pick: '<circle cx="12" cy="12" r="7"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
   general: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
   tune: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
   display: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
@@ -61,15 +64,14 @@ const OPTION_GROUPS = [
     rows: [
       { path: 'general.auto_start', type: 'switch', title: '开机自动运行', desc: '登录 Windows 后自动启动 strokeflow。' },
       { type: 'hotkey', title: '暂停/继续快捷键', desc: '按下后暂停或继续识别手势；不设就清空。' },
-      { path: 'general.disabled_apps', type: 'app-list', title: '禁用手势的应用', desc: '这些应用里所有手势都不触发，鼠标照常使用；填可执行文件名，多个用逗号分隔。' },
     ],
   },
   {
     title: '参数', icon: 'tune', desc: '什么算一次手势、什么时候放弃。',
     rows: [
       { path: 'recognizer.initial_move_px', type: 'number', step: 'any', min: 1, title: '起始移动距离（像素）', desc: '指针离开起点超过这个距离才算起手。' },
-      { path: 'recognizer.initial_stay_timeout_ms', type: 'timeout', fallback: 150, title: '起手超时（毫秒）', desc: '按下后静止这么久再移动，就还原成普通拖拽。' },
-      { path: 'recognizer.stay_timeout_ms', type: 'timeout', fallback: 500, title: '停留超时（毫秒）', desc: '手势中途静止这么久就取消这次手势。' },
+      { path: 'recognizer.initial_stay_timeout_ms', type: 'number', step: 1, min: 0, title: '起手超时（毫秒）', desc: '按下后静止这么久再移动，就还原成普通拖拽；0 表示关闭。' },
+      { path: 'recognizer.stay_timeout_ms', type: 'number', step: 1, min: 0, title: '停留超时（毫秒）', desc: '手势中途静止这么久就取消这次手势；0 表示关闭。' },
       { path: 'recognizer.disable_in_fullscreen', type: 'switch', title: '全屏时自动禁用手势', desc: '全屏窗口里右键照常弹出菜单。' },
       { path: 'recognizer.allow_diagonal', type: 'switch', title: '允许使用斜线手势', desc: '关掉后只识别上下左右四个方向。' },
       { path: 'recognizer.enable_windows_key', type: 'switch', title: '启用 Windows 键触发', desc: '按住 Windows 键划动，等价于右键起手。' },
@@ -93,7 +95,7 @@ const OPTION_GROUPS = [
 const S = {
   config: null, saved: '', keys: [], info: null,
   page: 'options', selected: -1, search: '', trigger: 'all',
-  recording: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
+  recording: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
 };
 
 // ── 小工具 ────────────────────────────────────────────────────────
@@ -193,7 +195,7 @@ function renderAll() {
 }
 
 function renderNav() {
-  $('#nav').innerHTML = [['options', '选项'], ['gestures', '手势'], ['quickstart', '快速入门'], ['about', '关于']]
+  $('#nav').innerHTML = [['options', '选项'], ['apps', '禁用应用'], ['gestures', '手势'], ['quickstart', '快速入门'], ['about', '关于']]
     .map(([id, label]) => `<button class="nav ${S.page === id ? 'on' : ''}" data-page="${id}">${icon(id)}${label}</button>`).join('');
   $('#version').textContent = S.info ? `strokeflow ${S.info.version}` : '';
 }
@@ -211,6 +213,7 @@ function renderPage() {
   const page = $('#page');
   page.className = S.page === 'gestures' ? 'fixed' : 'scroll';
   if (S.page === 'options') renderOptions(page);
+  else if (S.page === 'apps') renderApps(page);
   else if (S.page === 'gestures') renderGestures(page);
   else if (S.page === 'quickstart') renderQuickStart(page);
   else renderAbout(page);
@@ -265,7 +268,7 @@ function renderOptions(page) {
 }
 
 function optionRow(row) {
-  return `<div class="row${row.type === 'trail-colors' || row.type === 'app-list' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${row.title}</div><div class="row-desc">${row.desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
+  return `<div class="row${row.type === 'trail-colors' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${row.title}</div><div class="row-desc">${row.desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
 }
 
 function optionControl(row) {
@@ -273,9 +276,6 @@ function optionControl(row) {
   switch (row.type) {
     case 'switch':
       return `<button class="switch ${value ? 'on' : ''}" role="switch" aria-checked="${!!value}" aria-label="${row.title}" data-act="switch" data-path="${row.path}"></button>`;
-    case 'timeout':
-      return `<button class="switch ${value > 0 ? 'on' : ''}" role="switch" aria-checked="${value > 0}" aria-label="${row.title}" data-act="switch" data-path="${row.path}" data-fallback="${row.fallback}"></button>
-        <input class="num" type="number" step="1" min="1" required value="${value > 0 ? value : row.fallback}" data-path="${row.path}" data-kind="number" aria-label="${row.title}" ${value > 0 ? '' : 'disabled'}>`;
     case 'number':
       return `<input class="num" type="number" step="${row.step}" min="${row.min}" required value="${value}" data-path="${row.path}" data-kind="number" aria-label="${row.title}">`;
     case 'seg':
@@ -294,8 +294,6 @@ function optionControl(row) {
           <input class="range slim" type="range" min="0" max="255" step="1" value="${a}" data-path="display.${key}" data-kind="alpha" aria-label="${label}轨迹不透明度">
           <span class="readout">${a}</span></div>`;
       }).join('')}</div>`;
-    case 'app-list':
-      return `<input class="text mono" type="text" value="${esc(value.join(', '))}" data-path="${row.path}" data-kind="list" aria-label="${row.title}" placeholder="java.exe, hades.exe">`;
     case 'hotkey': {
       const keys = S.config.general.pause_resume_hotkey;
       const text = S.recording ? '按下要用的组合键，Esc 取消' : keys.length ? keys.map(prettyKey).join(' + ') : '未设置';
@@ -311,9 +309,7 @@ function optionsClick(el) {
   const act = el.dataset.act;
   const path = el.dataset.path;
   if (act === 'switch') {
-    const value = read(path);
-    const fallback = el.dataset.fallback;
-    write(path, fallback ? (value > 0 ? 0 : Number(fallback)) : !value);
+    write(path, !read(path));
   } else if (act === 'seg') {
     write(path, el.dataset.value);
   } else if (act === 'hotkey') {
@@ -338,8 +334,6 @@ function optionsInput(target) {
   } else if (kind === 'percent') {
     write(path, Number(target.value) / 100);
     $(`[data-for="${path}"]`).textContent = target.value + '%';
-  } else if (kind === 'list') {
-    write(path, parseList(target.value));
   } else if (kind === 'color' || kind === 'alpha') {
     const color = read(path).slice();
     if (kind === 'color') {
@@ -373,6 +367,80 @@ function recordHotkey(event) {
   S.recording = false;
   changed();
   renderPage();
+}
+
+// ── 禁用应用页 ────────────────────────────────────────────────────
+function renderApps(page) {
+  const list = S.config.general.disabled_apps;
+  page.innerHTML = `
+    <section class="sec">
+      <div class="sec-info">
+        <div class="tile">${icon('apps', 17)}</div>
+        <div class="sec-title">禁用应用</div>
+        <div class="sec-desc">按可执行文件名匹配，忽略大小写。</div>
+      </div>
+      <div class="col"><div class="card">
+        <div class="row">
+          <div class="row-main"><div class="row-title">拾取窗口</div><div class="row-desc">按住右边的准星拖到目标窗口上松开，就把那个窗口所属的程序加进名单。</div></div>
+          <div class="row-ctl"><button class="pick${S.picking ? ' on' : ''}" data-act="pick" aria-label="按住拖到目标窗口上松开" ${S.picking ? 'disabled' : ''}>${icon('pick', 18)}</button></div>
+        </div>
+        <div class="row wide">
+          <div class="row-main"><div class="row-title">名单</div><div class="row-desc">${list.length ? `共 ${list.length} 个；保存后生效。` : '还没有禁用任何应用。'}</div></div>
+          <div class="row-ctl"><div class="apps">${list.map((app, index) => `<span class="app-chip">${esc(app)}<button class="icon-btn danger" data-act="app-remove" data-index="${index}" aria-label="从名单里删掉 ${esc(app)}">${icon('close', 13)}</button></span>`).join('')}</div></div>
+        </div>
+        <div class="row">
+          <div class="row-main"><div class="row-title">手动添加</div><div class="row-desc">填可执行文件名，多个用逗号隔开。</div></div>
+          <div class="row-ctl"><input class="text mono" id="app-add" type="text" placeholder="chrome.exe" aria-label="可执行文件名"><button class="btn sm" data-act="app-add">添加</button></div>
+        </div>
+      </div></div>
+    </section>`;
+}
+
+// 把进程名加进名单；已经有了就不重复加。
+function addDisabledApp(name) {
+  const list = S.config.general.disabled_apps;
+  if (!list.some((app) => app.toLowerCase() === name.toLowerCase())) list.push(name);
+}
+
+function appsClick(el) {
+  const act = el.dataset.act;
+  if (act === 'app-remove') {
+    S.config.general.disabled_apps.splice(Number(el.dataset.index), 1);
+  } else if (act === 'app-add') {
+    const names = parseList($('#app-add').value);
+    if (!names.length) return;
+    names.forEach(addDisabledApp);
+  } else {
+    return;
+  }
+  changed();
+  renderPage();
+}
+
+// 拾取器：按下准星就开始，等后端在松手时读出光标下的窗口所属进程。
+async function pickWindow(event) {
+  event.preventDefault();
+  S.picking = true;
+  renderPage();
+  try {
+    const picked = await invoke('pick_window');
+    if (picked.reason === 'process') {
+      addDisabledApp(picked.name);
+      changed();
+      setStatus(`已把 ${picked.name} 加进名单，保存后生效`, 'ok');
+    } else if (picked.reason === 'timeout') {
+      setStatus('按住超过 15 秒没有松手，这次拾取已取消', 'warn');
+    } else if (picked.reason === 'own_window') {
+      setStatus('松手的位置是设置窗口自己，没有加进名单', 'warn');
+    } else {
+      setStatus('松手的位置没有窗口，没有加进名单', 'warn');
+    }
+  } catch (error) {
+    setStatus(String(error), 'err');
+  } finally {
+    S.picking = false;
+    renderPage();
+  }
 }
 
 // ── 手势页 ────────────────────────────────────────────────────────
@@ -803,8 +871,8 @@ function renderQuickStart(page) {
         ${tip('中途加修饰键', '手势进行中可以按键盘修饰键、滚动滚轮或按下其他鼠标键，它们算这条手势的修饰键。')}
         ${tip('暂停与继续', `托盘图标右键菜单里切换${hotkey.length ? '，或按 ' + hotkey.map(prettyKey).join(' + ') : ''}；暂停后托盘悬停提示会写着「已暂停」。`)}
         ${tip('改手势', '在「手势」页新增、编辑、删除或关掉某条手势，改完点保存。')}
-        ${tip('整体禁用的应用', '在「选项」页的「禁用手势的应用」里填可执行文件名，这些应用里所有手势都不触发，鼠标照常使用。')}
-        ${tip('改动何时生效', '保存后要重启 strokeflow 才生效，底栏有「重启 strokeflow」按钮；保存前的原文件会留一份备份。')}
+        ${tip('整体禁用的应用', '在「禁用应用」页把准星拖到目标窗口上松开，或手动填可执行文件名；这些应用里所有手势都不触发，鼠标照常使用。')}
+        ${tip('改动何时生效', '保存后立即生效，不用重启；保存前的原文件会留一份备份。')}
       </div></div>
     </section>`;
 }
@@ -831,7 +899,7 @@ function renderAbout(page) {
           ${row('配置文件', info.config_path, true)}
           ${row('保存前的备份', info.backup_path, true)}
         </div>
-        <div class="note">改动保存后需要重启 strokeflow 才生效。设置界面不含自动更新。保存会按当前内容重写配置文件，原文件里的注释会丢失；上一份原文件留在备份里。</div>
+        <div class="note">改动保存后立即生效，不用重启 strokeflow。设置界面不含自动更新。保存会按当前内容重写配置文件，原文件里的注释会丢失；上一份原文件留在备份里。</div>
       </div>
     </section>`;
 }
@@ -848,7 +916,7 @@ async function save() {
     S.saved = JSON.stringify(S.config);
     S.issue = null;
     S.justSaved = true;
-    setStatus('已保存。重启 strokeflow 后生效', 'ok');
+    setStatus('已保存，配置已生效', 'ok');
     if (S.page === 'gestures') renderEditor();
   } catch (error) {
     const issue = typeof error === 'string' ? { message: error, rule: null } : error;
@@ -896,6 +964,7 @@ function onPageClick(event) {
     return;
   }
   if (S.page === 'options') optionsClick(el);
+  else if (S.page === 'apps') appsClick(el);
   else if (S.page === 'gestures') gesturesClick(el);
 }
 
@@ -916,6 +985,8 @@ function onKey(event) {
 }
 
 function normalize(config) {
+  // 名单为空时后端不会序列化这个字段，界面上要当成空数组用
+  config.general.disabled_apps ??= [];
   for (const rule of config.gestures) {
     rule.modifiers ??= [];
     rule.trigger ??= 'right';
@@ -946,6 +1017,13 @@ async function boot() {
 
 $('#page').addEventListener('click', onPageClick);
 $('#page').addEventListener('input', onPageInput);
+// 准星要在按下时就开始，松开时由后端读光标下的窗口
+$('#page').addEventListener('pointerdown', (event) => {
+  if (S.page === 'apps' && event.target.closest('[data-act="pick"]')) pickWindow(event);
+});
+$('#page').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && event.target.id === 'app-add') appsClick($('[data-act="app-add"]'));
+});
 $('#nav').addEventListener('click', (event) => {
   const button = event.target.closest('[data-page]');
   if (!button) return;
@@ -966,8 +1044,21 @@ $('#modal').addEventListener('click', (event) => {
     closeModal();
   }
 });
+// 自定义标题栏：整条可拖动（双击最大化由 Tauri 的拖拽区域处理），右上角三个按钮走窗口接口
+const appWindow = window.__TAURI__.window.getCurrentWindow();
+async function syncMaximized() {
+  $('#titlebar').classList.toggle('maximized', await appWindow.isMaximized());
+}
+$('#titlebar').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-win]');
+  if (!button) return;
+  const action = button.dataset.win;
+  if (action === 'minimize') appWindow.minimize();
+  else if (action === 'close') appWindow.close();
+  else appWindow.toggleMaximize().then(syncMaximized);
+});
 window.addEventListener('keydown', onKey);
-window.addEventListener('resize', () => drawPad());
+window.addEventListener('resize', () => { drawPad(); syncMaximized(); });
 // 界面自己出了错也要让用户看见，不然只会看到一片空白
 window.addEventListener('error', (event) => setStatus('界面出错：' + event.message, 'err'));
 

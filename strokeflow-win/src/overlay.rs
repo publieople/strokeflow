@@ -38,6 +38,8 @@ pub enum DrawCmd {
     Label(Option<String>),
     /// 手势结束；fade 表示命中执行后淡出
     End { fade: bool },
+    /// 显示配置变了：热重载后由重载线程送来
+    Display(DisplayConfig),
 }
 
 /// 轨迹线半宽与抗锯齿带宽（像素）。
@@ -160,6 +162,7 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
                     hint.show(None, cursor);
                 }
             }
+            Ok(DrawCmd::Display(display)) => hint.apply(&display),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -376,19 +379,28 @@ impl Hint {
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(face.as_ptr()),
         );
-        Self {
+        let mut hint = Self {
             hwnd,
             dc,
             bitmap,
             previous,
             font,
             bits,
-            enabled: display.show_gesture_name,
-            position: display.gesture_name_position,
-            opacity: (display.gesture_name_opacity.clamp(0.0, 1.0) * 255.0) as u8,
+            enabled: false,
+            position: NamePosition::BottomCenter,
+            opacity: 255,
             at: (0, 0),
             visible: false,
-        }
+        };
+        hint.apply(display);
+        hint
+    }
+
+    /// 换上新配置：显示开关、位置与不透明度；已经画在屏幕上的提示下一次重画时才跟着变。
+    fn apply(&mut self, display: &DisplayConfig) {
+        self.enabled = display.show_gesture_name;
+        self.position = display.gesture_name_position;
+        self.opacity = (display.gesture_name_opacity.clamp(0.0, 1.0) * 255.0) as u8;
     }
 
     /// 显示或收起手势名；文字画在深色底框里。

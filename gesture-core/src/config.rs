@@ -27,9 +27,11 @@ pub struct RecognizerConfig {
     pub fuzz: usize,
     /// 触发键按下后静止这么久再移动，就还原成普通拖拽（毫秒）；0 表示关闭。
     /// WGestures 的对应选项默认 150，这里默认关闭以免改变已有手势的行为。
+    #[serde(skip_serializing_if = "is_zero")]
     pub initial_stay_timeout_ms: u64,
     /// 手势中途静止这么久就取消这次手势（毫秒）；0 表示关闭。
     /// 对应 WGestures 的 PathTrackerStayTimeout（默认 500）。
+    #[serde(skip_serializing_if = "is_zero")]
     pub stay_timeout_ms: u64,
     /// 起始移动距离（像素）：指针离开起点超过它才算起手。
     /// 对应 WGestures 的 PathTrackerInitialValidMove（应用层默认 4）。
@@ -97,6 +99,11 @@ fn enabled() -> bool {
 
 fn is_enabled(enabled: &bool) -> bool {
     *enabled
+}
+
+/// 超时为 0 表示关闭：等于默认值就不写进配置文件，保存时不会凭空多出这一段。
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// 起手用的鼠标键，与 WGestures 的 GestureTriggerButton 对应。
