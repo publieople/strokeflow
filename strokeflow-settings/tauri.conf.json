@@ -16,7 +16,8 @@
         "center": true,
         "minWidth": 1000,
         "minHeight": 620,
-        "decorations": false
+        "decorations": false,
+        "backgroundColor": "#1b1c20"
       }
     ],
     "security": {
