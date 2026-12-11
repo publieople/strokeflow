@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gesture_core::action::Action;
-use gesture_core::config::{modifier_mask, Config, GestureRule};
+use gesture_core::config::{modifier_mask, same_matcher, AppRule, Config, GestureRule};
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 use serde::Serialize;
@@ -78,7 +78,11 @@ pub fn load() -> Result<Config, String> {
     }
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("读配置失败（{error}）：{}", path.display()))?;
-    Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))
+    let mut config =
+        Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))?;
+    // 旧配置里的按应用规则搬进场景；只在内存里，保存时才落盘
+    config.migrate_legacy_apps();
+    Ok(config)
 }
 
 /// 保存前的校验：数值范围、键名、命令、作用范围，以及会让两条规则同时失效的重复。
@@ -99,6 +103,24 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
         return Err(Issue::general("暂停/继续快捷键的最后一个必须是主键，不能是修饰键"));
     }
 
+    let mut ids: Vec<&str> = Vec::new();
+    for scene in &config.scenes {
+        let label = if scene.name.trim().is_empty() { scene.id.as_str() } else { scene.name.as_str() };
+        if scene.id.trim().is_empty() {
+            return Err(Issue::general("场景的 id 不能为空"));
+        }
+        if ids.contains(&scene.id.as_str()) {
+            return Err(Issue::general(format!("场景 id 重复：{}", scene.id)));
+        }
+        ids.push(&scene.id);
+        if scene.matches.is_empty() {
+            return Err(Issue::general(format!("场景「{label}」至少要有一条匹配")));
+        }
+        for app in &scene.matches {
+            check_scope(app).map_err(|reason| Issue::general(format!("场景「{label}」的匹配{reason}")))?;
+        }
+    }
+
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (index, rule) in config.gestures.iter().enumerate() {
         check_action(index, rule)?;
@@ -108,23 +130,30 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
         if rule.stroke.is_empty() && rule.modifiers.is_empty() {
             return Err(Issue::rule(index, rule, "方向序列为空，又没有修饰键：这条规则会在原地点击时就触发。先录入方向，或加上修饰键"));
         }
+        if let Some(id) = &rule.scene {
+            if rule.app.is_some() {
+                return Err(Issue::rule(index, rule, "作用范围不能同时写场景和按应用匹配"));
+            }
+            if !config.scenes.iter().any(|scene| &scene.id == id) {
+                return Err(Issue::rule(index, rule, format!("引用的场景不存在：{id}")));
+            }
+        }
         if let Some(app) = &rule.app {
-            let fields = [
-                ("可执行文件路径", &app.path),
-                ("进程名", &app.process),
-                ("应用 ID", &app.app_id),
-                ("窗口标题", &app.title),
-            ];
-            if fields.iter().all(|(_, value)| value.is_none()) {
-                return Err(Issue::rule(index, rule, "作用范围至少要填一项；不限应用就选「全局」"));
-            }
-            if let Some((label, _)) = fields.iter().find(|(_, value)| value.as_deref().is_some_and(|text| text.trim().is_empty())) {
-                return Err(Issue::rule(index, rule, format!("作用范围里的{label}不能为空")));
-            }
+            let hint = if app.path.is_none() && app.process.is_none() && app.app_id.is_none() && app.title.is_none() {
+                "；不限应用就选「全局」"
+            } else {
+                ""
+            };
+            check_scope(app).map_err(|reason| Issue::rule(index, rule, format!("作用范围{reason}{hint}")))?;
         }
         // 关掉的规则不占位，两条相同的规则里有一条开着就能触发
         if rule.enabled {
-            let key = format!("{:?}|{}|{:?}|{:?}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke, rule.app);
+            let scope = match (&rule.scene, &rule.app) {
+                (Some(id), _) => id.clone(),
+                (None, Some(app)) => format!("{app:?}"),
+                (None, None) => String::new(),
+            };
+            let key = format!("{:?}|{}|{:?}|{}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke, scope);
             if let Some(first) = seen.insert(key, index) {
                 return Err(Issue::rule(
                     index,
@@ -134,7 +163,51 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
             }
         }
     }
+
+    // 跨场景重叠：两条规则起手键、修饰键、方向都相同，两个场景里又有同一条匹配 → 保存后两条都不触发
+    let mut shapes: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+    for (index, rule) in config.gestures.iter().enumerate() {
+        if let (true, Some(id)) = (rule.enabled, rule.scene.as_deref()) {
+            shapes
+                .entry(format!("{:?}|{}|{:?}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke))
+                .or_default()
+                .push((index, id));
+        }
+    }
+    for group in shapes.values() {
+        for (position, (index, id)) in group.iter().enumerate() {
+            for (other, other_id) in &group[position + 1..] {
+                let matchers = |wanted: &str| {
+                    config.scenes.iter().find(|scene| scene.id == wanted).map(|scene| scene.matches.as_slice()).unwrap_or_default()
+                };
+                if matchers(id).iter().any(|a| matchers(other_id).iter().any(|b| same_matcher(a, b))) {
+                    return Err(Issue::rule(
+                        *other,
+                        &config.gestures[*other],
+                        format!("与第 {} 条规则在同一个程序上会同时命中（起手键、修饰键、方向相同），保存后两条都不会触发", index + 1),
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// 作用范围里写的字段：至少要有一项，且不能有空白串。
+fn check_scope(app: &AppRule) -> Result<(), String> {
+    let fields = [
+        ("可执行文件路径", &app.path),
+        ("进程名", &app.process),
+        ("应用 ID", &app.app_id),
+        ("窗口标题", &app.title),
+    ];
+    if fields.iter().all(|(_, value)| value.is_none()) {
+        return Err("至少要填一项".into());
+    }
+    match fields.iter().find(|(_, value)| value.as_deref().is_some_and(|text| text.trim().is_empty())) {
+        Some((label, _)) => Err(format!("里的{label}不能为空")),
+        None => Ok(()),
+    }
 }
 
 fn check_action(index: usize, rule: &GestureRule) -> Result<(), Issue> {
@@ -288,9 +361,54 @@ pub fn app_label(path: &str) -> String {
     window_info::app_label(path)
 }
 
-/// 出厂默认手势库；设置界面的「恢复默认」用它换掉当前手势，选项不动。
-pub fn default_gestures() -> Vec<GestureRule> {
-    gesture_core::defaults::default_gestures()
+/// 出厂默认配置（按应用规则已搬进场景）；设置界面的「恢复默认」只取它的手势与场景，选项不动。
+pub fn default_config() -> Config {
+    let mut config = gesture_core::defaults::default_config();
+    config.migrate_legacy_apps();
+    config
+}
+
+/// 打开这些匹配里程序所在的文件夹：先看写了路径的匹配，只有进程名时找正在运行的同名进程。
+pub fn open_app_folder(matchers: Vec<AppRule>) -> Result<String, String> {
+    let folder = |path: &Path| path.parent().filter(|dir| dir.is_dir()).map(Path::to_path_buf);
+    for app in &matchers {
+        if let Some(dir) = app.path.as_deref().map(Path::new).and_then(folder) {
+            return open_folder(&dir);
+        }
+    }
+    for app in &matchers {
+        if let Some(dir) = app.process.as_deref().and_then(running_image).as_deref().and_then(folder) {
+            return open_folder(&dir);
+        }
+    }
+    Err("这些匹配里没有写路径，程序也没有在运行；可以在匹配里点「浏览…」定位它的文件".into())
+}
+
+fn open_folder(dir: &Path) -> Result<String, String> {
+    Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map_err(|error| format!("打不开文件夹（{error}）：{}", dir.display()))?;
+    Ok(format!("已打开 {}", dir.display()))
+}
+
+/// 正在运行的进程里有没有这个可执行文件名；有就返回它的完整路径。
+fn running_image(process: &str) -> Option<PathBuf> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        let mut found = None;
+        while more && found.is_none() {
+            let name = String::from_utf16_lossy(&entry.szExeFile);
+            if name.split('\0').next().unwrap_or_default().eq_ignore_ascii_case(process) {
+                found = image_path(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        found
+    }
 }
 
 /// 「浏览…」：选一个可执行文件，返回它的完整路径；用户取消返回 None。
@@ -553,6 +671,7 @@ fn wide(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use gesture_core::action::{KeySequence, WindowOp};
+    use gesture_core::config::WindowInfo;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GetShellWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WS_POPUP,
     };
@@ -727,6 +846,7 @@ action = { type = "task_switcher" }
                 enabled: i % 17 != 0,
                 name: Some(format!("规则 {i}")),
                 app: scopes[(i / 16) % 3].clone(),
+                scene: None,
                 action: match i % 8 {
                     0 => Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".into(), "c".into()]) },
                     1 => Action::Keys {
@@ -742,6 +862,7 @@ action = { type = "task_switcher" }
             })
             .collect();
         Config {
+            scenes: vec![],
             recognizer: RecognizerConfig::default(),
             display: DisplayConfig::default(),
             general: GeneralConfig::default(),
@@ -903,6 +1024,117 @@ action = { type = "task_switcher" }
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "原文件", "{name}");
             assert!(!backup_path(&path).exists(), "{name}：校验不过不该产生备份");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scene_config() -> Config {
+        Config::from_toml(
+            r#"
+[[scenes]]
+id = "browsers"
+name = "浏览器"
+match = [{ process = "chrome.exe" }, { process = "msedge.exe" }]
+
+[[gestures]]
+scene = "browsers"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn usable_scenes_pass_and_broken_ones_are_refused() {
+        validate(&scene_config()).unwrap();
+        validate(&default_config()).unwrap();
+
+        let broken = |edit: &dyn Fn(&mut Config)| {
+            let mut config = scene_config();
+            edit(&mut config);
+            config
+        };
+        let cases: Vec<(&str, Config, Option<usize>)> = vec![
+            ("场景没有匹配", broken(&|config| config.scenes[0].matches.clear()), None),
+            ("匹配全空", broken(&|config| config.scenes[0].matches = vec![AppRule::default()]), None),
+            ("匹配字段是空白", broken(&|config| config.scenes[0].matches[0].process = Some(" ".into())), None),
+            ("场景 id 为空", broken(&|config| config.scenes[0].id = " ".into()), None),
+            ("场景 id 重复", broken(&|config| { let twin = config.scenes[0].clone(); config.scenes.push(twin); }), None),
+            ("引用不存在的场景", broken(&|config| config.gestures[0].scene = Some("nope".into())), Some(0)),
+            (
+                "同时写场景和按应用",
+                broken(&|config| config.gestures[0].app = Some(AppRule { process: Some("a.exe".into()), ..Default::default() })),
+                Some(0),
+            ),
+        ];
+        for (name, config, rule) in cases {
+            let issue = validate(&config).unwrap_err();
+            assert_eq!(issue.rule, rule, "{name}：{}", issue.message);
+        }
+    }
+
+    #[test]
+    fn two_scenes_hitting_the_same_program_with_the_same_gesture_are_refused() {
+        let config = Config::from_toml(
+            r#"
+[[scenes]]
+id = "one"
+match = [{ process = "chrome.exe" }]
+
+[[scenes]]
+id = "two"
+match = [{ process = "CHROME.EXE" }]
+
+[[gestures]]
+scene = "one"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "two"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        // 两条都会命中 chrome.exe 且起手键、方向相同：保存后都不触发，这里直接拦下
+        assert_eq!(validate(&config).unwrap_err().rule, Some(1));
+    }
+
+    /// 自检：把这台机器上的真实配置复制一份去迁移，原文件一个字节都不动。
+    #[test]
+    fn the_real_config_migrates_into_scenes_without_changing_behaviour() {
+        let Ok(real) = config_path() else { return };
+        let Ok(text) = std::fs::read_to_string(&real) else { return };
+        let dir = temp_dir("real-migration");
+        let copy = dir.join("config.toml");
+        std::fs::write(&copy, &text).unwrap();
+
+        let original = Config::from_toml(&text).unwrap();
+        let mut migrated = Config::from_toml(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+        migrated.migrate_legacy_apps();
+
+        assert_eq!(original.gestures.len(), 219);
+        assert_eq!(migrated.scenes.len(), 19);
+        assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 106);
+        assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_none()).count(), 113);
+
+        for (index, rule) in original.gestures.iter().enumerate() {
+            let field = |pick: fn(&AppRule) -> &Option<String>| rule.app.as_ref().and_then(|app| pick(app).clone());
+            let window = WindowInfo {
+                path: field(|app| &app.path),
+                process: field(|app| &app.process),
+                app_id: field(|app| &app.app_id),
+                title: field(|app| &app.title),
+            };
+            let hit = |config: &Config| {
+                config
+                    .lookup(&rule.stroke, &rule.modifiers, rule.trigger, &window)
+                    .map(|found| found.action.clone())
+            };
+            assert_eq!(hit(&original), hit(&migrated), "第 {} 条规则迁移后行为变了", index + 1);
+        }
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), text, "原文件被改动了");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

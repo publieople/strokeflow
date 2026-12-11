@@ -55,6 +55,7 @@ const ICONS = {
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   chevron: '<path d="M6 9l6 6 6-6"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
 };
@@ -119,15 +120,22 @@ const current = () => S.config.gestures[S.selected];
 const prettyKey = (name) => ({ ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', win: 'Win' }[name] ?? (name.length === 1 ? name.toUpperCase() : name));
 const hex = (n) => n.toString(16).padStart(2, '0');
 const strokeText = (stroke) => (stroke.length ? stroke.map((dir) => ARROW[dir]).join(' ') : '不移动');
+// 旧配置里直接写在规则上的按应用匹配（后端读入时已搬进场景，这里只兜底）
 const appKey = (rule) => (rule.app ? rule.app.path || rule.app.process || rule.app.app_id || rule.app.title : '');
-// 应用条目显示可读的名字：路径规则用版本信息里的「文件说明」，其余照旧显示写的那一项
-const appLabel = (rule) => {
-  if (!rule.app) return '全局';
-  return (rule.app.path && S.labels[rule.app.path]) || appKey(rule) || '全局';
+const sceneOf = (rule) => (rule && rule.scene ? S.config.scenes.find((scene) => scene.id === rule.scene) : null);
+const groupKey = (rule) => rule.scene || appKey(rule);
+const groupLabel = (rule) => {
+  const scene = sceneOf(rule);
+  return (scene && (scene.name || scene.id)) || appKey(rule) || '全局';
 };
+const matcherText = (app) => app.path || app.process || app.app_id || app.title || '空匹配';
+const sceneSummary = (scene) => scene.match.map(matcherText).join(' · ');
 // 路径 → 可读的应用名；后端读版本信息，读不到就用文件名
 async function loadLabels(config) {
-  const paths = [...new Set(config.gestures.map((rule) => rule.app && rule.app.path).filter(Boolean))];
+  const paths = [...new Set([
+    ...config.gestures.map((rule) => rule.app && rule.app.path),
+    ...config.scenes.flatMap((scene) => scene.match.map((app) => app.path)),
+  ].filter(Boolean))];
   const entries = await Promise.all(paths.map(async (path) => [path, await invoke('app_label', { path })]));
   return Object.fromEntries(entries);
 }
@@ -153,7 +161,7 @@ function searchText(rule) {
     TRIGGERS.find(([value]) => value === rule.trigger)?.[1] ?? '',
     rule.modifiers.map((modifier) => MOD_SHORT[modifier] ?? modifier).join(' '),
     rule.execute_on_modifier ? '即执' : '',
-    appLabel(rule), appKey(rule), actionText(rule),
+    groupLabel(rule), sceneOf(rule) ? sceneSummary(sceneOf(rule)) : appKey(rule), actionText(rule),
   ].join(' ').toLowerCase();
 }
 
@@ -378,9 +386,9 @@ function renderNav() {
 function renderHead() {
   $('#title').textContent = PAGES[S.page].title;
   const total = S.config.gestures.length;
-  const scoped = S.config.gestures.filter((rule) => rule.app).length;
+  const scoped = S.config.gestures.filter((rule) => rule.scene || rule.app).length;
   $('#subtitle').textContent = S.page === 'gestures'
-    ? `共 ${total} 条：全局 ${total - scoped} 条，按应用 ${scoped} 条。选中一条在右侧编辑。`
+    ? `共 ${total} 条：全局 ${total - scoped} 条，${S.config.scenes.length} 个场景共 ${scoped} 条。选中一条在右侧编辑。`
     : PAGES[S.page].sub;
 }
 
@@ -652,7 +660,7 @@ async function pickWindow(event) {
 // ── 手势页 ────────────────────────────────────────────────────────
 function renderGestures(page) {
   // 默认只展开「全局」；折叠状态只在内存里，不落盘
-  if (!S.collapsed) S.collapsed = new Set(S.config.gestures.map(appKey).filter(Boolean));
+  if (!S.collapsed) S.collapsed = new Set(S.config.gestures.map(groupKey).filter(Boolean));
   page.innerHTML = `
     <div class="g-wrap">
       <div class="g-list">
@@ -696,7 +704,7 @@ function renderList(fade = false) {
     // 搜索时命中的分组一律展开，否则搜到了也看不见
     const open = !!query || !S.collapsed?.has(key);
     shown += indexes.length;
-    html += `<div class="g-group${open ? '' : ' closed'}" data-act="group" data-key="${esc(key)}">${icon('chevron', 12)}<b title="${esc(key)}">${esc(appLabel(first))}</b><span class="count">${indexes.length} 条</span></div>`;
+    html += groupHeader(key, first, indexes.length, open);
     if (!open) continue;
     for (const index of indexes) {
       S.visible.push(index);
@@ -714,6 +722,18 @@ function renderList(fade = false) {
   }
 }
 
+// 分组头：场景带开关、打开所在文件夹与复制，全局分组只有标题
+function groupHeader(key, rule, count, open) {
+  const scene = sceneOf(rule);
+  const title = groupLabel(rule);
+  const summary = scene ? sceneSummary(scene) : '';
+  const tools = scene ? `
+      <button class="switch sm${scene.enabled ? ' on' : ''}" role="switch" aria-checked="${scene.enabled}" aria-label="启用场景 ${esc(title)}" data-act="scene-enable" data-scene="${esc(scene.id)}"></button>
+      <button class="icon-btn" data-act="scene-folder" data-scene="${esc(scene.id)}" title="打开程序所在的文件夹" aria-label="打开程序所在的文件夹">${icon('folder', 15)}</button>
+      <button class="icon-btn" data-act="scene-copy" data-scene="${esc(scene.id)}" title="复制这个场景的配置" aria-label="复制这个场景的配置">${icon('copy', 15)}</button>` : '';
+  return `<div class="g-group${open ? '' : ' closed'}${scene && !scene.enabled ? ' off' : ''}" data-act="group" data-key="${esc(key)}">${icon('chevron', 12)}<b title="${esc(title)}">${esc(title)}</b>${summary ? `<span class="g-matches" title="${esc(summary)}">${esc(summary)}</span>` : ''}<span class="count">${count} 条</span>${tools}</div>`;
+}
+
 function ruleRow(index, query = '') {
   const rule = S.config.gestures[index];
   const badges = [];
@@ -723,7 +743,9 @@ function ruleRow(index, query = '') {
   const title = S.renaming === index
     ? `<input class="text g-rename" type="text" value="${esc(rule.name || '')}" aria-label="手势名称" spellcheck="false">`
     : `<div class="g-name" title="双击改名">${mark(rule.name || '未命名', query)}</div>`;
-  return `<div class="g-row${index === S.selected ? ' sel' : ''}${rule.enabled ? '' : ' off'}${isTouched(rule) ? ' dirty' : ''}" data-index="${index}">
+  const scene = sceneOf(rule);
+  const on = rule.enabled && (!scene || scene.enabled);
+  return `<div class="g-row${index === S.selected ? ' sel' : ''}${on ? '' : ' off'}${isTouched(rule) ? ' dirty' : ''}" data-index="${index}">
     <button class="switch sm${rule.enabled ? ' on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${index}"></button>
     ${rule.stroke.length ? glyph(rule.stroke) : '<span class="g-nomove">不移动</span>'}
     <div class="g-title">${title}${badges.join('')}</div>
@@ -741,11 +763,11 @@ function renderEditor(animate = false) {
     box.innerHTML = '<div class="ed-empty">在左侧选一条手势来编辑，<br>或点「新增手势」。</div>';
     return;
   }
-  const scoped = !!rule.app;
+  const scoped = !!rule.scene;
   box.innerHTML = `
     <div class="ed-head">
       ${glyph(rule.stroke, 38)}
-      <div class="ed-title"><div class="ed-name">${esc(rule.name || '未命名')}</div><div class="ed-sub">${esc(strokeText(rule.stroke))} · ${esc(appLabel(rule))}</div></div>
+      <div class="ed-title"><div class="ed-name">${esc(rule.name || '未命名')}</div><div class="ed-sub">${esc(strokeText(rule.stroke))} · ${esc(groupLabel(rule))}</div></div>
       <button class="switch ${rule.enabled ? 'on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${S.selected}"></button>
     </div>
     ${S.issue && S.issue.rule === S.selected ? `<div class="ed-error">${esc(S.issue.message)}</div>` : ''}
@@ -778,8 +800,8 @@ function renderEditor(animate = false) {
     </div>
     <div class="ed-block">
       <div class="ed-label">作用范围</div>
-      <div class="seg"><button class="${scoped ? '' : 'on'}" data-act="scope" data-value="global">全局</button><button class="${scoped ? 'on' : ''}" data-act="scope" data-value="app">指定应用</button></div>
-      ${scoped ? scopeFields(rule) : '<div class="ed-hint">在所有窗口里都生效。</div>'}
+      <div class="seg"><button class="${scoped ? '' : 'on'}" data-act="scope" data-value="global">全局</button><button class="${scoped ? 'on' : ''}" data-act="scope" data-value="scene">场景</button></div>
+      ${scoped ? sceneFields(rule) : '<div class="ed-hint">在所有窗口里都生效。</div>'}
     </div>
     <div class="ed-block">
       <div class="ed-label">动作</div>
@@ -794,16 +816,31 @@ function renderEditor(animate = false) {
   bindPad();
 }
 
-function scopeFields(rule) {
-  const app = rule.app;
-  const label = app.path ? S.labels[app.path] || app.path : '';
+// 作用范围：选一个场景，再给场景加匹配；命中任意一条匹配就生效
+function sceneFields(rule) {
+  const scene = sceneOf(rule);
+  if (!scene) {
+    return '<div class="ed-hint">这条规则引用的场景已经不在了，保存会被拦下；改成全局或另选一个场景。</div>';
+  }
   return `
-    <label class="field"><span>完整路径</span><span class="path-row"><input class="text mono" type="text" data-field="path" value="${esc(app.path || '')}" placeholder="可执行文件的完整路径" spellcheck="false"><button class="btn sm" data-act="browse">浏览…</button></span></label>
+    <label class="field"><span>场景</span><span class="path-row"><select class="text" data-field="scene">${S.config.scenes.map((item) => `<option value="${esc(item.id)}"${item.id === scene.id ? ' selected' : ''}>${esc(item.name || item.id)}</option>`).join('')}</select><button class="btn sm" data-act="scene-new">新建场景</button></span></label>
+    <label class="field"><span>场景名</span><input class="text" type="text" data-field="scene-name" value="${esc(scene.name)}" placeholder="显示在分组标题上"></label>
+    <div class="ed-label">匹配 <small>命中任意一条就生效</small></div>
+    ${scene.match.map((app, i) => matcherRow(app, i, scene.match.length)).join('')}
+    <div class="ed-actions"><button class="btn sm" data-act="match-add">添加匹配</button><button class="btn sm" data-act="match-pick">从窗口拾取</button></div>
+    <div class="ed-hint">写了的字段都要满足；完整路径、进程名与应用 ID 忽略大小写精确匹配，标题是包含匹配。</div>`;
+}
+
+function matcherRow(app, i, total) {
+  const label = app.path ? S.labels[app.path] || app.path : '';
+  return `<div class="match" data-mi="${i}">
+    <label class="field"><span>完整路径</span><span class="path-row"><input class="text mono" type="text" data-field="path" data-mi="${i}" value="${esc(app.path || '')}" placeholder="可执行文件的完整路径" spellcheck="false"><button class="btn sm" data-act="browse" data-mi="${i}">浏览…</button></span></label>
     ${app.path ? `<div class="ed-hint">应用名：${esc(label)}</div>` : ''}
-    <label class="field"><span>进程名</span><input class="text" type="text" data-field="process" value="${esc(app.process || '')}" placeholder="Windows 取可执行文件名，如 chrome.exe"></label>
-    <label class="field"><span>应用 ID</span><input class="text" type="text" data-field="app_id" value="${esc(app.app_id || '')}" placeholder="Wayland 的 app_id 或桌面文件 ID"></label>
-    <label class="field"><span>窗口标题</span><input class="text" type="text" data-field="title" value="${esc(app.title || '')}" placeholder="标题里包含这段文字的窗口"></label>
-    <div class="ed-hint">写了的都要满足；完整路径、进程名与应用 ID 忽略大小写精确匹配，标题是包含匹配。只写进程名的旧规则照常生效。</div>`;
+    <label class="field"><span>进程名</span><input class="text" type="text" data-field="process" data-mi="${i}" value="${esc(app.process || '')}" placeholder="Windows 取可执行文件名，如 chrome.exe"></label>
+    <label class="field"><span>应用 ID</span><input class="text" type="text" data-field="app_id" data-mi="${i}" value="${esc(app.app_id || '')}" placeholder="Wayland 的 app_id 或桌面文件 ID"></label>
+    <label class="field"><span>窗口标题</span><input class="text" type="text" data-field="title" data-mi="${i}" value="${esc(app.title || '')}" placeholder="标题里包含这段文字的窗口"></label>
+    ${total > 1 ? `<button class="icon-btn danger" data-act="match-del" data-mi="${i}" aria-label="删掉这条匹配">${icon('trash', 14)}</button>` : ''}
+  </div>`;
 }
 
 function actionFields(rule) {
@@ -949,7 +986,7 @@ function bindPad() {
 function addRule() {
   S.config.gestures.push({
     stroke: [], modifiers: [], trigger: 'right', execute_on_modifier: false, enabled: true,
-    name: null, app: null, action: { type: 'keys', sequence: ['ctrl', 'c'] },
+    name: null, app: null, scene: null, action: { type: 'keys', sequence: ['ctrl', 'c'] },
   });
   S.selected = S.config.gestures.length - 1;
   S.search = '';
@@ -987,8 +1024,101 @@ function confirmDelete(index) {
   });
 }
 
+const emptyMatcher = () => ({ path: null, process: null, app_id: null, title: null });
+// 新场景的 id：撞名就加序号
+function freeSceneId(base = 'scene') {
+  let id = base;
+  for (let serial = 2; S.config.scenes.some((scene) => scene.id === id); serial += 1) id = `${base}-${serial}`;
+  return id;
+}
+// 规则要挂场景：配置里还没有场景就先建一个空的
+function firstSceneId() {
+  if (!S.config.scenes.length) {
+    S.config.scenes.push({ id: freeSceneId(), name: '新场景', enabled: true, match: [emptyMatcher()] });
+  }
+  return S.config.scenes[0].id;
+}
+// 场景变了：编辑器重建，分组头的摘要与开关跟着刷新
+const sceneChanged = () => { changed(); renderEditor(); scheduleList(); };
+
+// 复制一个场景：匹配原样复制，底下的手势深拷贝后改指新场景
+function copyScene(at) {
+  const source = S.config.scenes[at];
+  const id = freeSceneId(`${source.id}-copy`);
+  const copy = { id, name: `${source.name || source.id} 副本`, enabled: source.enabled, match: JSON.parse(JSON.stringify(source.match)) };
+  S.config.scenes.splice(at + 1, 0, copy);
+  const clones = S.config.gestures
+    .filter((rule) => rule.scene === source.id)
+    .map((rule) => ({ ...JSON.parse(JSON.stringify(rule)), scene: id }));
+  S.config.gestures.push(...clones);
+  S.collapsed?.delete(id);
+  changed();
+  renderHead();
+  renderList();
+}
+
+// 打开场景里程序所在的文件夹；只有进程名且程序没在运行时后端会说明原因
+async function openSceneFolder(scene) {
+  try {
+    setStatus(await invoke('open_app_folder', { matchers: scene.match }), 'ok');
+  } catch (error) {
+    setStatus(String(error), 'warn');
+  }
+}
+
+// 拾取：按住拖到目标窗口上松开，把那个窗口所属进程加进当前场景的匹配
+async function pickSceneMatch(event) {
+  event.preventDefault();
+  const scene = sceneOf(current());
+  if (!scene) return;
+  try {
+    const picked = await invoke('pick_window');
+    if (picked.reason !== 'process') {
+      setStatus(picked.reason === 'timeout' ? '按住超过 15 秒没有松手，这次拾取已取消' : '没有认出窗口所属的程序，没有添加匹配', 'warn');
+      return;
+    }
+    scene.match.push({ path: null, process: picked.name, app_id: null, title: null });
+    sceneChanged();
+    setStatus(`已给场景加上 ${picked.name}，保存后生效`, 'ok');
+  } catch (error) {
+    setStatus(String(error), 'err');
+  }
+}
+
+// 分组头与场景编辑器里的按钮：开关、复制、打开文件夹、新建场景、增删匹配
+function sceneClick(act, el) {
+  const at = S.config.scenes.findIndex((scene) => scene.id === el.dataset.scene);
+  const scene = S.config.scenes[at];
+  const rule = current();
+  if (act === 'scene-enable' && scene) {
+    scene.enabled = !scene.enabled;
+    changed();
+    renderList();
+    renderEditor();
+  } else if (act === 'scene-copy' && scene) {
+    copyScene(at);
+  } else if (act === 'scene-folder' && scene) {
+    openSceneFolder(scene);
+  } else if (act === 'scene-new' && rule) {
+    const created = { id: freeSceneId(), name: '新场景', enabled: true, match: [emptyMatcher()] };
+    S.config.scenes.push(created);
+    rule.scene = created.id;
+    sceneChanged();
+  } else if (act === 'match-add' && rule && sceneOf(rule)) {
+    sceneOf(rule).match.push(emptyMatcher());
+    sceneChanged();
+  } else if (act === 'match-del' && rule && sceneOf(rule)) {
+    sceneOf(rule).match.splice(Number(el.dataset.mi), 1);
+    sceneChanged();
+  }
+}
+
 function gesturesClick(el) {
   const act = el.dataset.act;
+  if (act.startsWith('scene-') || act.startsWith('match-')) {
+    sceneClick(act, el);
+    return;
+  }
   const index = el.dataset.index !== undefined ? Number(el.dataset.index) : S.selected;
   const rule = act === 'enable' || act === 'delete' || act === 'copy' ? S.config.gestures[index] : current();
   // 编辑器里的改动：只重画这一行，右侧编辑器整块重建
@@ -1069,7 +1199,7 @@ function gesturesClick(el) {
       rerender();
       break;
     case 'scope':
-      rule.app = el.dataset.value === 'app' ? rule.app || { path: null, process: null, app_id: null, title: null } : null;
+      rule.scene = el.dataset.value === 'scene' ? rule.scene || firstSceneId() : null;
       rerender();
       break;
     case 'atype':
@@ -1135,17 +1265,31 @@ function gesturesInput(target) {
     case 'text':
       rule.action.text = target.value;
       break;
+    case 'scene':
+      rule.scene = target.value;
+      break;
+    case 'scene-name': {
+      const scene = sceneOf(rule);
+      if (scene) scene.name = target.value;
+      break;
+    }
     case 'path':
     case 'process':
     case 'app_id':
-    case 'title':
-      rule.app[field] = target.value || null;
+    case 'title': {
+      const scene = sceneOf(rule);
+      if (scene) scene.match[Number(target.dataset.mi)][field] = target.value || null;
+      else if (rule.app) rule.app[field] = target.value || null;
       break;
+    }
   }
   touch(rule);
   changed();
-  // 改应用字段会换分组；非配置顺序下改名与改方向会换顺序
-  if (['path', 'process', 'app_id', 'title'].includes(field) || S.sort !== 'config') scheduleList();
+  // 改场景会换分组；非配置顺序下改名与改方向会换顺序
+  if (field === 'scene') {
+    renderEditor();
+    scheduleList();
+  } else if (['path', 'process', 'app_id', 'title', 'scene-name'].includes(field) || S.sort !== 'config') scheduleList();
   else patchRow(S.selected);
 }
 
@@ -1253,24 +1397,17 @@ async function restart() {
 
 // ── 事件接线 ──────────────────────────────────────────────────────
 // 「浏览…」：选一个可执行文件填进完整路径，并取回它的应用名
-async function browsePath() {
+async function browsePath(button) {
   const rule = current();
-  if (!rule || !rule.app) return;
+  const scene = sceneOf(rule);
+  const app = scene ? scene.match[Number(button?.dataset.mi ?? 0)] : rule && rule.app;
+  if (!app) return;
   try {
     const path = await invoke('browse_exe');
     if (!path) return;
-    rule.app.path = path;
+    app.path = path;
     S.labels[path] = await invoke('app_label', { path });
-    touch(rule);
-    changed();
-    renderList();
-    renderEditor();
-    const field = $('[data-field="path"]');
-    if (field) {
-      field.classList.remove('flash');
-      void field.offsetWidth;
-      field.classList.add('flash');
-    }
+    sceneChanged();
   } catch (error) {
     setStatus(String(error), 'err');
   }
@@ -1284,7 +1421,10 @@ function confirmRestore() {
     `当前 ${total} 条手势会被出厂默认手势库全部覆盖；选项、参数与显示设置保持不变。点保存后才会写入配置，保存时原文件会留一份备份。`,
     async () => {
       try {
-        S.config.gestures = await invoke('default_gestures');
+        const factory = await invoke('default_config');
+      S.config.gestures = factory.gestures;
+      S.config.scenes = factory.scenes;
+      S.collapsed = null;
         S.selected = -1;
         S.search = '';
         S.trigger = 'all';
@@ -1304,7 +1444,7 @@ function confirmRestore() {
 function onPageClick(event) {
   const el = event.target.closest('[data-act]');
   if (el && el.dataset.act === 'browse') {
-    browsePath();
+    browsePath(el);
     return;
   }
   if (!el) {
@@ -1383,6 +1523,7 @@ function onListKey(event) {
 function normalize(config) {
   // 名单为空时后端不会序列化这个字段，界面上要当成空数组用
   config.general.disabled_apps ??= [];
+  config.scenes ??= [];
   for (const rule of config.gestures) {
     rule.modifiers ??= [];
     rule.trigger ??= 'right';
@@ -1390,6 +1531,7 @@ function normalize(config) {
     rule.enabled ??= true;
     rule.name ??= null;
     rule.app ??= null;
+    rule.scene ??= null;
   }
   return config;
 }
@@ -1418,6 +1560,7 @@ $('#page').addEventListener('input', onPageInput);
 // 准星要在按下时就开始，松开时由后端读光标下的窗口
 $('#page').addEventListener('pointerdown', (event) => {
   if (S.page === 'apps' && event.target.closest('[data-act="pick"]')) pickWindow(event);
+  else if (S.page === 'gestures' && event.target.closest('[data-act="match-pick"]')) pickSceneMatch(event);
 });
 $('#page').addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && event.target.id === 'app-add') appsClick($('[data-act="app-add"]'));

@@ -2,7 +2,7 @@
 
 //! 设置界面入口：把前端的调用转给 strokeflow_settings，自身只负责窗口。
 
-use gesture_core::config::{Config, GestureRule};
+use gesture_core::config::{AppRule, Config};
 use gesture_core::direction::Direction;
 use serde::Serialize;
 use strokeflow_settings::{self as settings, Issue, Page, Pick};
@@ -70,10 +70,16 @@ fn app_info() -> Result<AppInfo, String> {
     })
 }
 
-/// 出厂默认手势库：「恢复默认」拿它换掉当前手势，保存后才写盘。
+/// 出厂默认配置：「恢复默认」拿它的手势与场景换掉当前手势，保存后才写盘。
 #[tauri::command]
-fn default_gestures() -> Vec<GestureRule> {
-    settings::default_gestures()
+fn default_config() -> Config {
+    settings::default_config()
+}
+
+/// 打开这些匹配里程序所在的文件夹。
+#[tauri::command(async)]
+fn open_app_folder(matchers: Vec<AppRule>) -> Result<String, String> {
+    settings::open_app_folder(matchers)
 }
 
 /// 应用的可读名字：设置界面按路径显示应用名。
@@ -115,7 +121,8 @@ fn main() {
             key_names,
             app_info,
             initial_page,
-            default_gestures,
+            default_config,
+            open_app_folder,
             app_label,
             browse_exe
         ])

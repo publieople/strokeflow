@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub general: GeneralConfig,
     #[serde(default)]
+    pub scenes: Vec<Scene>,
+    #[serde(default)]
     pub gestures: Vec<GestureRule>,
 }
 
@@ -90,7 +92,24 @@ pub struct GestureRule {
     /// 只在这些窗口里生效；缺省表示全局
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppRule>,
+    /// 所属场景的 id；缺省表示全局。场景被关掉或不存在时这条规则不参与匹配
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
     pub action: Action,
+}
+
+/// 场景：一个名字下挂多条按应用匹配，命中任意一条就算命中。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Scene {
+    /// 规则的引用名，创建后不再变；改名字不影响它
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// 关掉的场景不参与匹配，底下所有规则一并失效
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub matches: Vec<AppRule>,
 }
 
 fn enabled() -> bool {
@@ -351,11 +370,63 @@ impl Config {
         toml::to_string_pretty(self).expect("配置一定可序列化")
     }
 
+    /// 把旧的按应用规则搬进场景：同一条 AppRule 共用一个场景。
+    /// 只改内存里的这份，保存时才落盘。
+    pub fn migrate_legacy_apps(&mut self) {
+        let mut gestures = std::mem::take(&mut self.gestures);
+        let mut scenes = std::mem::take(&mut self.scenes);
+        for rule in &mut gestures {
+            let Some(app) = rule.app.take() else { continue };
+            if rule.scene.is_some() {
+                continue;
+            }
+            let id = match scenes.iter().find(|scene| scene.matches.iter().any(|known| same_matcher(known, &app))) {
+                Some(scene) => scene.id.clone(),
+                None => {
+                    let id = free_scene_id(&scenes, &app);
+                    scenes.push(Scene { id: id.clone(), name: scene_label(&app), enabled: true, matches: vec![app] });
+                    id
+                }
+            };
+            rule.scene = Some(id);
+        }
+        self.gestures = gestures;
+        self.scenes = scenes;
+    }
+
+    /// 规则的作用范围对当前窗口是否命中；命中时返回分档（完整路径 2、其余按应用 1、全局 0）。
+    fn scope_rank(&self, rule: &GestureRule, window: &WindowInfo) -> Option<u8> {
+        if let Some(id) = &rule.scene {
+            let scene = self.scenes.iter().find(|scene| &scene.id == id)?;
+            if !scene.enabled {
+                return None;
+            }
+            return scene
+                .matches
+                .iter()
+                .filter(|app| app.matches(window))
+                .map(|app| if app.path.is_some() { 2 } else { 1 })
+                .max();
+        }
+        match &rule.app {
+            Some(app) => app.matches(window).then(|| if app.path.is_some() { 2 } else { 1 }),
+            None => Some(0),
+        }
+    }
+
     /// 配置里用到的起手键，去重后按固定顺序返回；平台据此决定要捕获哪些鼠标键。
     pub fn triggers(&self) -> Vec<TriggerKey> {
         let mut found = Vec::new();
         for rule in &self.gestures {
             if !rule.enabled {
+                continue;
+            }
+            // 场景不存在或已关掉：规则不会触发，也不占起手键
+            if rule
+                .scene
+                .as_ref()
+                .is_some_and(|id| !self.scenes.iter().any(|scene| &scene.id == id && scene.enabled))
+            {
                 continue;
             }
             if !found.contains(&rule.trigger) {
@@ -384,23 +455,16 @@ impl Config {
             if !rule.enabled || rule.trigger != trigger || modifier_mask(&rule.modifiers) != mask {
                 continue;
             }
-            if let Some(app) = &rule.app {
-                if !app.matches(window) {
-                    continue;
-                }
-            }
+            let Some(rank) = self.scope_rank(rule, window) else {
+                continue;
+            };
             let Some(d) = diff(stroke, &rule.stroke) else {
                 continue;
             };
             if d > self.recognizer.fuzz {
                 continue;
             }
-            // 按应用规则里写没写完整路径分三档：路径规则先于进程名规则，进程名规则先于全局
-            let rank = match &rule.app {
-                None => 0,
-                Some(app) if app.path.is_some() => 2,
-                Some(_) => 1,
-            };
+            // 按命中的那条匹配里写没写完整路径分三档：路径规则先于进程名规则，进程名规则先于全局
             let key = (rank, d);
             match best {
                 None => best = Some((key, rule)),
@@ -418,6 +482,55 @@ impl Config {
             best.map(|(_, rule)| rule)
         }
     }
+}
+
+/// 两条匹配是不是同一条：匹配本身忽略大小写，大小写不同的写法不该拆成两个场景。
+pub fn same_matcher(a: &AppRule, b: &AppRule) -> bool {
+    fn same(x: &Option<String>, y: &Option<String>) -> bool {
+        match (x, y) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => false,
+        }
+    }
+    same(&a.path, &b.path) && same(&a.process, &b.process) && same(&a.app_id, &b.app_id) && same(&a.title, &b.title)
+}
+
+/// 场景的显示名：进程名、路径里的文件名、应用 ID、标题，写了哪个用哪个。
+fn scene_label(app: &AppRule) -> String {
+    app.process
+        .clone()
+        .or_else(|| app.path.as_deref().map(file_name))
+        .or_else(|| app.app_id.clone())
+        .or_else(|| app.title.clone())
+        .unwrap_or_default()
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+/// 新场景的 id：显示名去掉扩展名后只留小写字母数字与连字符，撞名就加序号。
+fn free_scene_id(scenes: &[Scene], app: &AppRule) -> String {
+    let label = scene_label(app);
+    let stem = label.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&label);
+    let mut base: String = stem
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while base.contains("--") {
+        base = base.replace("--", "-");
+    }
+    let base = base.trim_matches('-');
+    let base = if base.is_empty() { "scene" } else { base };
+    let mut id = base.to_string();
+    let mut serial = 1;
+    while scenes.iter().any(|scene| scene.id == id) {
+        serial += 1;
+        id = format!("{base}-{serial}");
+    }
+    id
 }
 
 /// 候选 a 是否严格优于 b：按应用规则的分档优先，其次方向差异更少。
@@ -475,6 +588,7 @@ action = { type = "shell", command = "echo hi" }
         assert_eq!(
             cfg,
             Config {
+                scenes: vec![],
                 recognizer: RecognizerConfig::default(),
                 display: DisplayConfig::default(),
                 general: GeneralConfig::default(),
@@ -687,6 +801,219 @@ action = { type = "window", op = "close" }
             cfg.lookup(&[E], &[], TriggerKey::Right, &bare).unwrap().action,
             Action::Window { op: WindowOp::Minimize }
         );
+    }
+
+    const SCENES: &str = r#"
+[[scenes]]
+id = "browsers"
+name = "浏览器"
+match = [{ process = "chrome.exe" }, { process = "msedge.exe" }]
+
+[[gestures]]
+scene = "browsers"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#;
+
+    #[test]
+    fn any_matcher_in_a_scene_hits() {
+        let cfg = Config::from_toml(SCENES).unwrap();
+        for process in ["chrome.exe", "MSEDGE.EXE"] {
+            let window = WindowInfo { process: Some(process.into()), ..Default::default() };
+            assert_eq!(
+                cfg.lookup(&[E], &[], TriggerKey::Right, &window).unwrap().action,
+                Action::Window { op: WindowOp::Close },
+                "{process}"
+            );
+        }
+        // 两条匹配都不沾边：回落到全局规则
+        let other = WindowInfo { process: Some("notepad.exe".into()), ..Default::default() };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &other).unwrap().action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+    }
+
+    #[test]
+    fn a_path_matcher_outranks_a_process_matcher() {
+        let cfg = Config::from_toml(
+            r#"
+[[scenes]]
+id = "any"
+match = [{ process = "thing.exe" }]
+
+[[scenes]]
+id = "exact"
+match = [{ path = 'D:\Other\thing.exe' }]
+
+[[gestures]]
+scene = "any"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+scene = "exact"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let other = WindowInfo {
+            path: Some(r"D:\Other\thing.exe".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &other).unwrap().action,
+            Action::Window { op: WindowOp::Close }
+        );
+        // 路径对不上就只有进程名那条命中
+        let here = WindowInfo {
+            path: Some(r"C:\Program Files\App\thing.exe".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &here).unwrap().action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+    }
+
+    #[test]
+    fn a_disabled_scene_falls_back_to_the_global_rule() {
+        let mut cfg = Config::from_toml(SCENES).unwrap();
+        cfg.scenes[0].enabled = false;
+        let chrome = WindowInfo { process: Some("chrome.exe".into()), ..Default::default() };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &chrome).unwrap().action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+        // 关掉的场景不占起手键：把它改成中键起手，配置里仍然只有右键
+        cfg.gestures[0].trigger = TriggerKey::Middle;
+        assert_eq!(cfg.triggers(), vec![TriggerKey::Right]);
+    }
+
+    #[test]
+    fn two_scenes_hitting_the_same_process_do_not_fire() {
+        let cfg = Config::from_toml(
+            r#"
+[[scenes]]
+id = "one"
+match = [{ process = "chrome.exe" }]
+
+[[scenes]]
+id = "two"
+match = [{ process = "CHROME.EXE" }]
+
+[[gestures]]
+scene = "one"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "two"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        let chrome = WindowInfo { process: Some("chrome.exe".into()), ..Default::default() };
+        assert!(cfg.lookup(&[E], &[], TriggerKey::Right, &chrome).is_none());
+    }
+
+    #[test]
+    fn legacy_app_rules_and_scenes_coexist() {
+        let cfg = Config::from_toml(
+            r#"
+[[scenes]]
+id = "exact"
+match = [{ path = 'D:\Other\thing.exe' }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "thing.exe" }
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["E"]
+scene = "exact"
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let other = WindowInfo {
+            path: Some(r"D:\Other\thing.exe".into()),
+            process: Some("thing.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &other).unwrap().action,
+            Action::Window { op: WindowOp::Close }
+        );
+        // 没有场景的旧规则照常按进程名命中
+        let bare = WindowInfo { process: Some("thing.exe".into()), ..Default::default() };
+        assert_eq!(
+            cfg.lookup(&[E], &[], TriggerKey::Right, &bare).unwrap().action,
+            Action::Window { op: WindowOp::Minimize }
+        );
+    }
+
+    #[test]
+    fn migration_moves_app_rules_into_scenes() {
+        let mut cfg = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = ["E"]
+app = { process = "Chrome.exe" }
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["W"]
+app = { process = "chrome.EXE" }
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["N"]
+app = { path = 'C:\Windows\explorer.exe' }
+action = { type = "window", op = "maximize" }
+
+[[gestures]]
+stroke = ["S"]
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let before = cfg.clone();
+        cfg.migrate_legacy_apps();
+        // 同一条匹配（忽略大小写不同写法也算同一条）共用一个场景
+        assert_eq!(cfg.scenes.len(), 2);
+        assert_eq!(cfg.scenes[0].id, "chrome");
+        assert_eq!(cfg.scenes[0].name, "Chrome.exe");
+        assert_eq!(cfg.scenes[1].id, "explorer");
+        assert_eq!(cfg.gestures[0].scene.as_deref(), Some("chrome"));
+        assert_eq!(cfg.gestures[1].scene.as_deref(), Some("chrome"));
+        assert_eq!(cfg.gestures[2].scene.as_deref(), Some("explorer"));
+        assert_eq!(cfg.gestures[3].scene, None);
+        assert!(cfg.gestures.iter().all(|rule| rule.app.is_none()));
+        // 迁移不改变行为
+        for process in ["chrome.exe", "explorer.exe", "notepad.exe"] {
+            let window = WindowInfo { process: Some(process.into()), ..Default::default() };
+            for stroke in [[E], [W], [N], [S]] {
+                assert_eq!(
+                    before.lookup(&stroke, &[], TriggerKey::Right, &window).map(|rule| rule.action.clone()),
+                    cfg.lookup(&stroke, &[], TriggerKey::Right, &window).map(|rule| rule.action.clone()),
+                    "{process} {stroke:?}"
+                );
+            }
+        }
+        // 迁移后写盘不再带 app 字段，旧文件还能读回来
+        let text = cfg.to_toml();
+        assert!(!text.contains("app = "), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), cfg);
     }
 
     #[test]
@@ -1009,6 +1336,7 @@ action = { type = "window", op = "close" }
         let value: serde_json::Value = serde_json::from_str(&schema).unwrap();
         assert!(value["properties"]["recognizer"].is_object());
         assert!(value["properties"]["gestures"].is_object());
+        assert!(value["properties"]["scenes"].is_object());
         for key in [
             "min_segment_px",
             "fuzz",
@@ -1040,6 +1368,9 @@ action = { type = "window", op = "close" }
             "enabled",
             "name",
             "app",
+            "scene",
+            "scenes",
+            "match",
             "action",
             "path",
             "process",
