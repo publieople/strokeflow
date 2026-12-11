@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::hook;
 use crate::wide;
 
-/// strokeflow.rc 里图标资源的编号。
-const ICON_RESOURCE_ID: usize = 1;
+/// strokeflow.rc 里托盘图标资源的编号：2 号是简化版（16/24/32 三帧），1 号是文件图标。
+const ICON_RESOURCE_ID: usize = 2;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 /// 暂停状态变了（快捷键或菜单）：把悬停提示改成当前状态。
 const REFRESH_MESSAGE: u32 = WM_APP + 2;

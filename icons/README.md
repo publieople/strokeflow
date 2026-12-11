@@ -26,6 +26,7 @@ strokeflow 的图标是一张彗尾剪影：按下点拖出一条轨迹，光标
 | `png/strokeflow-*.png` | 主图标 16–256 |
 | `png/strokeflow-small-*.png` | 简化版 16 / 24 / 32 |
 | `../strokeflow-win/icons/strokeflow.ico`、`../strokeflow-settings/icons/icon.ico` | exe 与安装包图标，16–256 六帧 |
+| `../strokeflow-win/icons/tray.ico` | 托盘图标，16 / 24 / 32 三帧，取自简化版 |
 | `demo.html` | 演示板，浏览器直接打开 |
 
 单色版和反白版是同一个剪影，光标镂空（`fill-rule="evenodd"`）。
@@ -40,4 +41,4 @@ node icons/export-icons.cjs
 
 ## 注意
 
-托盘图标取的是 exe 内嵌 .ico 里的小尺寸帧（见 `strokeflow-win/src/tray.rs`），也就是主图标；单色版和反白版目前没有代码引用。深色任务栏上要用反白版，单色版会看不见。
+托盘图标取的是 exe 内嵌的 2 号资源 `tray.ico`（见 `strokeflow-win/src/tray.rs` 与 `strokeflow-win/strokeflow.rc`），也就是简化版；1 号资源仍是文件图标。单色版和反白版目前没有代码引用。深色任务栏上要用反白版，单色版会看不见。
