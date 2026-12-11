@@ -1189,7 +1189,7 @@ function renderAbout(page) {
           ${row('名称', info.name)}
           ${row('版本', info.version)}
           ${row('许可', info.license)}
-          ${row('手势', info.gestures + ' 条')}
+          ${row('手势', S.config.gestures.length + ' 条')}
           ${row('配置文件', info.config_path, true)}
           ${row('保存前的备份', info.backup_path, true)}
         </div>

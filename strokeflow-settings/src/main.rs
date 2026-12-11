@@ -22,7 +22,6 @@ struct AppInfo {
     license: &'static str,
     config_path: String,
     backup_path: String,
-    gestures: usize,
 }
 
 #[tauri::command]
@@ -58,17 +57,16 @@ fn key_names() -> Vec<String> {
     settings::key_names()
 }
 
+/// 不再为了手势条数再读一遍配置：启动时 load_config 已经读过一次，前端直接用手里那份数。
 #[tauri::command]
 fn app_info() -> Result<AppInfo, String> {
     let path = settings::config_path()?;
-    let gestures = settings::load().map(|config| config.gestures.len()).unwrap_or(0);
     Ok(AppInfo {
         name: "strokeflow",
         version: env!("CARGO_PKG_VERSION"),
         license: "Apache-2.0",
         backup_path: settings::backup_path(&path).display().to_string(),
         config_path: path.display().to_string(),
-        gestures,
     })
 }
 
