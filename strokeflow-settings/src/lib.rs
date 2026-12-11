@@ -474,6 +474,51 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// 「以管理员身份运行」那一行要显示的状态：正在跑的常驻进程是不是管理员。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Elevation {
+    /// 正在以管理员身份运行
+    Elevated,
+    /// 正在以普通权限运行
+    Normal,
+    /// 没有同目录的实例在跑，或者读不到它的权限状态
+    Unavailable,
+}
+
+/// 与设置界面同目录、正在跑的常驻进程；没在跑或在别的目录跑时返回 None。
+fn our_resident() -> Option<u32> {
+    let sibling = std::env::current_exe().ok()?.with_file_name(RESIDENT_EXE);
+    match plan(&running_instances(), &sibling) {
+        Plan::Restart(pids) => pids.first().copied(),
+        Plan::Start | Plan::Refuse(_) => None,
+    }
+}
+
+/// 正在跑的常驻进程是不是管理员：读的是那个进程的令牌，不是设置界面自己的。
+pub fn elevation_state() -> Elevation {
+    let Some(pid) = our_resident() else { return Elevation::Unavailable };
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return Elevation::Unavailable;
+    };
+    let elevated = strokeflow_win::elevate::is_elevated(handle);
+    let _ = unsafe { CloseHandle(handle) };
+    match elevated {
+        Some(true) => Elevation::Elevated,
+        Some(false) => Elevation::Normal,
+        None => Elevation::Unavailable,
+    }
+}
+
+/// 通知正在跑的常驻进程提权重启：UAC 由它自己弹，用户取消时它照常运行。
+pub fn elevate() -> Result<String, String> {
+    if our_resident().is_none() {
+        return Err("没有找到正在运行的 strokeflow，或它在别的目录运行".to_string());
+    }
+    strokeflow_win::elevate::request();
+    Ok("已通知 strokeflow：在 UAC 里点「是」后它会以管理员身份重启；点「否」则保持原样".to_string())
+}
+
 /// 重启与设置界面同目录的 strokeflow；没在跑就直接启动。
 pub fn restart() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|error| format!("取不到本程序路径（{error}）"))?;

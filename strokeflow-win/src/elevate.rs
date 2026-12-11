@@ -1,27 +1,44 @@
-//! 提权运行：只在用户从托盘菜单点「以管理员身份运行」时用，不改开机自启，也不让程序默认提权。
+//! 提权运行：只有用户在设置界面点「以管理员身份运行」时才用，不改开机自启，也不让程序默认提权。
+//! 设置界面与常驻进程是两个进程，靠一个按配置目录命名的自动复位事件传话。
 
 use std::ffi::c_void;
 use std::mem::size_of;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{CreateEventW, OpenProcessToken, SetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-use crate::wide;
 
 /// 新实例带上它才允许顶替正在运行的实例：等旧实例退出后接手单实例互斥量。
 pub const TAKEOVER_ARG: &str = "--takeover";
 
-/// 当前进程是不是以管理员身份运行；查不到就按没提权处理。
-pub fn is_elevated() -> bool {
+/// 常驻进程启动时建好事件，句柄要一直留着：设置界面发的信号靠它收着。
+pub fn request_event() -> HANDLE {
+    let name = event_name(&std::env::var("APPDATA").unwrap_or_default().to_lowercase());
+    unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).unwrap_or_default() }
+}
+
+/// 常驻进程：阻塞到设置界面要求提权。
+pub fn wait_for_request(event: HANDLE) -> bool {
+    unsafe { WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 }
+}
+
+/// 设置界面：要求正在运行的常驻进程提权重启；没有实例在听时什么也不做。
+pub fn request() {
+    let event = request_event();
+    unsafe {
+        let _ = SetEvent(event);
+        let _ = CloseHandle(event);
+    }
+}
+
+/// 进程是不是以管理员身份运行；打不开它的令牌时返回 None。
+pub fn is_elevated(process: HANDLE) -> Option<bool> {
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut returned = 0u32;
         let queried = GetTokenInformation(
@@ -33,7 +50,7 @@ pub fn is_elevated() -> bool {
         )
         .is_ok();
         let _ = CloseHandle(token);
-        queried && elevation.TokenIsElevated != 0
+        queried.then_some(elevation.TokenIsElevated != 0)
     }
 }
 
@@ -57,4 +74,36 @@ pub fn relaunch_as_admin() -> bool {
         )
     };
     result.0 as isize > 32
+}
+
+fn event_name(config_dir: &str) -> Vec<u16> {
+    wide(&format!("Local\\strokeflow-elevate-{:016x}", fnv1a(config_dir)))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// FNV-1a 64 位哈希，只用来把配置目录变成内核对象名的一部分；与单实例互斥量同一套算法。
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    #[test]
+    fn the_request_event_is_named_after_the_config_directory() {
+        let one = event_name("c:\\users\\a\\appdata\\roaming");
+        assert_eq!(one, event_name("c:\\users\\a\\appdata\\roaming"));
+        assert_ne!(one, event_name("d:\\test\\appdata"));
+    }
+
+    #[test]
+    fn the_privilege_level_of_a_process_can_be_read() {
+        // 测试进程自己：令牌一定打得开，返回的是 Some（提没提权取决于怎么跑测试）
+        assert!(is_elevated(unsafe { GetCurrentProcess() }).is_some());
+    }
 }

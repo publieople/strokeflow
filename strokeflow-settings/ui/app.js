@@ -68,6 +68,7 @@ const OPTION_GROUPS = [
       { path: 'general.auto_start', type: 'switch', title: '开机自动运行', desc: '登录 Windows 后自动启动 strokeflow。' },
       { type: 'hotkey', title: '暂停/继续快捷键', desc: '按下后暂停或继续识别手势；不设就清空。' },
       { type: 'restore', title: '恢复默认手势', desc: '用出厂默认手势库覆盖当前全部手势；选项、参数与显示设置不动。' },
+      { type: 'elevate', title: () => (S.elevation === 'elevated' ? '已以管理员身份运行' : '以管理员身份运行'), desc: '让 strokeflow 以管理员权限重启，之后在以管理员权限运行的程序里手势也能用。' },
     ],
   },
   {
@@ -97,7 +98,7 @@ const OPTION_GROUPS = [
 ];
 
 const S = {
-  config: null, saved: '', keys: [], info: null, labels: {},
+  config: null, saved: '', keys: [], info: null, labels: {}, elevation: 'unavailable',
   page: 'options', selected: -1, search: '', trigger: 'all',
   recording: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
   // 以下都是会话内的视图状态，不落盘、不进配置
@@ -477,7 +478,8 @@ function renderOptions(page) {
 }
 
 function optionRow(row) {
-  return `<div class="row${row.type === 'trail-colors' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${row.title}</div><div class="row-desc">${row.desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
+  const title = typeof row.title === 'function' ? row.title() : row.title;
+  return `<div class="row${row.type === 'trail-colors' ? ' wide' : ''}"><div class="row-main"><div class="row-title">${title}</div><div class="row-desc">${row.desc}</div></div><div class="row-ctl">${optionControl(row)}</div></div>`;
 }
 
 function optionControl(row) {
@@ -505,6 +507,9 @@ function optionControl(row) {
       }).join('')}</div>`;
     case 'restore':
       return `<button class="btn danger sm" data-act="restore">恢复默认…</button>`;
+    case 'elevate':
+      // 只有常驻进程确实以普通权限在跑时才能点；已提权或读不到它的状态时不可点
+      return `<button class="btn sm" data-act="elevate" ${S.elevation === 'normal' ? '' : 'disabled'}>${S.elevation === 'elevated' ? '已提权' : '以管理员身份运行'}</button>`;
     case 'hotkey': {
       const keys = S.config.general.pause_resume_hotkey;
       const text = S.recording ? '按下要用的组合键，Esc 取消' : keys.length ? keys.map(prettyKey).join(' + ') : '未设置';
@@ -527,6 +532,9 @@ function optionsClick(el) {
     S.recording = !S.recording;
   } else if (act === 'restore') {
     confirmRestore();
+    return;
+  } else if (act === 'elevate') {
+    elevate();
     return;
   } else if (act === 'hotkey-clear') {
     S.config.general.pause_resume_hotkey = [];
@@ -1396,6 +1404,15 @@ function revert() {
   renderAll();
 }
 
+// 提权：UAC 由常驻进程自己弹，这里只负责通知；用户取消时它照常运行
+async function elevate() {
+  try {
+    setStatus(await invoke('elevate_strokeflow'));
+  } catch (error) {
+    setStatus(String(error), 'err');
+  }
+}
+
 async function restart() {
   setStatus('正在重启 strokeflow…');
   try {
@@ -1552,8 +1569,8 @@ function normalize(config) {
 
 async function boot() {
   try {
-    const [loaded, keys, info, page] = await Promise.all([
-      invoke('load_config'), invoke('key_names'), invoke('app_info'), invoke('initial_page'),
+    const [loaded, keys, info, page, elevation] = await Promise.all([
+      invoke('load_config'), invoke('key_names'), invoke('app_info'), invoke('initial_page'), invoke('elevation_state'),
     ]);
     S.config = normalize(loaded.config);
     S.labels = await loadLabels(S.config);
@@ -1562,6 +1579,7 @@ async function boot() {
     snapshot();
     S.keys = keys;
     S.info = info;
+    S.elevation = elevation;
     $('#keynames').innerHTML = keys.map((name) => `<option value="${esc(name)}"></option>`).join('');
     renderAll();
   } catch (error) {

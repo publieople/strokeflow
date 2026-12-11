@@ -41,6 +41,18 @@ fn restart_strokeflow() -> Result<String, String> {
     settings::restart()
 }
 
+/// 「以管理员身份运行」那一行的状态：读的是正在跑的常驻进程，不是设置界面自己。
+#[tauri::command]
+fn elevation_state() -> settings::Elevation {
+    settings::elevation_state()
+}
+
+/// 通知正在跑的常驻进程提权重启。
+#[tauri::command]
+fn elevate_strokeflow() -> Result<String, String> {
+    settings::elevate()
+}
+
 #[tauri::command]
 fn recognize_stroke(points: Vec<(f64, f64)>, min_segment_px: f64, allow_diagonal: bool) -> Vec<Direction> {
     settings::recognize(&points, min_segment_px, allow_diagonal)
@@ -116,6 +128,8 @@ fn main() {
             load_config,
             save_config,
             restart_strokeflow,
+            elevation_state,
+            elevate_strokeflow,
             recognize_stroke,
             pick_window,
             key_names,

@@ -6,7 +6,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
-mod elevate;
 mod engine;
 mod executor;
 mod hook;
@@ -17,7 +16,7 @@ mod tray;
 
 use std::sync::mpsc;
 
-use strokeflow_win::config_file;
+use strokeflow_win::{config_file, elevate};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
