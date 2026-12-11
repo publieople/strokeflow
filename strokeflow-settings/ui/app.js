@@ -690,7 +690,7 @@ function renderList(fade = false) {
   for (const [index, rule] of S.config.gestures.entries()) {
     if (S.trigger !== 'all' && rule.trigger !== S.trigger) continue;
     if (query && !searchText(rule).includes(query)) continue;
-    const key = appKey(rule);
+    const key = groupKey(rule);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(index);
   }
@@ -1199,6 +1199,8 @@ function gesturesClick(el) {
       rerender();
       break;
     case 'scope':
+      // 选了哪种作用范围，另一种就清掉；两边都写的规则保存时会被拦下
+      rule.app = null;
       rule.scene = el.dataset.value === 'scene' ? rule.scene || firstSceneId() : null;
       rerender();
       break;
@@ -1524,6 +1526,10 @@ function normalize(config) {
   // 名单为空时后端不会序列化这个字段，界面上要当成空数组用
   config.general.disabled_apps ??= [];
   config.scenes ??= [];
+  // 场景开着的时候后端不写 enabled 这一项，界面上要当成开着
+  for (const scene of config.scenes) {
+    scene.enabled ??= true;
+  }
   for (const rule of config.gestures) {
     rule.modifiers ??= [];
     rule.trigger ??= 'right';
