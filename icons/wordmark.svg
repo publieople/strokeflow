@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 474 84" width="474" height="84" role="img" aria-labelledby="strokeflow-wordmark-title">
+  <title id="strokeflow-wordmark-title">strokeflow</title>
+  <g transform="translate(5 0)" fill="none" stroke="currentColor" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 24 40 C 21 34 17 32 13 32 C 6 32 2 37 2 42 C 2 48 7 50 13 52 C 19 54 24 56 24 62 C 24 68 19 72 13 72 C 8 72 4 70 2 64"/>
+    <path d="M 54 16 L 54 62 C 54 68 58 72 64 72 L 68 72 M 46 34 L 66 34"/>
+    <path d="M 90 32 L 90 72 M 90 46 C 90 38 96 32 104 32 C 107 32 110 33 112 35"/>
+    <path d="M 130 52 A 20 20 0 1 1 170 52 A 20 20 0 1 1 130 52 Z"/>
+    <path d="M 192 12 L 192 72 M 210 32 L 193 53 M 200 45 L 212 72"/>
+    <path d="M 266 52 C 266 41 259 32 250 32 C 240 32 234 41 234 52 C 234 63 240 72 250 72 C 257 72 263 69 266 63 M 234 52 L 266 52"/>
+    <path d="M 314 16 C 311 13 308 12 305 12 C 300 12 298 16 298 22 L 298 72 M 290 34 L 310 34"/>
+    <path d="M 340 12 L 340 72"/>
+    <path d="M 362 52 A 20 20 0 1 1 402 52 A 20 20 0 1 1 362 52 Z"/>
+    <path d="M 420 32 L 430 72 L 442 40 L 454 72 L 464 32"/>
+  </g>
+</svg>

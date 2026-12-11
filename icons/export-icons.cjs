@@ -6,17 +6,13 @@ const path = require('path');
 const sharp = require('sharp');
 
 const SIZES = [16, 32, 48, 64, 128, 256];
+const SMALL_SIZES = [16, 24, 32];
 
 (async () => {
-  const svg = fs.readFileSync(path.join(__dirname, 'strokeflow.svg'));
   fs.mkdirSync(path.join(__dirname, 'png'), { recursive: true });
-  const frames = [];
-  for (const size of SIZES) {
-    // 按目标尺寸直接栅格化矢量，小尺寸下的笔画不会被缩放糊掉
-    const png = await sharp(svg, { density: (72 * size) / 256 }).png().toBuffer();
-    frames.push({ size, png });
-    fs.writeFileSync(path.join(__dirname, 'png', `strokeflow-${size}.png`), png);
-  }
+  const frames = await rasterize('strokeflow.svg', SIZES, 'strokeflow');
+  const smallFrames = await rasterize('strokeflow-small.svg', SMALL_SIZES, 'strokeflow-small');
+  fs.writeFileSync(path.join(__dirname, 'favicon.ico'), packIco(smallFrames));
   const ico = packIco(frames);
   const win = path.join(__dirname, '..', 'strokeflow-win', 'icons');
   const settings = path.join(__dirname, '..', 'strokeflow-settings', 'icons');
@@ -24,8 +20,20 @@ const SIZES = [16, 32, 48, 64, 128, 256];
   fs.writeFileSync(path.join(win, 'strokeflow.ico'), ico);
   fs.writeFileSync(path.join(settings, 'icon.ico'), ico);
   fs.copyFileSync(path.join(__dirname, 'png', 'strokeflow-256.png'), path.join(settings, 'icon.png'));
-  console.log(`已导出 ${SIZES.join('/')} 的 PNG 与 .ico`);
+  console.log(`已导出 ${SIZES.join('/')} 的 PNG 与 .ico，以及 ${SMALL_SIZES.join('/')} 的简化版 PNG 与 favicon.ico`);
 })();
+
+// 按目标尺寸直接栅格化矢量，小尺寸下的笔画不会被缩放糊掉
+async function rasterize(file, sizes, prefix) {
+  const svg = fs.readFileSync(path.join(__dirname, file));
+  const frames = [];
+  for (const size of sizes) {
+    const png = await sharp(svg, { density: (72 * size) / 256 }).png().toBuffer();
+    frames.push({ size, png });
+    fs.writeFileSync(path.join(__dirname, 'png', `${prefix}-${size}.png`), png);
+  }
+  return frames;
+}
 
 // ICO 容器：每一帧直接存 PNG（Windows Vista 起的 .ico 支持），不重复编码。
 function packIco(frames) {

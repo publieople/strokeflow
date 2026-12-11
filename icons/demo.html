@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>strokeflow 图标演示板</title>
+<style>
+  body { margin: 0; padding: 32px; font: 14px/1.6 "Segoe UI", system-ui, sans-serif; background: #EEF1F5; color: #0B2545; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 13px; margin: 0 0 12px; font-weight: 600; letter-spacing: .04em; color: #5B7193; }
+  p { margin: 0 0 24px; color: #40587A; }
+  section { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .panel { border-radius: 12px; padding: 24px; background: #fff; }
+  .dark { background: #1B1F24; color: #E8EEF6; }
+  .dark h2 { color: #93A4BC; }
+  .row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 20px; }
+  figure { margin: 0; text-align: center; font-size: 12px; }
+  figure img { display: block; margin: 0 auto 6px; }
+  .lockup { display: flex; align-items: center; gap: 16px; }
+  .wm { display: block; height: 42px; }
+  .invert { filter: invert(1); }
+</style>
+</head>
+<body>
+<h1>strokeflow 图标</h1>
+<p>彗尾剪影：按下点拖出一条轨迹，光标落在头部。钴蓝，色相 212°。</p>
+
+<section>
+  <div class="panel">
+    <h2>主图标 · 浅色底</h2>
+    <div class="row">
+      <figure><img src="strokeflow.svg" width="256" height="256" alt="主图标">256</figure>
+      <figure><img src="strokeflow.svg" width="64" height="64" alt="">64</figure>
+      <figure><img src="strokeflow.svg" width="32" height="32" alt="">32</figure>
+      <figure><img src="strokeflow.svg" width="16" height="16" alt="">16</figure>
+    </div>
+  </div>
+  <div class="panel dark">
+    <h2>主图标 · 深色底</h2>
+    <div class="row">
+      <figure><img src="strokeflow.svg" width="256" height="256" alt="主图标">256</figure>
+      <figure><img src="strokeflow.svg" width="64" height="64" alt="">64</figure>
+      <figure><img src="strokeflow.svg" width="32" height="32" alt="">32</figure>
+      <figure><img src="strokeflow.svg" width="16" height="16" alt="">16</figure>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="panel">
+    <h2>简化版 · 16 / 24 / 32 px 专用</h2>
+    <div class="row">
+      <figure><img src="strokeflow-small.svg" width="128" height="128" alt="简化版">128</figure>
+      <figure><img src="strokeflow-small.svg" width="32" height="32" alt="">32</figure>
+      <figure><img src="strokeflow-small.svg" width="24" height="24" alt="">24</figure>
+      <figure><img src="strokeflow-small.svg" width="16" height="16" alt="">16</figure>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>字标 · currentColor</h2>
+    <div class="row">
+      <div class="lockup"><img src="strokeflow.svg" width="64" height="64" alt=""><img class="wm" src="wordmark.svg" alt="strokeflow"></div>
+      <img class="wm" src="wordmark.svg" alt="strokeflow">
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="panel">
+    <h2>单色版 · 浅色底</h2>
+    <div class="row">
+      <figure><img src="strokeflow-mono.svg" width="128" height="128" alt="单色版">128</figure>
+      <figure><img src="strokeflow-mono.svg" width="32" height="32" alt="">32</figure>
+      <figure><img src="strokeflow-mono.svg" width="16" height="16" alt="">16</figure>
+    </div>
+  </div>
+  <div class="panel dark">
+    <h2>反白版 · 深色底</h2>
+    <div class="row">
+      <figure><img src="strokeflow-inverse.svg" width="128" height="128" alt="反白版">128</figure>
+      <figure><img src="strokeflow-inverse.svg" width="32" height="32" alt="">32</figure>
+      <figure><img src="strokeflow-inverse.svg" width="16" height="16" alt="">16</figure>
+      <div class="lockup"><img src="strokeflow.svg" width="64" height="64" alt=""><img class="wm invert" src="wordmark.svg" alt="strokeflow"></div>
+    </div>
+  </div>
+</section>
+</body>
+</html>
