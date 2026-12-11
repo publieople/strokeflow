@@ -54,6 +54,8 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>',
+  chevron: '<path d="M6 9l6 6 6-6"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
 };
 
@@ -97,6 +99,9 @@ const S = {
   config: null, saved: '', keys: [], info: null, labels: {},
   page: 'options', selected: -1, search: '', trigger: 'all',
   recording: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
+  // 以下都是会话内的视图状态，不落盘、不进配置
+  collapsed: null, sort: 'config', visible: [], renaming: -1,
+  base: new Map(), touchedAt: new Map(), clock: 0,
 };
 
 // ── 小工具 ────────────────────────────────────────────────────────
@@ -135,6 +140,163 @@ const parseList = (text) => text
   .flatMap((part) => (part.trim().match(/[\\/]/) ? [part.trim()] : part.trim().split(/\s+/)))
   .map((part) => part.split(/[\\/]/).pop())
   .filter(Boolean);
+
+// ── 手势页：找、改、局部更新 ────────────────────────────────────
+const SORTS = [['config', '配置顺序'], ['name', '名称'], ['dir', '方向'], ['recent', '最近修改']];
+const DIR_WORDS = { N: '上', NE: '右上', E: '右', SE: '右下', S: '下', SW: '左下', W: '左', NW: '左上' };
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// 搜索串：名称、方向（箭头与中文词）、起手键、修饰键、动作、应用名；搜的时候只做 includes
+function searchText(rule) {
+  return [
+    rule.name || '', strokeText(rule.stroke), rule.stroke.map((dir) => `${dir} ${DIR_WORDS[dir]}`).join(' '),
+    TRIGGERS.find(([value]) => value === rule.trigger)?.[1] ?? '',
+    rule.modifiers.map((modifier) => MOD_SHORT[modifier] ?? modifier).join(' '),
+    rule.execute_on_modifier ? '即执' : '',
+    appLabel(rule), appKey(rule), actionText(rule),
+  ].join(' ').toLowerCase();
+}
+
+// 命中的子串包 <mark>；先按原文切段再转义，免得把转义实体切开
+function mark(text, query) {
+  const value = String(text ?? '');
+  if (!query) return esc(value);
+  const lower = value.toLowerCase();
+  let html = '';
+  let at = 0;
+  for (let hit = lower.indexOf(query); hit !== -1; hit = lower.indexOf(query, at)) {
+    html += esc(value.slice(at, hit)) + '<mark>' + esc(value.slice(hit, hit + query.length)) + '</mark>';
+    at = hit + query.length;
+  }
+  return html + esc(value.slice(at));
+}
+
+// 触发一次入场过渡：先落到起点，再交给 transition；anim 只在动画期间挂 will-change
+function enter(el, cls = 'swap') {
+  if (!el || reducedMotion()) return;
+  el.classList.add(cls, 'anim');
+  void el.offsetWidth;
+  el.classList.remove(cls);
+  clearTimeout(el.animTimer);
+  el.animTimer = setTimeout(() => el.classList.remove('anim'), 400);
+}
+
+const touch = (rule) => { if (rule) S.touchedAt.set(rule, ++S.clock); };
+const isTouched = (rule) => S.base.get(rule) !== JSON.stringify(rule);
+function snapshot() {
+  S.base = new Map(S.config.gestures.map((rule) => [rule, JSON.stringify(rule)]));
+}
+
+// 分组内的行顺序；配置顺序就是数组顺序
+function sortIndexes(indexes) {
+  if (S.sort === 'config') return indexes;
+  const rules = S.config.gestures;
+  const compare = {
+    name: (a, b) => (rules[a].name || '未命名').localeCompare(rules[b].name || '未命名', 'zh-Hans-CN'),
+    dir: (a, b) => strokeText(rules[a].stroke).localeCompare(strokeText(rules[b].stroke), 'zh-Hans-CN'),
+    recent: (a, b) => (S.touchedAt.get(rules[b]) ?? 0) - (S.touchedAt.get(rules[a]) ?? 0),
+  }[S.sort];
+  return [...indexes].sort((a, b) => compare(a, b) || a - b);
+}
+
+// 整表重绘合并到每帧一次；fade 只给搜索、筛选、换排序方式用
+let listFrame = 0;
+let listFade = false;
+function scheduleList(fade = false) {
+  listFade = listFade || fade;
+  if (listFrame) return;
+  listFrame = requestAnimationFrame(() => {
+    listFrame = 0;
+    const once = listFade;
+    listFade = false;
+    renderList(once);
+  });
+}
+
+// 只重画这一行
+function patchRow(index) {
+  const row = $(`.g-row[data-index="${index}"]`);
+  if (row) row.outerHTML = ruleRow(index, S.search.trim().toLowerCase());
+}
+
+// 单行改动后刷新这一行；只有「最近修改」排序下顺序会变，才整表重绘
+function refreshRow(index) {
+  if (S.sort === 'recent') scheduleList();
+  else patchRow(index);
+}
+
+function refreshDirty() {
+  for (const row of document.querySelectorAll('#g-rows .g-row')) {
+    row.classList.toggle('dirty', isTouched(S.config.gestures[Number(row.dataset.index)]));
+  }
+}
+
+function select(index, smooth = false) {
+  const box = $('#g-rows');
+  if (!box || index === S.selected) return;
+  box.querySelector('.g-row.sel')?.classList.remove('sel');
+  S.selected = index;
+  S.issue = null;
+  const row = box.querySelector(`.g-row[data-index="${index}"]`);
+  if (row) {
+    row.classList.add('sel');
+    row.scrollIntoView({ block: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
+  }
+  renderEditor(true);
+}
+
+function startRename(index) {
+  if (index < 0 || S.renaming === index) return;
+  S.renaming = index;
+  patchRow(index);
+  const input = $(`.g-row[data-index="${index}"] .g-rename`);
+  input?.focus();
+  input?.select();
+}
+
+function endRename(commit) {
+  const index = S.renaming;
+  if (index < 0) return;
+  S.renaming = -1;
+  const rule = S.config.gestures[index];
+  const input = $(`.g-row[data-index="${index}"] .g-rename`);
+  const name = input ? input.value.trim() : rule?.name;
+  if (!rule) return;
+  if (commit && (name || null) !== rule.name) {
+    rule.name = name || null;
+    touch(rule);
+    changed();
+    if (index === S.selected) {
+      const field = $('#ed-name');
+      if (field) field.value = rule.name || '';
+      const title = $('.ed-name');
+      if (title) title.textContent = rule.name || '未命名';
+    }
+  }
+  // 开着搜索或非配置顺序时，改名会改结果与顺序
+  if (S.search.trim() || S.sort !== 'config') {
+    renderList();
+  } else {
+    patchRow(index);
+    $(`.g-row[data-index="${index}"] .g-name`)?.classList.add('fresh');
+  }
+}
+
+// 复制一条：深拷贝后插到原条目下面，名称加「副本」，选中新行
+function copyRule(index) {
+  const copy = JSON.parse(JSON.stringify(S.config.gestures[index]));
+  if (copy.name && !copy.name.includes('副本')) copy.name += '副本';
+  S.config.gestures.splice(index + 1, 0, copy);
+  S.renaming = -1;
+  S.selected = index + 1;
+  touch(copy);
+  changed();
+  renderList();
+  renderEditor();
+  const row = $(`.g-row[data-index="${S.selected}"]`);
+  row?.classList.add('new');
+  row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
 
 function glyph(stroke, size = 26) {
   if (!stroke.length) {
@@ -253,19 +415,44 @@ function setStatus(text, kind = '') {
   S.status = text;
   S.statusKind = kind;
   renderBar();
+  const status = $('#status');
+  status.classList.remove('flash');
+  void status.offsetWidth;
+  status.classList.add('flash');
 }
+
+let modalTimer = 0;
 
 function openModal(title, text, ok, okLabel = '删除') {
   S.modalOk = ok;
   $('#modal-title').textContent = title;
   $('#modal-text').textContent = text;
   $('#modal-ok').textContent = okLabel;
-  $('#modal').hidden = false;
+  const modal = $('#modal');
+  clearTimeout(modalTimer);
+  modal.classList.remove('closing');
+  modal.hidden = false;
+  void modal.offsetWidth;
+  modal.classList.add('open');
 }
 
 function closeModal() {
   S.modalOk = null;
-  $('#modal').hidden = true;
+  const modal = $('#modal');
+  if (modal.hidden) return;
+  if (reducedMotion()) {
+    modal.hidden = true;
+    modal.classList.remove('open');
+    return;
+  }
+  // 动画结束后再设 hidden
+  modal.classList.remove('open');
+  modal.classList.add('closing');
+  clearTimeout(modalTimer);
+  modalTimer = setTimeout(() => {
+    modal.hidden = true;
+    modal.classList.remove('closing');
+  }, 200);
 }
 
 // ── 选项页 ────────────────────────────────────────────────────────
@@ -464,15 +651,20 @@ async function pickWindow(event) {
 
 // ── 手势页 ────────────────────────────────────────────────────────
 function renderGestures(page) {
+  // 默认只展开「全局」；折叠状态只在内存里，不落盘
+  if (!S.collapsed) S.collapsed = new Set(S.config.gestures.map(appKey).filter(Boolean));
   page.innerHTML = `
     <div class="g-wrap">
       <div class="g-list">
         <div class="g-toolbar">
-          <div class="search">${icon('search', 14)}<input id="g-search" type="search" placeholder="搜索名称、方向、动作或应用" value="${esc(S.search)}" spellcheck="false" aria-label="搜索手势"></div>
-          <div class="seg" id="g-trigger">${[['all', '全部'], ...TRIGGERS].map(([value, label]) => `<button class="${S.trigger === value ? 'on' : ''}" data-act="filter" data-value="${value}">${label}</button>`).join('')}</div>
+          <div class="search">${icon('search', 14)}<input id="g-search" type="search" placeholder="搜索名称、方向、起手键、修饰键、动作或应用" value="${esc(S.search)}" spellcheck="false" aria-label="搜索手势"><span class="search-count" id="g-count"></span></div>
           <button class="btn primary sm" data-act="add">${icon('plus', 13)}新增手势</button>
+          <div class="g-filters">
+            <div class="seg" id="g-trigger">${[['all', '全部'], ...TRIGGERS].map(([value, label]) => `<button class="${S.trigger === value ? 'on' : ''}" data-act="filter" data-value="${value}">${label}</button>`).join('')}</div>
+            <div class="seg" id="g-sort">${SORTS.map(([value, label]) => `<button class="${S.sort === value ? 'on' : ''}" data-act="sort" data-value="${value}">${label}</button>`).join('')}</div>
+          </div>
         </div>
-        <div class="g-rows" id="g-rows"></div>
+        <div class="g-rows" id="g-rows" tabindex="0" aria-label="手势列表"></div>
       </div>
       <div class="g-editor" id="g-editor"></div>
     </div>`;
@@ -481,7 +673,7 @@ function renderGestures(page) {
   renderEditor();
 }
 
-function renderList() {
+function renderList(fade = false) {
   const box = $('#g-rows');
   if (!box) return;
   const top = box.scrollTop;
@@ -489,40 +681,59 @@ function renderList() {
   const groups = new Map();
   for (const [index, rule] of S.config.gestures.entries()) {
     if (S.trigger !== 'all' && rule.trigger !== S.trigger) continue;
-    if (query && ![rule.name, strokeText(rule.stroke), appLabel(rule), actionText(rule)].join(' ').toLowerCase().includes(query)) continue;
+    if (query && !searchText(rule).includes(query)) continue;
     const key = appKey(rule);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(index);
   }
   const order = [...groups.keys()].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
   let html = '';
+  let shown = 0;
+  S.visible = [];
   for (const key of order) {
-    const indexes = groups.get(key);
+    const indexes = sortIndexes(groups.get(key));
     const first = S.config.gestures[indexes[0]];
-    html += `<div class="g-group"><b title="${esc(key)}">${esc(appLabel(first))}</b><span class="count">${indexes.length} 条</span></div>`;
-    for (const index of indexes) html += ruleRow(index);
+    // 搜索时命中的分组一律展开，否则搜到了也看不见
+    const open = !!query || !S.collapsed?.has(key);
+    shown += indexes.length;
+    html += `<div class="g-group${open ? '' : ' closed'}" data-act="group" data-key="${esc(key)}">${icon('chevron', 12)}<b title="${esc(key)}">${esc(appLabel(first))}</b><span class="count">${indexes.length} 条</span></div>`;
+    if (!open) continue;
+    for (const index of indexes) {
+      S.visible.push(index);
+      html += ruleRow(index, query);
+    }
   }
-  box.innerHTML = html || '<div class="g-empty">没有匹配的手势</div>';
+  box.innerHTML = html || '<div class="g-empty">没有匹配的手势<button class="btn sm" data-act="clear-search">清空搜索</button></div>';
   box.scrollTop = top;
+  const count = $('#g-count');
+  if (count) count.textContent = query || S.trigger !== 'all' ? `${shown} / ${S.config.gestures.length}` : '';
+  if (fade && !reducedMotion()) {
+    box.classList.remove('refresh');
+    void box.offsetWidth;
+    box.classList.add('refresh');
+  }
 }
 
-function ruleRow(index) {
+function ruleRow(index, query = '') {
   const rule = S.config.gestures[index];
   const badges = [];
   if (rule.trigger !== 'right') badges.push(`<span class="badge">${TRIGGERS.find(([value]) => value === rule.trigger)[1]}</span>`);
-  for (const modifier of rule.modifiers) badges.push(`<span class="badge dim">+${MOD_SHORT[modifier] ?? modifier}</span>`);
-  if (rule.execute_on_modifier) badges.push('<span class="badge dim">即执</span>');
-  return `<div class="g-row ${index === S.selected ? 'sel' : ''} ${rule.enabled ? '' : 'off'}" data-index="${index}">
-    <button class="switch sm ${rule.enabled ? 'on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${index}"></button>
-    ${glyph(rule.stroke)}
-    <div class="g-name">${esc(rule.name || '未命名')}</div>
-    <div class="g-action">${esc(actionText(rule))}</div>
-    <div class="g-badges">${badges.join('')}</div>
+  for (const modifier of rule.modifiers) badges.push(`<span class="badge">+${MOD_SHORT[modifier] ?? modifier}</span>`);
+  if (rule.execute_on_modifier) badges.push('<span class="badge">即执</span>');
+  const title = S.renaming === index
+    ? `<input class="text g-rename" type="text" value="${esc(rule.name || '')}" aria-label="手势名称" spellcheck="false">`
+    : `<div class="g-name" title="双击改名">${mark(rule.name || '未命名', query)}</div>`;
+  return `<div class="g-row${index === S.selected ? ' sel' : ''}${rule.enabled ? '' : ' off'}${isTouched(rule) ? ' dirty' : ''}" data-index="${index}">
+    <button class="switch sm${rule.enabled ? ' on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${index}"></button>
+    ${rule.stroke.length ? glyph(rule.stroke) : '<span class="g-nomove">不移动</span>'}
+    <div class="g-title">${title}${badges.join('')}</div>
+    <div class="g-action">${mark(actionText(rule), query)}</div>
+    <button class="icon-btn" data-act="copy" data-index="${index}" title="复制一条" aria-label="复制一条">${icon('copy', 15)}</button>
     <button class="icon-btn danger" data-act="delete" data-index="${index}" title="删除" aria-label="删除">${icon('trash', 15)}</button>
   </div>`;
 }
 
-function renderEditor() {
+function renderEditor(animate = false) {
   const box = $('#g-editor');
   if (!box) return;
   const rule = current();
@@ -578,6 +789,7 @@ function renderEditor() {
     <div class="ed-block">
       <button class="btn danger sm" data-act="delete" data-index="${S.selected}">${icon('trash', 14)}删除这条手势</button>
     </div>`;
+  if (animate) enter(box, 'fade');
   drawPad();
   bindPad();
 }
@@ -685,9 +897,11 @@ function bindPad() {
       const result = $('#pad-result');
       if (commit && !drawing) {
         if (dirs.length) {
-          current().stroke = dirs;
+          const rule = current();
+          rule.stroke = dirs;
+          touch(rule);
           changed();
-          renderList();
+          refreshRow(S.selected);
           renderEditor();
           return;
         }
@@ -741,45 +955,92 @@ function addRule() {
   S.search = '';
   S.trigger = 'all';
   S.issue = null;
+  S.renaming = -1;
   changed();
   renderGestures($('#page'));
-  $(`.g-row[data-index="${S.selected}"]`)?.scrollIntoView({ block: 'center' });
+  const row = $(`.g-row[data-index="${S.selected}"]`);
+  row?.classList.add('new');
+  row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 function confirmDelete(index) {
   const rule = S.config.gestures[index];
   openModal(`删除手势「${rule.name || '未命名'}」？`, '删除后要点保存才会写入配置；保存前的备份里还留着它。', () => {
-    S.config.gestures.splice(index, 1);
-    if (S.selected === index) S.selected = -1;
-    else if (S.selected > index) S.selected -= 1;
-    S.issue = null;
-    changed();
-    renderGestures($('#page'));
+    const drop = () => {
+      S.config.gestures.splice(index, 1);
+      if (S.selected === index) S.selected = -1;
+      else if (S.selected > index) S.selected -= 1;
+      S.issue = null;
+      S.renaming = -1;
+      changed();
+      renderList();
+      renderEditor();
+    };
+    const row = $(`.g-row[data-index="${index}"]`);
+    if (!row || reducedMotion()) return drop();
+    // 淡出结束后再重排；transitionend 没来就用超时兜底
+    let done = false;
+    const once = () => { if (!done) { done = true; drop(); } };
+    row.classList.add('out');
+    row.addEventListener('transitionend', once, { once: true });
+    setTimeout(once, 200);
   });
 }
 
 function gesturesClick(el) {
   const act = el.dataset.act;
   const index = el.dataset.index !== undefined ? Number(el.dataset.index) : S.selected;
-  const rule = act === 'enable' || act === 'delete' ? S.config.gestures[index] : current();
+  const rule = act === 'enable' || act === 'delete' || act === 'copy' ? S.config.gestures[index] : current();
+  // 编辑器里的改动：只重画这一行，右侧编辑器整块重建
   const rerender = (editor = true) => {
+    touch(rule);
     changed();
-    renderList();
+    refreshRow(S.selected);
     if (editor) renderEditor();
   };
   switch (act) {
     case 'filter':
       S.trigger = el.dataset.value;
       document.querySelectorAll('#g-trigger button').forEach((button) => button.classList.toggle('on', button.dataset.value === S.trigger));
+      renderList(true);
+      break;
+    case 'sort':
+      S.sort = el.dataset.value;
+      document.querySelectorAll('#g-sort button').forEach((button) => button.classList.toggle('on', button.dataset.value === S.sort));
+      renderList(true);
+      break;
+    case 'group': {
+      const key = el.dataset.key;
+      if (S.collapsed.has(key)) S.collapsed.delete(key);
+      else S.collapsed.add(key);
       renderList();
+      break;
+    }
+    case 'clear-search':
+      S.search = '';
+      S.trigger = 'all';
+      $('#g-search').value = '';
+      document.querySelectorAll('#g-trigger button').forEach((button) => button.classList.toggle('on', button.dataset.value === 'all'));
+      renderList(true);
       break;
     case 'add':
       addRule();
       break;
-    case 'enable':
-      rule.enabled = !rule.enabled;
-      rerender(index === S.selected);
+    case 'copy':
+      copyRule(index);
       break;
+    case 'enable': {
+      rule.enabled = !rule.enabled;
+      touch(rule);
+      changed();
+      refreshRow(index);
+      if (index === S.selected) {
+        const head = $('#g-editor .ed-head .switch');
+        head.classList.toggle('on', rule.enabled);
+        head.setAttribute('aria-checked', rule.enabled);
+      }
+      break;
+    }
     case 'delete':
       confirmDelete(index);
       break;
@@ -845,7 +1106,7 @@ function gesturesClick(el) {
 function gesturesInput(target) {
   if (target.id === 'g-search') {
     S.search = target.value;
-    renderList();
+    scheduleList(true);
     return;
   }
   const field = target.dataset.field;
@@ -881,8 +1142,11 @@ function gesturesInput(target) {
       rule.app[field] = target.value || null;
       break;
   }
+  touch(rule);
   changed();
-  renderList();
+  // 改应用字段会换分组；非配置顺序下改名与改方向会换顺序
+  if (['path', 'process', 'app_id', 'title'].includes(field) || S.sort !== 'config') scheduleList();
+  else patchRow(S.selected);
 }
 
 // ── 快速入门 ──────────────────────────────────────────────────────
@@ -944,10 +1208,14 @@ async function save() {
   try {
     await invoke('save_config', { config: S.config });
     S.saved = JSON.stringify(S.config);
+    snapshot();
     S.issue = null;
     S.justSaved = true;
     setStatus('已保存，配置已生效', 'ok');
-    if (S.page === 'gestures') renderEditor();
+    if (S.page === 'gestures') {
+      refreshDirty();
+      renderEditor();
+    }
   } catch (error) {
     const issue = typeof error === 'string' ? { message: error, rule: null } : error;
     S.issue = issue;
@@ -963,6 +1231,9 @@ async function save() {
 
 function revert() {
   S.config = JSON.parse(S.saved);
+  snapshot();
+  S.touchedAt = new Map();
+  S.renaming = -1;
   S.selected = -1;
   S.issue = null;
   S.justSaved = false;
@@ -990,9 +1261,16 @@ async function browsePath() {
     if (!path) return;
     rule.app.path = path;
     S.labels[path] = await invoke('app_label', { path });
+    touch(rule);
     changed();
     renderList();
     renderEditor();
+    const field = $('[data-field="path"]');
+    if (field) {
+      field.classList.remove('flash');
+      void field.offsetWidth;
+      field.classList.add('flash');
+    }
   } catch (error) {
     setStatus(String(error), 'err');
   }
@@ -1030,12 +1308,12 @@ function onPageClick(event) {
     return;
   }
   if (!el) {
+    // 行内改名输入框里的点击不换选中
+    if (event.target.closest('.g-rename')) return;
     const row = event.target.closest('.g-row');
     if (row) {
-      S.selected = Number(row.dataset.index);
-      S.issue = null;
-      renderList();
-      renderEditor();
+      $('#g-rows')?.focus({ preventScroll: true });
+      select(Number(row.dataset.index));
     }
     return;
   }
@@ -1057,7 +1335,49 @@ function onKey(event) {
     save();
   } else if (S.recording) {
     recordHotkey(event);
+  } else if (S.page === 'gestures' && event.ctrlKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault();
+    const input = $('#g-search');
+    input?.focus();
+    input?.select();
+  } else if (S.page === 'gestures' && event.key === '/' && !event.target.closest?.('input, textarea')) {
+    event.preventDefault();
+    $('#g-search')?.focus();
+  } else if (S.page === 'gestures' && event.key === 'Escape' && event.target.id === 'g-search') {
+    event.target.value = '';
+    S.search = '';
+    renderList(true);
   }
+}
+
+// 换页：整页重建后做一次入场过渡，不做退场动画
+function showPage(page) {
+  S.page = page;
+  S.recording = false;
+  renderAll();
+  enter($('#head'));
+  enter($('#page'));
+}
+
+// 列表键盘导航：↑ ↓ Home End 移动选中并滚进视口，F2 改名
+function onListKey(event) {
+  if (event.target.id !== 'g-rows') return;
+  if (event.key === 'F2') {
+    event.preventDefault();
+    startRename(S.selected);
+    return;
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const list = S.visible;
+  if (!list.length) return;
+  const at = list.indexOf(S.selected);
+  const down = event.key === 'ArrowDown';
+  const pos = event.key === 'Home' ? 0
+    : event.key === 'End' ? list.length - 1
+    : at === -1 ? (down ? 0 : list.length - 1)
+    : Math.min(Math.max(at + (down ? 1 : -1), 0), list.length - 1);
+  select(list[pos]);
 }
 
 function normalize(config) {
@@ -1083,6 +1403,7 @@ async function boot() {
     S.labels = await loadLabels(S.config);
     S.page = PAGES[page] ? page : 'options';
     S.saved = JSON.stringify(S.config);
+    snapshot();
     S.keys = keys;
     S.info = info;
     $('#keynames').innerHTML = keys.map((name) => `<option value="${esc(name)}"></option>`).join('');
@@ -1101,12 +1422,25 @@ $('#page').addEventListener('pointerdown', (event) => {
 $('#page').addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && event.target.id === 'app-add') appsClick($('[data-act="app-add"]'));
 });
+$('#page').addEventListener('keydown', onListKey);
+// 行内改名：双击名称或按 F2 开始；Enter 提交、Esc 取消、失焦提交
+$('#page').addEventListener('dblclick', (event) => {
+  const name = event.target.closest('.g-name');
+  if (S.page === 'gestures' && name) startRename(Number(name.closest('.g-row').dataset.index));
+});
+$('#page').addEventListener('keydown', (event) => {
+  if (!event.target.classList?.contains('g-rename')) return;
+  if (event.key === 'Enter' || event.key === 'Escape') {
+    event.preventDefault();
+    endRename(event.key === 'Enter');
+  }
+});
+$('#page').addEventListener('focusout', (event) => {
+  if (event.target.classList?.contains('g-rename')) endRename(true);
+});
 $('#nav').addEventListener('click', (event) => {
   const button = event.target.closest('[data-page]');
-  if (!button) return;
-  S.page = button.dataset.page;
-  S.recording = false;
-  renderAll();
+  if (button) showPage(button.dataset.page);
 });
 $('#save').addEventListener('click', save);
 $('#revert').addEventListener('click', revert);
@@ -1142,9 +1476,7 @@ window.addEventListener('error', (event) => setStatus('界面出错：' + event.
 // 托盘菜单再点一次：切到指定页面（后端把窗口叫到前面之后调用）
 window.strokeflowShow = (page) => {
   if (!S.config || !PAGES[page]) return;
-  S.page = page;
-  S.recording = false;
-  renderAll();
+  showPage(page);
 };
 
 boot();
