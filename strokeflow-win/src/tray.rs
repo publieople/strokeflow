@@ -17,10 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE, IMAGE_ICON,
-    CS_DBLCLKS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    CS_DBLCLKS, LR_DEFAULTCOLOR, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
 };
 
+use crate::elevate;
 use crate::hook;
 use crate::wide;
 
@@ -33,26 +35,36 @@ const ID_PAUSE: usize = 1;
 const ID_SETTINGS: usize = 2;
 const ID_QUICK_START: usize = 3;
 const ID_EXIT: usize = 4;
+const ID_ELEVATE: usize = 5;
+const ELEVATE_LABEL: &str = "以管理员身份运行";
+const ELEVATED_LABEL: &str = "已以管理员身份运行";
 /// 设置界面的可执行文件名；必须和常驻进程放在同一个目录。
 const SETTINGS_EXE: &str = "strokeflow-settings.exe";
 
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// 菜单里的一项：文字加命令，或者一条分隔线。
+/// 菜单里的一项：文字加命令、一条分隔线，或者灰掉点不动的文字。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Separator,
     Command { id: usize, label: String },
+    Disabled { label: String },
 }
 
-/// 托盘菜单的内容：四项，顺序与分隔线照 WGestures。
-pub fn items(paused: bool, hotkey: &[String]) -> Vec<Item> {
+/// 托盘菜单的内容：顺序与分隔线照 WGestures，提权入口排在快速入门后面。
+/// 已经以管理员身份运行时这一项灰掉：再提权一次没有意义。
+pub fn items(paused: bool, hotkey: &[String], elevated: bool) -> Vec<Item> {
     vec![
         Item::Command { id: ID_PAUSE, label: pause_label(paused, hotkey) },
         Item::Separator,
         Item::Command { id: ID_SETTINGS, label: "设置".into() },
         Item::Command { id: ID_QUICK_START, label: "快速入门".into() },
+        if elevated {
+            Item::Disabled { label: ELEVATED_LABEL.into() }
+        } else {
+            Item::Command { id: ID_ELEVATE, label: ELEVATE_LABEL.into() }
+        },
         Item::Separator,
         Item::Command { id: ID_EXIT, label: "退出".into() },
     ]
@@ -219,12 +231,16 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 unsafe fn show_menu(hwnd: HWND) {
     let hotkey = HOTKEY.lock().map(|slot| slot.clone()).unwrap_or_default();
     let menu: HMENU = CreatePopupMenu().expect("创建菜单失败");
-    for item in items(hook::is_paused(), &hotkey) {
+    for item in items(hook::is_paused(), &hotkey, elevate::is_elevated()) {
         let added = match item {
             Item::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             Item::Command { id, label } => {
                 let label = wide(&label);
                 AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()))
+            }
+            Item::Disabled { label } => {
+                let label = wide(&label);
+                AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, PCWSTR(label.as_ptr()))
             }
         };
         added.expect("添加菜单项失败");
@@ -241,6 +257,12 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_SETTINGS => open_settings(false),
         ID_QUICK_START => open_settings(true),
+        ID_ELEVATE => {
+            // 拉起成功才退出：用户取消 UAC 时当前实例照常运行
+            if elevate::relaunch_as_admin() {
+                PostQuitMessage(0);
+            }
+        }
         ID_EXIT => PostQuitMessage(0),
         _ => {}
     }
@@ -291,19 +313,31 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_the_four_wgestures_items_in_order() {
+    fn the_menu_lists_the_items_in_order() {
         let hotkey = names(&["ctrl", "shift", "alt", "w"]);
         assert_eq!(
-            items(false, &hotkey),
+            items(false, &hotkey, false),
             vec![
                 Item::Command { id: ID_PAUSE, label: "暂停 (Ctrl-Shift-Alt + W)".into() },
                 Item::Separator,
                 Item::Command { id: ID_SETTINGS, label: "设置".into() },
                 Item::Command { id: ID_QUICK_START, label: "快速入门".into() },
+                Item::Command { id: ID_ELEVATE, label: "以管理员身份运行".into() },
                 Item::Separator,
                 Item::Command { id: ID_EXIT, label: "退出".into() },
             ]
         );
+    }
+
+    #[test]
+    fn the_elevate_item_turns_gray_once_the_process_runs_as_administrator() {
+        let hotkey = names(&["alt", "x"]);
+        let elevated = items(false, &hotkey, true);
+        assert_eq!(
+            elevated[4],
+            Item::Disabled { label: "已以管理员身份运行".into() }
+        );
+        assert!(!elevated.iter().any(|item| matches!(item, Item::Command { id, .. } if *id == ID_ELEVATE)));
     }
 
     #[test]

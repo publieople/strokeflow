@@ -5,7 +5,7 @@
 ## 用法
 
 1. `cargo build --workspace` 构建，或直接 `cargo run -p strokeflow-win`。
-2. `strokeflow-win.exe` 常驻后台，图标在系统托盘；右键菜单有暂停/继续、设置、快速入门、退出。
+2. `strokeflow-win.exe` 常驻后台，图标在系统托盘；右键菜单有暂停/继续、设置、快速入门、以管理员身份运行、退出。
 3. `strokeflow-settings.exe` 是设置界面，必须和 `strokeflow-win.exe` 放在同一个目录，托盘菜单会打开它。
 4. 首次启动会在 `%APPDATA%\strokeflow\config.toml` 生成一份默认配置，手势和选项都能在设置界面里改。
 

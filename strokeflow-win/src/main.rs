@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod elevate;
 mod engine;
 mod executor;
 mod hook;
@@ -18,8 +19,8 @@ use std::sync::mpsc;
 
 use strokeflow_win::config_file;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
 fn main() {
     let Some(_instance) = acquire_single_instance() else {
@@ -54,17 +55,36 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 提权实例等旧实例交出互斥量的上限；旧实例退出只要一瞬间，超时多半是它卡住了。
+const TAKEOVER_TIMEOUT_MS: u32 = 15_000;
+
 /// 单实例保护：同一个配置目录只允许一个实例，配置目录不同的实例互不干扰。
 fn acquire_single_instance() -> Option<HANDLE> {
     let name = wide(&format!("Local\\strokeflow-single-instance-{:016x}", fnv1a(&config_dir_key())));
+    let args: Vec<String> = std::env::args().collect();
     unsafe {
         let handle = CreateMutexW(None, true, PCWSTR(name.as_ptr())).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Some(handle);
+        }
+        if !wants_takeover(&args) {
             let _ = CloseHandle(handle);
             return None;
         }
-        Some(handle)
+        // 提权实例是旧实例自己拉起来的：等它退出、交出互斥量再接手，拿到之前什么都不做
+        let waited = WaitForSingleObject(handle, TAKEOVER_TIMEOUT_MS);
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            return Some(handle);
+        }
+        eprintln!("strokeflow: 等旧实例退出超时（{TAKEOVER_TIMEOUT_MS} ms），本次启动退出");
+        let _ = CloseHandle(handle);
+        None
     }
+}
+
+/// 命令行里有没有「顶替正在运行的实例」的开关。普通重复启动不带它，照旧直接退出。
+fn wants_takeover(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == elevate::TAKEOVER_ARG)
 }
 
 /// 配置目录的规范化写法：%APPDATA% 的小写形式；取不到时所有实例共用一个名字。
@@ -86,6 +106,14 @@ mod tests {
         assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn only_the_takeover_flag_lets_a_second_instance_wait_for_the_mutex() {
+        let args: Vec<String> = ["strokeflow-win.exe", "--takeover"].iter().map(|arg| arg.to_string()).collect();
+        assert!(wants_takeover(&args));
+        assert!(!wants_takeover(&["strokeflow-win.exe".to_string()]));
+        assert!(!wants_takeover(&["strokeflow-win.exe".to_string(), "--takeoverx".to_string()]));
     }
 
     #[test]
