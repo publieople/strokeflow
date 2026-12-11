@@ -4,8 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>strokeflow 设置</title>
-  <!-- 窗口先出来、页面还没加载完时也用深色底，不闪白 -->
-  <style>html,body{background:#1b1c20}</style>
+  <!-- 这里别加内联 style 标签：Tauri 会给它注入 nonce，style-src 里一旦出现 nonce，CSP 的 'unsafe-inline' 就失效，所有 style= 属性都会被拦掉（底色由窗口 backgroundColor 和 style.css 负责） -->
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
