@@ -3,6 +3,10 @@
 use crate::action::Action;
 use crate::direction::Direction;
 use crate::recognizer::diff;
+
+/// 一次连续滚动只算一个修饰键事件：两次滚轮事件间隔小于它就只认第一下（WGestures 用 100 毫秒）。
+/// 常驻进程的钩子与设置界面的录制器共用这个值，录出来的规则才和实际识别的一致。
+pub const WHEEL_MODIFIER_INTERVAL_MS: u64 = 100;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
