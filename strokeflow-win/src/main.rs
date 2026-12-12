@@ -5,7 +5,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod autostart;
 mod engine;
 mod executor;
 mod hook;
@@ -16,7 +15,7 @@ mod tray;
 
 use std::sync::mpsc;
 
-use strokeflow_win::{config_file, elevate};
+use strokeflow_win::{autostart, config_file, elevate};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
@@ -28,7 +27,7 @@ fn main() {
     };
     let config = config_file::load_or_create();
     let gestures = config.gestures.len();
-    autostart::sync(config.general.auto_start);
+    autostart::sync(config.general.auto_start, config.general.auto_start_elevated);
     eprintln!(
         "strokeflow: 已启动，{gestures} 条手势；起始移动 {} px，起手超时 {} ms，停留超时 {} ms",
         config.recognizer.initial_move_px, config.recognizer.initial_stay_timeout_ms, config.recognizer.stay_timeout_ms

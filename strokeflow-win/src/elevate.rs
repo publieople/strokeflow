@@ -6,9 +6,12 @@ use std::mem::size_of;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+    TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -73,6 +76,29 @@ pub fn is_elevated(process: HANDLE) -> Option<bool> {
     }
 }
 
+/// 当前账户是不是管理员，提没提权都算；标准用户返回 false。
+pub fn is_admin_account() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut kind = TOKEN_ELEVATION_TYPE::default();
+        let mut returned = 0u32;
+        let queried = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut kind as *mut TOKEN_ELEVATION_TYPE as *mut c_void),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        // Default 既是标准用户，也是关掉 UAC 的管理员；后者自己已经提权，按令牌再确认一次
+        queried && (kind != TokenElevationTypeDefault || is_elevated(GetCurrentProcess()) == Some(true))
+    }
+}
+
 /// 用 runas 重新拉起自己（会弹 UAC）；用户取消或启动失败时返回 false，当前实例照常运行。
 pub fn relaunch_as_admin() -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -111,7 +137,6 @@ fn fnv1a(text: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Threading::GetCurrentProcess;
 
     #[test]
     fn the_request_event_is_named_after_the_config_directory() {

@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 use gesture_core::config::Config;
 
 use crate::overlay::DrawCmd;
-use crate::{autostart, engine, hook, tray};
+use crate::{engine, hook, tray};
+use strokeflow_win::autostart;
 
 /// 多久看一次配置文件。
 const POLL: Duration = Duration::from_millis(300);
@@ -79,7 +80,7 @@ fn apply(shared: &engine::Shared, draw: &Sender<DrawCmd>, config: Config) {
     *shared.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(config.clone());
     let _ = draw.send(DrawCmd::Display(config.display.clone()));
     tray::set_hotkey(config.general.pause_resume_hotkey.clone());
-    autostart::sync(config.general.auto_start);
+    autostart::sync(config.general.auto_start, config.general.auto_start_elevated);
     eprintln!("strokeflow: 配置已热重载，{gestures} 条手势");
 }
 

@@ -282,6 +282,11 @@ impl DisplayConfig {
     }
 }
 
+/// 关闭的开关不写进配置文件：旧配置读进来是关，保存时也不多一行。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// 通用选项：暂停/继续快捷键与开机自动运行。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -290,6 +295,9 @@ pub struct GeneralConfig {
     pub pause_resume_hotkey: Vec<String>,
     /// 开机自动运行
     pub auto_start: bool,
+    /// 开机自启时以管理员身份运行（改用计划任务，登录时不弹 UAC）；只在开机自动运行打开时有意义。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_start_elevated: bool,
     /// 整体禁用手势的应用：可执行文件名，忽略大小写；空表示不启用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_apps: Vec<String>,
@@ -300,6 +308,7 @@ impl Default for GeneralConfig {
         Self {
             pause_resume_hotkey: vec!["ctrl".into(), "shift".into(), "alt".into(), "w".into()],
             auto_start: false,
+            auto_start_elevated: false,
             disabled_apps: Vec::new(),
         }
     }
@@ -1313,6 +1322,21 @@ action = { type = "keys", sequence = ["ctrl", "t"] }
     }
 
     #[test]
+    fn the_elevated_autostart_defaults_to_off_and_old_configs_keep_working() {
+        assert!(!GeneralConfig::default().auto_start_elevated);
+        // 旧配置里没有这个字段：照常读成关闭，往返也不多写一行
+        let old = Config::from_toml("[general]\nauto_start = true\n").unwrap();
+        assert!(!old.general.auto_start_elevated);
+        assert!(!old.to_toml().contains("auto_start_elevated"), "{}", old.to_toml());
+        // 打开后写得出来、读得回去
+        let mut on = old.clone();
+        on.general.auto_start_elevated = true;
+        let text = on.to_toml();
+        assert!(text.contains("auto_start_elevated = true"), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), on);
+    }
+
+    #[test]
     fn a_config_without_the_new_sections_still_parses() {
         // 现有 219 条配置不带新字段：必须能解析，缺的用默认值补
         let config = Config::from_toml("[[gestures]]\nstroke = [\"N\"]\naction = { type = \"window\", op = \"maximize\" }").unwrap();
@@ -1432,6 +1456,7 @@ action = { type = "window", op = "close" }
             "fade_out",
             "pause_resume_hotkey",
             "auto_start",
+            "auto_start_elevated",
             "stroke",
             "modifiers",
             "trigger",

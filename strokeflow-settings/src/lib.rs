@@ -14,7 +14,7 @@ use gesture_core::config::{matchers_overlap, modifier_mask, AppRule, Config, Ges
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 use serde::Serialize;
-use strokeflow_win::{config_file, keys, window_info};
+use strokeflow_win::{autostart, config_file, keys, window_info};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -256,8 +256,45 @@ fn is_modifier(name: &str) -> bool {
     keys::virtual_key(name).is_some_and(|code| [VK_CONTROL.0, VK_MENU.0, VK_SHIFT.0, VK_LWIN.0].contains(&code))
 }
 
-pub fn save(config: &Config) -> Result<(), Issue> {
-    save_to(&config_path().map_err(Issue::general)?, config)
+pub fn save(config: Config) -> Result<(Config, Option<String>), Issue> {
+    validate(&config)?;
+    let mut config = config;
+    let note = apply_autostart(&mut config);
+    save_to(&config_path().map_err(Issue::general)?, &config)?;
+    Ok((config, note))
+}
+
+/// 保存前把开机自启对齐到配置：提权自启要建或删计划任务，需要一次管理员授权。
+/// 失败或取消时保持原样（把这一项改回系统里实际的样子），返回要告诉用户的原因。
+pub fn apply_autostart(config: &mut Config) -> Option<String> {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name(RESIDENT_EXE),
+        Err(error) => return Some(format!("取不到本程序路径（{error}），开机自启方式没有变更")),
+    };
+    let want = config.general.auto_start && config.general.auto_start_elevated;
+    let have = autostart::installed(&exe);
+    let outcome = if want == have {
+        Ok(())
+    } else if want {
+        if strokeflow_win::elevate::is_admin_account() {
+            autostart::create_task(&exe)
+        } else {
+            Err("当前账户没有管理员身份，无法开启自动管理员运行".to_string())
+        }
+    } else {
+        autostart::remove_task(&exe)
+    };
+    match outcome {
+        Ok(()) => {
+            // 两种自启只留一种：注册表启动项按「开机自动运行且不提权」对齐
+            autostart::sync_run_entry(config.general.auto_start && !config.general.auto_start_elevated, &exe);
+            None
+        }
+        Err(reason) => {
+            config.general.auto_start_elevated = have;
+            Some(format!("{reason}；开机自启方式保持原样"))
+        }
+    }
 }
 
 /// 校验、备份、写盘；任何一步不过都不动原文件。

@@ -31,9 +31,18 @@ fn load_config() -> Result<Loaded, String> {
     Ok(Loaded { backup: settings::backup_path(&path).display().to_string(), path: path.display().to_string(), config })
 }
 
+#[derive(Serialize)]
+struct Saved {
+    /// 实际写进配置文件的配置：开机自启没能按配置改掉时，这一项会被改回原样。
+    config: Config,
+    /// 开机自启没能按配置改掉时的说明；改成了就没有。
+    note: Option<String>,
+}
+
 #[tauri::command]
-fn save_config(config: Config) -> Result<(), Issue> {
-    settings::save(&config)
+fn save_config(config: Config) -> Result<Saved, Issue> {
+    let (config, note) = settings::save(config)?;
+    Ok(Saved { config, note })
 }
 
 #[tauri::command]

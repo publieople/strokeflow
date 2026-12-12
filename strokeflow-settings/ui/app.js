@@ -66,6 +66,7 @@ const OPTION_GROUPS = [
     title: '通用', icon: 'general', desc: '开机启动，以及暂停手势的快捷键。',
     rows: [
       { path: 'general.auto_start', type: 'switch', title: '开机自动运行', desc: '登录 Windows 后自动启动 strokeflow。' },
+      { path: 'general.auto_start_elevated', type: 'switch', title: '开机自启时以管理员身份运行', desc: () => (S.config.general.auto_start ? '登录 Windows 后以管理员身份启动 strokeflow，不弹 UAC；手动启动仍是普通权限。保存时需要一次管理员授权。' : '先打开上面的「开机自动运行」才有意义。'), disabled: () => !S.config.general.auto_start },
       { type: 'hotkey', title: '暂停/继续快捷键', desc: '按下后暂停或继续识别手势；不设就清空。' },
       { type: 'restore', title: '恢复默认手势', desc: '用出厂默认手势库覆盖当前全部手势；选项、参数与显示设置不动。' },
       { type: 'elevate', title: () => (S.elevation.state === 'elevated' ? '已以管理员身份运行' : '以管理员身份运行'), desc: () => elevateDesc() },
@@ -487,7 +488,7 @@ function optionControl(row) {
   const value = row.path ? read(row.path) : null;
   switch (row.type) {
     case 'switch':
-      return `<button class="switch ${value ? 'on' : ''}" role="switch" aria-checked="${!!value}" aria-label="${row.title}" data-act="switch" data-path="${row.path}"></button>`;
+      return `<button class="switch ${value ? 'on' : ''}" role="switch" aria-checked="${!!value}" aria-label="${row.title}" data-act="switch" data-path="${row.path}" ${row.disabled?.() ? 'disabled' : ''}></button>`;
     case 'number':
       return `<input class="num" type="number" step="${row.step}" min="${row.min}" required value="${value}" data-path="${row.path}" data-kind="number" aria-label="${row.title}">`;
     case 'seg':
@@ -1370,15 +1371,19 @@ async function save() {
     return;
   }
   try {
-    await invoke('save_config', { config: S.config });
+    const saved = await invoke('save_config', { config: S.config });
+    // 后端可能把开机自启那一项改回了原样：以它写进文件的为准
+    S.config = normalize(saved.config);
     S.saved = JSON.stringify(S.config);
     snapshot();
     S.issue = null;
     S.justSaved = true;
-    setStatus('已保存，配置已生效', 'ok');
+    setStatus(saved.note || '已保存，配置已生效', saved.note ? 'warn' : 'ok');
     if (S.page === 'gestures') {
       refreshDirty();
       renderEditor();
+    } else if (saved.note) {
+      renderPage();
     }
   } catch (error) {
     const issue = typeof error === 'string' ? { message: error, rule: null } : error;
@@ -1600,6 +1605,7 @@ function onListKey(event) {
 function normalize(config) {
   // 名单为空时后端不会序列化这个字段，界面上要当成空数组用
   config.general.disabled_apps ??= [];
+  config.general.auto_start_elevated ??= false;
   config.scenes ??= [];
   // 场景开着的时候后端不写 enabled 这一项，界面上要当成开着
   for (const scene of config.scenes) {
