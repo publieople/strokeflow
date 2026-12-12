@@ -102,6 +102,8 @@ const S = {
   config: null, saved: '', keys: [], info: null, labels: {}, elevation: { state: 'unavailable', detail: '' }, elevating: false,
   page: 'options', selected: -1, search: '', trigger: 'all',
   recording: false, recordingGesture: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
+  // 录制会话：正在录的规则、录制前的样子、已经画了几笔、上一笔自动生成的助记符
+  recordDraft: null, recordConflict: '',
   // 以下都是会话内的视图状态，不落盘、不进配置
   collapsed: null, sort: 'config', visible: [], renaming: -1,
   base: new Map(), touchedAt: new Map(), clock: 0,
@@ -244,6 +246,10 @@ function refreshDirty() {
 function select(index, smooth = false) {
   const box = $('#g-rows');
   if (!box || index === S.selected) return;
+  if (S.recordingGesture) {
+    setStatus('正在录制手势：先保存或取消，再换规则', 'warn');
+    return;
+  }
   box.querySelector('.g-row.sel')?.classList.remove('sel');
   S.selected = index;
   S.issue = null;
@@ -782,16 +788,18 @@ function renderEditor(animate = false) {
       <button class="switch ${rule.enabled ? 'on' : ''}" role="switch" aria-checked="${rule.enabled}" aria-label="启用这条手势" data-act="enable" data-index="${S.selected}"></button>
     </div>
     ${S.issue && S.issue.rule === S.selected ? `<div class="ed-error">${esc(S.issue.message)}</div>` : ''}
+    ${S.recordConflict ? `<div class="ed-error">${esc(S.recordConflict)}</div>` : ''}
     <div class="ed-block">
       <div class="ed-label">方向序列</div>
       <div class="pad-wrap"><canvas id="pad"></canvas><div class="pad-result" id="pad-result">${glyph(rule.stroke, 44)}<span>${esc(strokeText(rule.stroke))}</span></div></div>
       <div class="ed-hint">${S.recordingGesture
-        ? '录制中：按住要用的鼠标键（右键、中键或侧键）划出方向；按住的 Ctrl / Alt / Shift / Win，以及过程中的滚轮和其它鼠标键会一并录下。松开结束，Esc 取消。'
+        ? '录制中：按住要用的鼠标键（右键、中键或侧键）划出方向；按住的 Ctrl / Alt / Shift / Win，以及过程中的滚轮和其它鼠标键会一并录下。松开后可以再画，以最后一笔为准；点「保存」结束，Esc 或「取消录制」作废。'
         : rule.stroke.length
           ? '在虚线框里按住鼠标左键划动，松手后用划出来的方向替换当前序列；也可以点「录制手势」用真实的鼠标键画一遍。'
           : '还没有方向：在虚线框里按住鼠标左键划动录入，或点「录制手势」用真实的鼠标键画一遍。空方向又没有修饰键的规则会在原地点击时就触发，保存时会被拦下。'}</div>
       <div class="ed-actions">
         <button class="btn sm" data-act="record" ${S.recordingGesture ? 'disabled' : ''}>${S.recordingGesture ? '录制中…' : '录制手势'}</button>
+        ${S.recordingGesture ? '<button class="btn sm" data-act="record-cancel">取消录制</button>' : ''}
         <button class="btn sm" data-act="stroke-pop" ${rule.stroke.length ? '' : 'disabled'}>删掉最后一段</button>
         <button class="btn sm" data-act="stroke-clear" ${rule.stroke.length ? '' : 'disabled'}>清空</button>
       </div>
@@ -1013,35 +1021,102 @@ function addRule() {
   row?.classList.add('new');
   row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   // 新增即录制：按住要用的鼠标键画一遍，录完再选动作
-  recordGesture();
+  startRecord({ created: true });
 }
 
-// 录制：后端装钩子收真实的鼠标键、滚轮与修饰键，录完回填起手键、方向与修饰键
-async function recordGesture() {
+// 录制：后端装钩子收真实的鼠标键、滚轮与修饰键；会话一直开着，每画完一笔回填一次
+function startRecord({ created = false } = {}) {
   const rule = current();
   if (!rule || S.recordingGesture) return;
+  S.recordDraft = { rule, created, snapshot: JSON.stringify(rule), mnemonic: '', strokes: 0 };
+  S.recordConflict = '';
   S.recordingGesture = true;
   renderEditor();
-  setStatus('录制中：按住要用的鼠标键划出方向，松开结束；Esc 取消', 'warn');
+  setStatus('录制中：按住要用的鼠标键划出方向，可以反复画，以最后一笔为准；点「保存」结束，Esc 取消', 'warn');
+  invoke('start_record', { recognizer: S.config.recognizer, display: S.config.display }).catch((error) => {
+    endRecord(false, '无法开始录制：' + String(error));
+  });
+}
+
+// 录到的一笔：回填起手键、方向与修饰键；名称为空或还是上一笔自动生成的助记符时跟着更新
+function onStroke(payload) {
+  const draft = S.recordDraft;
+  if (!S.recordingGesture || !draft || current() !== draft.rule) return;
+  if (!payload?.recorded) {
+    if (payload?.note) setStatus(payload.note + '。可以继续画', 'warn');
+    return;
+  }
+  const recorded = payload.recorded;
+  const rule = draft.rule;
+  const mnemonic = mnemonicOf(recorded);
+  if (!rule.name || rule.name === draft.mnemonic) rule.name = mnemonic;
+  draft.mnemonic = mnemonic;
+  draft.strokes += 1;
+  rule.trigger = recorded.trigger;
+  rule.stroke = recorded.stroke;
+  rule.modifiers = recorded.modifiers;
+  // 录到鼠标类修饰键就让它在修饰键上执行，否则要松手才执行，和画的时候不一样
+  rule.execute_on_modifier = recorded.modifiers.some((name) => MOUSE_MODS.some(([value]) => value === name));
+  touch(rule);
+  changed();
+  refreshRow(S.selected);
+  S.recordConflict = conflictOf(rule);
+  renderEditor();
+  setStatus('已录入「' + mnemonic + '」，可以继续画；点「保存」结束，Esc 取消', 'ok');
+}
+
+// 一笔的助记符：方向、修饰键与起手键
+const mnemonicOf = (recorded) => {
+  const parts = [recorded.stroke.length ? recorded.stroke.map((dir) => ARROW[dir]).join(' ') : '不移动'];
+  const mods = recorded.modifiers.map((name) => MOD_SHORT[name] ?? name);
+  if (mods.length) parts.push(mods.join(' + '));
+  parts.push(TRIGGERS.find(([value]) => value === recorded.trigger)?.[1] ?? recorded.trigger);
+  return parts.join(' ');
+};
+
+// 与已有规则完全相同（起手键、修饰键、方向、作用范围）：提前提示，保存时后端照样拦下
+function conflictOf(rule) {
+  const key = (other) => [other.trigger, [...other.modifiers].sort().join(','), other.stroke.join(','), groupKey(other)].join('|');
+  const mine = key(rule);
+  const index = S.config.gestures.findIndex((other) => other !== rule && other.enabled && key(other) === mine);
+  return index < 0 ? '' : `与第 ${index + 1} 条规则完全相同（起手键、修饰键、方向、作用范围都一致），保存时会被拦下：先改掉其中一条`;
+}
+
+// 结束录制：accept 为真时保留最后一笔（点保存），否则回到录制前的样子
+async function endRecord(accept, message) {
+  if (!S.recordingGesture) return;
+  S.recordingGesture = false;
+  const draft = S.recordDraft;
+  S.recordDraft = null;
+  S.recordConflict = '';
   try {
-    const recorded = await invoke('record_gesture', { recognizer: S.config.recognizer });
-    // 录制期间换了选中项：录到的不要写到别的规则上
-    if (current() !== rule) return;
-    rule.trigger = recorded.trigger;
-    rule.stroke = recorded.stroke;
-    rule.modifiers = recorded.modifiers;
-    // 录到鼠标类修饰键就让它在修饰键上执行，否则要松手才执行，和画的时候不一样
-    rule.execute_on_modifier = recorded.modifiers.some((name) => MOUSE_MODS.some(([value]) => value === name));
-    touch(rule);
-    changed();
-    refreshRow(S.selected);
-    setStatus('已录入手势，选好动作后保存', 'ok');
+    await invoke('stop_record');
   } catch (error) {
-    setStatus(String(error), 'err');
-  } finally {
-    S.recordingGesture = false;
+    // 后端那边已经结束了，不用再管
+  }
+  if (!accept && draft) {
+    const index = S.config.gestures.indexOf(draft.rule);
+    if (draft.created) {
+      // 新增手势带出来的规则：录制前它不存在，删掉
+      if (index >= 0) S.config.gestures.splice(index, 1);
+      S.selected = -1;
+    } else if (index >= 0) {
+      // 已有规则：恢复成录制前的样子
+      const before = JSON.parse(draft.snapshot);
+      for (const key of Object.keys(draft.rule)) if (!(key in before)) delete draft.rule[key];
+      Object.assign(draft.rule, before);
+    }
+    S.issue = null;
+    changed();
+    renderAll();
+  } else {
     renderEditor();
   }
+  setStatus(message ?? (accept ? '录制已结束' : '已取消录制'), accept ? 'ok' : '');
+}
+
+function cancelRecord() {
+  endRecord(false);
 }
 
 function confirmDelete(index) {
@@ -1167,6 +1242,11 @@ function sceneClick(act, el) {
 
 function gesturesClick(el) {
   const act = el.dataset.act;
+  // 录制期间不换规则、不增删：先保存或取消
+  if (S.recordingGesture && ['add', 'copy', 'delete'].includes(act)) {
+    setStatus('正在录制手势：先保存或取消，再改列表', 'warn');
+    return;
+  }
   if (act.startsWith('scene-') || act.startsWith('match-')) {
     sceneClick(act, el);
     return;
@@ -1227,7 +1307,10 @@ function gesturesClick(el) {
       confirmDelete(index);
       break;
     case 'record':
-      recordGesture();
+      startRecord();
+      break;
+    case 'record-cancel':
+      cancelRecord();
       break;
     case 'stroke-pop':
       rule.stroke.pop();
@@ -1403,8 +1486,12 @@ function renderAbout(page) {
 async function save() {
   if (!S.config) return;
   if (S.recordingGesture) {
-    setStatus('正在录制手势，录完再保存', 'warn');
-    return;
+    if (!S.recordDraft || S.recordDraft.strokes === 0) {
+      setStatus('还没有录到手势：先画一笔，或按 Esc 取消录制', 'warn');
+      return;
+    }
+    // 点保存就是结束录制：最后一笔已经回填在规则里
+    await endRecord(true);
   }
   if ($('#page :invalid')) {
     setStatus('有没填完或填错的项，先改好再保存', 'err');
@@ -1439,6 +1526,10 @@ async function save() {
 }
 
 function revert() {
+  if (S.recordingGesture) {
+    setStatus('正在录制手势：先保存或取消，再放弃更改', 'warn');
+    return;
+  }
   S.config = JSON.parse(S.saved);
   snapshot();
   S.touchedAt = new Map();
@@ -1598,7 +1689,7 @@ function onKey(event) {
   } else if (S.recording) {
     recordHotkey(event);
   } else if (S.recordingGesture && event.key === 'Escape') {
-    invoke('cancel_record');
+    cancelRecord();
   } else if (S.page === 'gestures' && event.ctrlKey && event.key.toLowerCase() === 'f') {
     event.preventDefault();
     const input = $('#g-search');
@@ -1616,6 +1707,10 @@ function onKey(event) {
 
 // 换页：整页重建后做一次入场过渡，不做退场动画
 function showPage(page) {
+  if (S.recordingGesture) {
+    setStatus('正在录制手势：先保存或取消，再换页', 'warn');
+    return;
+  }
   S.page = page;
   S.recording = false;
   renderAll();
@@ -1679,6 +1774,8 @@ async function boot() {
     S.info = info;
     S.elevation = elevation?.state ? elevation : { state: 'unavailable', detail: String(elevation) };
     $('#keynames').innerHTML = keys.map((name) => `<option value="${esc(name)}"></option>`).join('');
+    // 录制会话常开：每画完一笔，后端发一条事件过来回填
+    await window.__TAURI__.event.listen('record-stroke', (event) => onStroke(event.payload));
     renderAll();
   } catch (error) {
     document.body.innerHTML = `<div class="fatal">${icon('info', 22)}<div><b>读不到配置</b><p>${esc(String(error))}</p></div></div>`;

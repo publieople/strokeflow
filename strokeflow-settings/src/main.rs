@@ -2,11 +2,11 @@
 
 //! 设置界面入口：把前端的调用转给 strokeflow_settings，自身只负责窗口。
 
-use gesture_core::config::{AppRule, Config, RecognizerConfig};
+use gesture_core::config::{AppRule, Config, DisplayConfig, RecognizerConfig};
 use gesture_core::direction::Direction;
 use serde::Serialize;
 use strokeflow_settings::{self as settings, record, Issue, Page, Pick};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[derive(Serialize)]
 struct Loaded {
@@ -73,16 +73,19 @@ fn pick_window() -> Result<Pick, String> {
     settings::pick_window()
 }
 
-/// 录制一次手势：按住要用的鼠标键画，松开结束；期间常驻进程暂停识别，录完恢复。
-#[tauri::command(async)]
-fn record_gesture(recognizer: RecognizerConfig) -> Result<record::Recorded, String> {
-    record::record(&recognizer)
+/// 开始录制：会话一直开着，松手不结束，可以反复画；每画完一笔发一条 record-stroke 事件。
+/// 期间常驻进程暂停识别，结束录制时恢复。
+#[tauri::command]
+fn start_record(recognizer: RecognizerConfig, display: DisplayConfig, app: tauri::AppHandle) -> Result<(), String> {
+    record::start(&recognizer, &display, move |stroke| {
+        let _ = app.emit("record-stroke", &stroke);
+    })
 }
 
-/// Esc：正在进行的录制作废。
+/// 保存、取消或关窗：结束录制，常驻进程随即恢复识别。
 #[tauri::command]
-fn cancel_record() {
-    record::cancel();
+fn stop_record() {
+    record::stop();
 }
 
 #[tauri::command]
@@ -152,8 +155,8 @@ fn main() {
             elevation_state,
             elevate_strokeflow,
             recognize_stroke,
-            record_gesture,
-            cancel_record,
+            start_record,
+            stop_record,
             pick_window,
             key_names,
             app_info,
@@ -163,6 +166,12 @@ fn main() {
             app_label,
             browse_exe
         ])
+        // 关掉设置窗口也结束录制：租约一放，常驻进程就恢复识别
+        .on_window_event(|_window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                record::stop();
+            }
+        })
         .setup(move |app| {
             let window = app.get_webview_window("main").expect("找不到主窗口");
             // 托盘菜单再点一次：把窗口叫到前面并切到对应页面
