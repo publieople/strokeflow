@@ -791,12 +791,12 @@ function renderEditor(animate = false) {
     ${S.recordConflict ? `<div class="ed-error">${esc(S.recordConflict)}</div>` : ''}
     <div class="ed-block">
       <div class="ed-label">方向序列</div>
-      <div class="pad-wrap"><canvas id="pad"></canvas><div class="pad-result" id="pad-result">${glyph(rule.stroke, 44)}<span>${esc(strokeText(rule.stroke))}</span></div></div>
+      <div class="pad-result">${glyph(rule.stroke, 44)}<span>${esc(strokeText(rule.stroke))}</span></div>
       <div class="ed-hint">${S.recordingGesture
         ? '录制中：按住要用的鼠标键（右键、中键或侧键）划出方向；按住的 Ctrl / Alt / Shift / Win，以及过程中的滚轮和其它鼠标键会一并录下。松开后可以再画，以最后一笔为准；点「保存」结束，Esc 或「取消录制」作废。'
         : rule.stroke.length
-          ? '在虚线框里按住鼠标左键划动，松手后用划出来的方向替换当前序列；也可以点「录制手势」用真实的鼠标键画一遍。'
-          : '还没有方向：在虚线框里按住鼠标左键划动录入，或点「录制手势」用真实的鼠标键画一遍。空方向又没有修饰键的规则会在原地点击时就触发，保存时会被拦下。'}</div>
+          ? '点「录制手势」后按住要用的鼠标键画一遍，松开就用划出来的方向替换当前序列。'
+          : '还没有方向：点「录制手势」后按住要用的鼠标键画一遍。空方向又没有修饰键的规则会在原地点击时就触发，保存时会被拦下。'}</div>
       <div class="ed-actions">
         <button class="btn sm" data-act="record" ${S.recordingGesture ? 'disabled' : ''}>${S.recordingGesture ? '录制中…' : '录制手势'}</button>
         ${S.recordingGesture ? '<button class="btn sm" data-act="record-cancel">取消录制</button>' : ''}
@@ -834,8 +834,6 @@ function renderEditor(animate = false) {
       <button class="btn danger sm" data-act="delete" data-index="${S.selected}">${icon('trash', 14)}删除这条手势</button>
     </div>`;
   if (animate) enter(box, 'fade');
-  drawPad();
-  bindPad();
 }
 
 // 作用范围：选一个场景，再给场景加匹配；命中任意一条匹配就生效
@@ -900,109 +898,6 @@ function actionFields(rule) {
     default:
       return '<div class="ed-hint">命中后按住 Alt 并按一下 Tab，手势结束时才松开 Alt。</div>';
   }
-}
-
-function drawPad(points = []) {
-  const canvas = $('#pad');
-  if (!canvas) return;
-  const ratio = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
-  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
-    canvas.width = Math.round(width * ratio);
-    canvas.height = Math.round(height * ratio);
-  }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = 'rgba(255,255,255,0.07)';
-  for (let x = 16; x < width; x += 16) {
-    for (let y = 16; y < height; y += 16) ctx.fillRect(x, y, 1, 1);
-  }
-  if (points.length < 2) return;
-  ctx.strokeStyle = '#909bd7';
-  ctx.lineWidth = 3;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
-  ctx.moveTo(points[0][0], points[0][1]);
-  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
-  ctx.stroke();
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath();
-  ctx.arc(points[0][0], points[0][1], 3.5, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function bindPad() {
-  const canvas = $('#pad');
-  if (!canvas) return;
-  let points = [];
-  let drawing = false;
-  let lastAsk = 0;
-  let busy = false;
-  let again = null;
-  const ask = async (commit) => {
-    if (!points.length) return;
-    if (busy) {
-      again = commit;
-      return;
-    }
-    busy = true;
-    try {
-      // 面板比屏幕小得多，分段距离按配置值封顶到 24 像素，划得动
-      const segment = Math.min(Math.max(S.config.recognizer.min_segment_px || 24, 4), 24);
-      const dirs = await invoke('recognize_stroke', { points, minSegmentPx: segment, allowDiagonal: S.config.recognizer.allow_diagonal });
-      const result = $('#pad-result');
-      if (commit && !drawing) {
-        if (dirs.length) {
-          const rule = current();
-          rule.stroke = dirs;
-          touch(rule);
-          changed();
-          refreshRow(S.selected);
-          renderEditor();
-          return;
-        }
-        if (result) result.innerHTML = '<span class="warn">没划出方向，保持原样</span>';
-      } else if (result) {
-        result.innerHTML = dirs.length ? `${glyph(dirs, 44)}<span>${esc(strokeText(dirs))}</span>` : '<span class="dim">继续划…</span>';
-      }
-    } catch (error) {
-      setStatus(String(error), 'err');
-    } finally {
-      busy = false;
-      if (again !== null) {
-        const pending = again;
-        again = null;
-        ask(pending);
-      }
-    }
-  };
-  canvas.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) return;
-    drawing = true;
-    points = [[event.offsetX, event.offsetY]];
-    canvas.setPointerCapture(event.pointerId);
-    drawPad(points);
-  });
-  canvas.addEventListener('pointermove', (event) => {
-    if (!drawing) return;
-    points.push([event.offsetX, event.offsetY]);
-    drawPad(points);
-    const now = performance.now();
-    if (now - lastAsk > 90) {
-      lastAsk = now;
-      ask(false);
-    }
-  });
-  canvas.addEventListener('pointerup', () => {
-    if (!drawing) return;
-    drawing = false;
-    ask(true);
-  });
-  canvas.addEventListener('pointercancel', () => { drawing = false; });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 }
 
 function addRule() {
@@ -1840,7 +1735,7 @@ $('#titlebar').addEventListener('click', (event) => {
   else appWindow.toggleMaximize().then(syncMaximized);
 });
 window.addEventListener('keydown', onKey);
-window.addEventListener('resize', () => { drawPad(); syncMaximized(); });
+window.addEventListener('resize', syncMaximized);
 // 界面自己出了错也要让用户看见，不然只会看到一片空白
 window.addEventListener('error', (event) => setStatus('界面出错：' + event.message, 'err'));
 
