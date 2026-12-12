@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gesture_core::config::{app_disabled, modifier_mask, Config, Modifier, TriggerKey};
+use gesture_core::config::{app_disabled, modifier_mask, Config, Modifier, TriggerKey, WHEEL_MODIFIER_INTERVAL_MS};
 use gesture_core::recognizer::Point;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -35,8 +35,8 @@ use strokeflow_win::{keys, window_info};
 /// 实测注入事件的 dwExtraInfo 到钩子里只剩低 32 位，所以标记取 32 位值、也只比低 32 位。
 pub const REPLAY_MARK: u32 = 0x5354_4F4B;
 
-/// 一次连续滚动只算一个修饰键事件（WGestures 用 100 ms）；事件本身照吞不误。
-const WHEEL_MODIFIER_INTERVAL: Duration = Duration::from_millis(100);
+/// 一次连续滚动只算一个修饰键事件；间隔与录制器共用同一个值，免得两边漂移。事件本身照吞不误。
+const WHEEL_MODIFIER_INTERVAL: Duration = Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS);
 /// 手势结束后这段时间内的滚轮仍然吞掉，免得被目标窗口解释成别的功能（WGestures 用 300 ms）。
 const WHEEL_AFTER_MODIFIER: Duration = Duration::from_millis(300);
 

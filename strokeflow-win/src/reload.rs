@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use gesture_core::config::Config;
 
-use crate::overlay::DrawCmd;
+use strokeflow_win::overlay::DrawCmd;
 use crate::{engine, hook, tray};
 use strokeflow_win::autostart;
 

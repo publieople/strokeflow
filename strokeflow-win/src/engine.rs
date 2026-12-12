@@ -10,7 +10,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::executor;
 use crate::hook::{self, InputEvent};
-use crate::overlay::DrawCmd;
+use strokeflow_win::overlay::DrawCmd;
 use crate::session::{ModifierOutcome, Outcome, Session};
 use strokeflow_win::window_info;
 

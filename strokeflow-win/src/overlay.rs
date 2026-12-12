@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, PeekMessageW, RegisterClassExW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
@@ -42,13 +43,32 @@ pub enum DrawCmd {
     Display(DisplayConfig),
 }
 
-/// 轨迹线半宽与抗锯齿带宽（像素）。
-const RADIUS: f64 = 3.0;
+/// 抗锯齿带宽（像素）：与 GDI+ 的抗锯齿一样，边缘只有 1 像素的过渡，不做羽化。
 const ANTIALIAS: f64 = 1.0;
-/// 包围盒外扩，给线宽和抗锯齿留边。
-const PADDING: i32 = 6;
+/// 白边笔比彩色笔宽 4 像素，每边多出的半宽。
+const BORDER_EXTRA: f64 = 2.0;
 /// 重新分配位图时多留的余量，减少重建次数。
 const SLACK: i32 = 128;
+
+/// 线宽系数：WGestures 的笔宽是 2 × DPI 系数。
+fn dpi_scale() -> f64 {
+    unsafe { GetDpiForSystem() as f64 / 96.0 }
+}
+
+/// 彩色线芯的半宽（像素）：笔宽 2 × DPI 系数的一半。
+fn core_radius() -> f64 {
+    dpi_scale()
+}
+
+/// 白边的半宽（像素）：白边笔比彩色笔宽 4 像素。
+fn border_radius() -> f64 {
+    core_radius() + BORDER_EXTRA
+}
+
+/// 包围盒外扩，给白边和抗锯齿留边。
+fn padding() -> i32 {
+    (border_radius() + ANTIALIAS).ceil() as i32 + 1
+}
 
 /// 手势名提示：字号、底框与留白。
 const HINT_WIDTH: i32 = 640;
@@ -224,7 +244,8 @@ fn bounds(trail: &[(i32, i32)]) -> (i32, i32, i32, i32) {
         right = right.max(x);
         bottom = bottom.max(y);
     }
-    (left - PADDING, top - PADDING, right + PADDING, bottom + PADDING)
+    let padding = padding();
+    (left - padding, top - padding, right + padding, bottom + padding)
 }
 
 unsafe fn create_window() -> HWND {
@@ -278,6 +299,11 @@ struct Layer {
     width: i32,
     height: i32,
     color: Rgba,
+    core_radius: f64,
+    border_radius: f64,
+    /// 两层覆盖率：重叠处各自取较大值，不会越叠越实
+    core: Vec<u8>,
+    border: Vec<u8>,
 }
 
 impl Layer {
@@ -286,7 +312,23 @@ impl Layer {
         let height = bottom - top + SLACK;
         let (dc, bitmap, bits) = create_bitmap(width, height);
         let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
-        Self { hwnd, dc, bitmap, previous, bits, left, top, width, height, color }
+        let pixels = (width * height) as usize;
+        Self {
+            hwnd,
+            dc,
+            bitmap,
+            previous,
+            bits,
+            left,
+            top,
+            width,
+            height,
+            color,
+            core_radius: core_radius(),
+            border_radius: border_radius(),
+            core: vec![0; pixels],
+            border: vec![0; pixels],
+        }
     }
 
     fn covers(&self, (left, top, right, bottom): (i32, i32, i32, i32)) -> bool {
@@ -302,9 +344,9 @@ impl Layer {
         }
     }
 
-    /// 画一段带软边的粗线段：按到线段的距离算覆盖率，重叠处取较大 alpha，不会越叠越实。
+    /// 画一段圆头圆角的粗线段：按到线段的距离算覆盖率，彩色线芯盖在一圈实心白边上面。
     unsafe fn draw_segment(&mut self, from: (i32, i32), to: (i32, i32)) {
-        let reach = (RADIUS + ANTIALIAS) as i32 + 1;
+        let reach = (self.border_radius + ANTIALIAS) as i32 + 1;
         let x0 = from.0.min(to.0) - reach;
         let x1 = from.0.max(to.0) + reach;
         let y0 = from.1.min(to.1) - reach;
@@ -312,14 +354,23 @@ impl Layer {
         for y in y0.max(self.top)..=y1.min(self.top + self.height - 1) {
             for x in x0.max(self.left)..=x1.min(self.left + self.width - 1) {
                 let distance = distance_to_segment((x as f64 + 0.5, y as f64 + 0.5), from, to);
-                let coverage = ((RADIUS - distance) / ANTIALIAS + 0.5).clamp(0.0, 1.0);
-                if coverage <= 0.0 {
+                let border = coverage(self.border_radius, distance);
+                if border <= 0.0 {
                     continue;
                 }
                 let index = ((y - self.top) * self.width + (x - self.left)) as usize;
-                let pixel = self.bits.add(index);
-                let alpha = ((*pixel >> 24) & 0xff).max((coverage * 255.0) as u32);
-                *pixel = premultiplied(alpha, self.color);
+                let border = (border * 255.0) as u8;
+                let core = (coverage(self.core_radius, distance) * 255.0) as u8;
+                if border > self.border[index] {
+                    self.border[index] = border;
+                }
+                if core > self.core[index] {
+                    self.core[index] = core;
+                }
+                *self.bits.add(index) = over(
+                    premultiplied(self.core[index] as u32, self.color),
+                    white(self.border[index] as u32),
+                );
             }
         }
     }
@@ -572,6 +623,26 @@ unsafe fn present(hwnd: HWND, dc: HDC, at: (i32, i32), size: (i32, i32), alpha: 
     .expect("更新分层窗口失败");
 }
 
+/// 到线芯中心距离为 distance 的像素被半宽 radius 的线覆盖多少；边缘只有 ANTIALIAS 宽的过渡。
+fn coverage(radius: f64, distance: f64) -> f64 {
+    ((radius - distance) / ANTIALIAS + 0.5).clamp(0.0, 1.0)
+}
+
+/// 预乘的纯白像素：白边是不透明的白色。
+fn white(coverage: u32) -> u32 {
+    (coverage << 24) | (coverage << 16) | (coverage << 8) | coverage
+}
+
+/// 上层盖在下层上面（两层都是预乘像素）。
+fn over(upper: u32, lower: u32) -> u32 {
+    let keep = 255 - ((upper >> 24) & 0xff);
+    let blend = |upper: u32, lower: u32| upper + lower * keep / 255;
+    (blend((upper >> 24) & 0xff, (lower >> 24) & 0xff) << 24)
+        | (blend((upper >> 16) & 0xff, (lower >> 16) & 0xff) << 16)
+        | (blend((upper >> 8) & 0xff, (lower >> 8) & 0xff) << 8)
+        | blend(upper & 0xff, lower & 0xff)
+}
+
 /// 预乘 alpha 的 0xAARRGGBB 像素值；颜色自带的透明度也算进去。
 fn premultiplied(coverage: u32, color: Rgba) -> u32 {
     let alpha = coverage * color[3] as u32 / 255;
@@ -618,9 +689,39 @@ mod tests {
     }
 
     #[test]
-    fn the_trail_bounds_leave_room_for_the_line_width() {
+    fn the_trail_bounds_leave_room_for_the_border_and_the_antialiasing() {
         let (left, top, right, bottom) = bounds(&[(10, 20), (30, 40)]);
-        assert_eq!((left, top, right, bottom), (10 - PADDING, 20 - PADDING, 30 + PADDING, 40 + PADDING));
+        let padding = padding();
+        assert_eq!((left, top, right, bottom), (10 - padding, 20 - padding, 30 + padding, 40 + padding));
+        // 外扩量要盖住白边半宽加抗锯齿带宽
+        assert!(padding as f64 >= border_radius() + ANTIALIAS);
+    }
+
+    #[test]
+    fn the_border_is_four_pixels_wider_than_the_coloured_line() {
+        // WGestures：彩色笔宽 2 × DPI 系数，白边笔再宽 4 像素
+        assert_eq!(border_radius() - core_radius(), 2.0);
+        assert_eq!((border_radius() - core_radius()) * 2.0, 4.0);
+    }
+
+    #[test]
+    fn only_one_pixel_of_the_edge_is_soft() {
+        // 线芯中心满覆盖；半宽之外半像素就没有了
+        assert_eq!(coverage(2.0, 1.5), 1.0);
+        assert_eq!(coverage(2.0, 2.0), 0.5);
+        assert_eq!(coverage(2.0, 2.5), 0.0);
+    }
+
+    #[test]
+    fn the_coloured_line_sits_on_a_solid_white_border() {
+        // 白边盖满、线芯没盖到：纯白
+        assert_eq!(over(premultiplied(0, [47, 91, 255, 255]), white(255)), 0xFFFF_FFFF);
+        // 线芯盖满：白边被完全盖住，只剩配置的颜色
+        assert_eq!(over(premultiplied(255, [47, 91, 255, 255]), white(255)), 0xFF2F_5BFF);
+        // 线芯半透明：白边从下面透出来一部分
+        let half = over(premultiplied(128, [47, 91, 255, 255]), white(255));
+        assert_eq!((half >> 24) & 0xff, 255, "不透明度取两层之和，上限 255");
+        assert!((half & 0xff) > 0x5B, "蓝通道比纯线芯更亮：白边透出来了");
     }
 
     #[test]

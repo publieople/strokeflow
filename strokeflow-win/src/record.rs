@@ -26,7 +26,7 @@ fn ack_name() -> Vec<u16> {
 }
 
 /// 设置界面是不是正在录制：租约事件存在且有信号。
-fn recording() -> bool {
+pub fn recording() -> bool {
     unsafe {
         let Ok(handle) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(lease_name().as_ptr())) else {
             return false;

@@ -8,7 +8,6 @@
 mod engine;
 mod executor;
 mod hook;
-mod overlay;
 mod session;
 mod record;
 mod reload;
@@ -16,7 +15,7 @@ mod tray;
 
 use std::sync::mpsc;
 
-use strokeflow_win::{autostart, config_file, elevate};
+use strokeflow_win::{autostart, config_file, elevate, overlay};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
@@ -50,10 +49,7 @@ fn main() {
     hook::print_stats();
 }
 
-/// 供各模块把字符串变成以 NUL 结尾的 UTF-16。
-pub(crate) fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
+pub(crate) use strokeflow_win::wide;
 
 /// 提权实例等旧实例交出互斥量的上限；旧实例退出只要一瞬间，超时多半是它卡住了。
 const TAKEOVER_TIMEOUT_MS: u32 = 15_000;

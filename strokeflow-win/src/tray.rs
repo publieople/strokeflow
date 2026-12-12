@@ -110,9 +110,11 @@ pub fn on_event(event: u32) -> TrayAction {
     }
 }
 
-/// 悬停提示：暂停与否一眼能看出来。
+/// 悬停提示：暂停与否、是不是正在录手势一眼能看出来。
 fn tip_text(paused: bool) -> String {
-    if paused {
+    if crate::record::recording() {
+        "strokeflow（录制中，手势已暂停）".into()
+    } else if paused {
         "strokeflow（已暂停）".into()
     } else {
         "strokeflow".into()
