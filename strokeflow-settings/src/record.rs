@@ -184,7 +184,24 @@ thread_local! {
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
 }
 
-/// 钩子回调只把事件送出去；录制期间一律吞掉：目标窗口收不到，常驻进程即使没暂停也看不到。
+/// 哪些鼠标事件要吞掉：鼠标键按下、抬起与滚轮——目标窗口不弹右键菜单、不滚动，常驻进程即使没暂停也看不到。
+/// 移动必须放行：吞掉 WM_MOUSEMOVE 系统光标就不动，指针永远离不开起点，什么都录不到。
+fn swallows(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
+            | WM_MOUSEWHEEL
+    )
+}
+
+/// 钩子回调只把事件送出去；按键与滚轮吞掉，移动放行。
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code != HC_ACTION as i32 {
         return CallNextHookEx(None, code, wparam, lparam);
@@ -217,7 +234,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         });
     }
-    LRESULT(1)
+    if swallows(wparam.0 as u32) {
+        LRESULT(1)
+    } else {
+        CallNextHookEx(None, code, wparam, lparam)
+    }
 }
 
 /// 装钩子的线程：低层钩子由装它的线程接收，那个线程必须取消息。离开作用域时卸钩子。
@@ -365,6 +386,7 @@ pub fn record(config: &RecognizerConfig) -> Result<Recorded, String> {
 mod tests {
     use super::*;
     use gesture_core::direction::Direction::*;
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEHWHEEL;
 
     fn recorder() -> Recorder {
         Recorder::new(RecognizerConfig { min_segment_px: 24.0, initial_move_px: 4.0, ..Default::default() })
@@ -422,6 +444,30 @@ mod tests {
         let recorded = r.up(Some(TriggerKey::X1), at(500.0, 500.0)).expect("松开起手键就该录完");
         assert_eq!(recorded.trigger, TriggerKey::X1);
         assert_eq!(recorded.modifiers, vec![Modifier::LeftButtonDown]);
+    }
+
+    #[test]
+    fn movement_is_passed_through_so_the_cursor_keeps_moving() {
+        // 吞掉移动事件，系统光标就不动，指针永远离不开起点
+        assert!(!swallows(WM_MOUSEMOVE));
+        assert!(!swallows(WM_MOUSEHWHEEL));
+    }
+
+    #[test]
+    fn buttons_and_the_wheel_are_swallowed() {
+        for message in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+            WM_MBUTTONDOWN,
+            WM_MBUTTONUP,
+            WM_XBUTTONDOWN,
+            WM_XBUTTONUP,
+            WM_MOUSEWHEEL,
+        ] {
+            assert!(swallows(message), "{message:#x} 该吞掉");
+        }
     }
 
     #[test]
