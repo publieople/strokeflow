@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromScan0, GdipCreatePen1, GdipDeleteGraphics, GdipDeletePen, GdipDisposeImage, GdipDrawLines,
-    GdipGetImageGraphicsContext, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetSmoothingMode,
-    GdiplusStartup, GdiplusStartupInput, GpBitmap, GpGraphics, GpImage, GpPen, LineCapRound, LineJoinRound, PointF,
-    SmoothingModeAntiAlias, Status, UnitPixel,
+    GdipGetImageGraphicsContext, GdipResetClip, GdipSetClipRectI, GdipSetPenEndCap, GdipSetPenLineJoin,
+    GdipSetPenStartCap, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpGraphics, GpImage, GpPen,
+    CombineModeReplace, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, Status, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -129,14 +129,14 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
                 let current = (point.x as i32, point.y as i32);
                 cursor = current;
                 // 同一位置重复上报的点不记：零长度线段只会多出一个圆点
-                if trail.last() != Some(&current) {
+                if let Some(&previous) = trail.last().filter(|previous| **previous != current) {
                     trail.push(current);
                     if let Some(color) = color {
                         let bounds = bounds(&trail);
-                        // 位图装不下新的包围盒就重建；两种情况都整条重画
+                        // 位图装不下新的包围盒就重建并整条重画，否则只重画新增的这一段
                         let updated = match layer.take() {
                             Some(mut existing) if existing.covers(bounds) => {
-                                existing.draw_all(&trail);
+                                existing.draw_segment(&trail, previous, current);
                                 existing
                             }
                             _ => {
@@ -357,21 +357,45 @@ impl Layer {
             && self.top + self.height >= bottom
     }
 
-    /// 整条重画：清空位图，白笔走一遍，彩笔再走一遍，最后整张转成预乘 alpha。
+    /// 整条重画：新建位图、换颜色时用。
     unsafe fn draw_all(&mut self, trail: &[(i32, i32)]) {
-        ptr::write_bytes(self.bits as *mut u8, 0, (self.width * self.height * 4) as usize);
+        self.redraw(trail, (0, 0, self.width, self.height));
+    }
+
+    /// 接着画新增的一段：轨迹只有这一段盖住的地方会变，其余像素原样留着。
+    unsafe fn draw_segment(&mut self, trail: &[(i32, i32)], from: (i32, i32), to: (i32, i32)) {
+        let reach = (border_width() / 2.0).ceil() as i32 + 2;
+        let x0 = (from.0.min(to.0) - reach - self.left).max(0);
+        let y0 = (from.1.min(to.1) - reach - self.top).max(0);
+        let x1 = (from.0.max(to.0) + reach - self.left).min(self.width - 1);
+        let y1 = (from.1.max(to.1) + reach - self.top).min(self.height - 1);
+        if x1 < x0 || y1 < y0 {
+            return;
+        }
+        self.redraw(trail, (x0, y0, x1 - x0 + 1, y1 - y0 + 1));
+    }
+
+    /// 清掉这块区域，在区域里重画整条路径（白笔一遍、彩笔一遍），再把区域内的像素转成预乘。
+    unsafe fn redraw(&mut self, trail: &[(i32, i32)], (x, y, width, height): (i32, i32, i32, i32)) {
+        for row in y..y + height {
+            ptr::write_bytes(self.bits.add((row * self.width + x) as usize) as *mut u8, 0, (width * 4) as usize);
+        }
         if trail.len() < 2 {
             return;
         }
         let points: Vec<PointF> = trail
             .iter()
-            .map(|&(x, y)| PointF { X: (x - self.left) as f32, Y: (y - self.top) as f32 })
+            .map(|&(px, py)| PointF { X: (px - self.left) as f32, Y: (py - self.top) as f32 })
             .collect();
+        GdipSetClipRectI(self.graphics, x, y, width, height, CombineModeReplace);
         GdipDrawLines(self.graphics, self.border_pen, points.as_ptr(), points.len() as i32);
         GdipDrawLines(self.graphics, self.core_pen, points.as_ptr(), points.len() as i32);
-        for index in 0..(self.width * self.height) as usize {
-            let pixel = self.bits.add(index);
-            *pixel = premultiplied(*pixel);
+        GdipResetClip(self.graphics);
+        for row in y..y + height {
+            for column in x..x + width {
+                let pixel = self.bits.add((row * self.width + column) as usize);
+                *pixel = premultiplied(*pixel);
+            }
         }
     }
 
@@ -732,6 +756,28 @@ mod tests {
             for shift in [0, 8, 16] {
                 assert!((pixel >> shift) & 0xff <= pixel >> 24, "{pixel:08X} 不是预乘像素");
             }
+        }
+    }
+
+    #[test]
+    fn a_trail_drawn_in_pieces_matches_one_drawn_whole() {
+        let trail: Vec<(i32, i32)> = (0..60).map(|i| (i, i)).collect();
+        let color = [47, 91, 255, 255];
+        let mut whole = unsafe { Layer::new(HWND::default(), bounds(&trail), color) };
+        unsafe { whole.draw_all(&trail) };
+        let mut pieces = unsafe { Layer::new(HWND::default(), bounds(&trail), color) };
+        unsafe {
+            pieces.draw_all(&trail[..2]);
+            for end in 2..trail.len() {
+                pieces.draw_segment(&trail[..=end], trail[end - 1], trail[end]);
+            }
+        }
+        for index in 0..(whole.width * whole.height) as usize {
+            assert_eq!(
+                unsafe { *whole.bits.add(index) },
+                unsafe { *pieces.bits.add(index) },
+                "第 {index} 个像素不一样：分段重画漏了或多了"
+            );
         }
     }
 
