@@ -10,6 +10,7 @@ mod executor;
 mod hook;
 mod overlay;
 mod session;
+mod record;
 mod reload;
 mod tray;
 
@@ -41,6 +42,7 @@ fn main() {
     engine::spawn(shared.clone(), input_rx, draw_tx.clone());
     tray::set_hotkey(config.general.pause_resume_hotkey.clone());
     reload::spawn(shared, draw_tx);
+    record::spawn();
 
     tray::run(); // 用户在托盘菜单里选「退出」时返回
 

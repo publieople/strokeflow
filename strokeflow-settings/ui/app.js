@@ -101,7 +101,7 @@ const OPTION_GROUPS = [
 const S = {
   config: null, saved: '', keys: [], info: null, labels: {}, elevation: { state: 'unavailable', detail: '' }, elevating: false,
   page: 'options', selected: -1, search: '', trigger: 'all',
-  recording: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
+  recording: false, recordingGesture: false, picking: false, status: '', statusKind: '', justSaved: false, issue: null, modalOk: null,
   // 以下都是会话内的视图状态，不落盘、不进配置
   collapsed: null, sort: 'config', visible: [], renaming: -1,
   base: new Map(), touchedAt: new Map(), clock: 0,
@@ -785,10 +785,13 @@ function renderEditor(animate = false) {
     <div class="ed-block">
       <div class="ed-label">方向序列</div>
       <div class="pad-wrap"><canvas id="pad"></canvas><div class="pad-result" id="pad-result">${glyph(rule.stroke, 44)}<span>${esc(strokeText(rule.stroke))}</span></div></div>
-      <div class="ed-hint">${rule.stroke.length
-        ? '在虚线框里按住鼠标左键划动，松手后用划出来的方向替换当前序列。'
-        : '还没有方向：在虚线框里按住鼠标左键划动录入。空方向又没有修饰键的规则会在原地点击时就触发，保存时会被拦下。'}</div>
+      <div class="ed-hint">${S.recordingGesture
+        ? '录制中：按住要用的鼠标键（右键、中键或侧键）划出方向；按住的 Ctrl / Alt / Shift / Win，以及过程中的滚轮和其它鼠标键会一并录下。松开结束，Esc 取消。'
+        : rule.stroke.length
+          ? '在虚线框里按住鼠标左键划动，松手后用划出来的方向替换当前序列；也可以点「录制手势」用真实的鼠标键画一遍。'
+          : '还没有方向：在虚线框里按住鼠标左键划动录入，或点「录制手势」用真实的鼠标键画一遍。空方向又没有修饰键的规则会在原地点击时就触发，保存时会被拦下。'}</div>
       <div class="ed-actions">
+        <button class="btn sm" data-act="record" ${S.recordingGesture ? 'disabled' : ''}>${S.recordingGesture ? '录制中…' : '录制手势'}</button>
         <button class="btn sm" data-act="stroke-pop" ${rule.stroke.length ? '' : 'disabled'}>删掉最后一段</button>
         <button class="btn sm" data-act="stroke-clear" ${rule.stroke.length ? '' : 'disabled'}>清空</button>
       </div>
@@ -1009,6 +1012,36 @@ function addRule() {
   const row = $(`.g-row[data-index="${S.selected}"]`);
   row?.classList.add('new');
   row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  // 新增即录制：按住要用的鼠标键画一遍，录完再选动作
+  recordGesture();
+}
+
+// 录制：后端装钩子收真实的鼠标键、滚轮与修饰键，录完回填起手键、方向与修饰键
+async function recordGesture() {
+  const rule = current();
+  if (!rule || S.recordingGesture) return;
+  S.recordingGesture = true;
+  renderEditor();
+  setStatus('录制中：按住要用的鼠标键划出方向，松开结束；Esc 取消', 'warn');
+  try {
+    const recorded = await invoke('record_gesture', { recognizer: S.config.recognizer });
+    // 录制期间换了选中项：录到的不要写到别的规则上
+    if (current() !== rule) return;
+    rule.trigger = recorded.trigger;
+    rule.stroke = recorded.stroke;
+    rule.modifiers = recorded.modifiers;
+    // 录到鼠标类修饰键就让它在修饰键上执行，否则要松手才执行，和画的时候不一样
+    rule.execute_on_modifier = recorded.modifiers.some((name) => MOUSE_MODS.some(([value]) => value === name));
+    touch(rule);
+    changed();
+    refreshRow(S.selected);
+    setStatus('已录入手势，选好动作后保存', 'ok');
+  } catch (error) {
+    setStatus(String(error), 'err');
+  } finally {
+    S.recordingGesture = false;
+    renderEditor();
+  }
 }
 
 function confirmDelete(index) {
@@ -1193,6 +1226,9 @@ function gesturesClick(el) {
     case 'delete':
       confirmDelete(index);
       break;
+    case 'record':
+      recordGesture();
+      break;
     case 'stroke-pop':
       rule.stroke.pop();
       rerender();
@@ -1366,6 +1402,10 @@ function renderAbout(page) {
 // ── 保存、重启、放弃 ──────────────────────────────────────────────
 async function save() {
   if (!S.config) return;
+  if (S.recordingGesture) {
+    setStatus('正在录制手势，录完再保存', 'warn');
+    return;
+  }
   if ($('#page :invalid')) {
     setStatus('有没填完或填错的项，先改好再保存', 'err');
     return;
@@ -1557,6 +1597,8 @@ function onKey(event) {
     save();
   } else if (S.recording) {
     recordHotkey(event);
+  } else if (S.recordingGesture && event.key === 'Escape') {
+    invoke('cancel_record');
   } else if (S.page === 'gestures' && event.ctrlKey && event.key.toLowerCase() === 'f') {
     event.preventDefault();
     const input = $('#g-search');

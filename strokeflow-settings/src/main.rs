@@ -2,10 +2,10 @@
 
 //! 设置界面入口：把前端的调用转给 strokeflow_settings，自身只负责窗口。
 
-use gesture_core::config::{AppRule, Config};
+use gesture_core::config::{AppRule, Config, RecognizerConfig};
 use gesture_core::direction::Direction;
 use serde::Serialize;
-use strokeflow_settings::{self as settings, Issue, Page, Pick};
+use strokeflow_settings::{self as settings, record, Issue, Page, Pick};
 use tauri::Manager;
 
 #[derive(Serialize)]
@@ -71,6 +71,18 @@ fn recognize_stroke(points: Vec<(f64, f64)>, min_segment_px: f64, allow_diagonal
 #[tauri::command(async)]
 fn pick_window() -> Result<Pick, String> {
     settings::pick_window()
+}
+
+/// 录制一次手势：按住要用的鼠标键画，松开结束；期间常驻进程暂停识别，录完恢复。
+#[tauri::command(async)]
+fn record_gesture(recognizer: RecognizerConfig) -> Result<record::Recorded, String> {
+    record::record(&recognizer)
+}
+
+/// Esc：正在进行的录制作废。
+#[tauri::command]
+fn cancel_record() {
+    record::cancel();
 }
 
 #[tauri::command]
@@ -140,6 +152,8 @@ fn main() {
             elevation_state,
             elevate_strokeflow,
             recognize_stroke,
+            record_gesture,
+            cancel_record,
             pick_window,
             key_names,
             app_info,

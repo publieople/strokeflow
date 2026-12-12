@@ -1,6 +1,8 @@
 //! strokeflow 设置界面的后端逻辑：读写配置、校验、备份、重启常驻进程。
 //! 配置模型一律用 gesture-core 的，界面层不再另立一套。
 
+pub mod record;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -594,7 +596,7 @@ pub fn restart() -> Result<String, String> {
 }
 
 /// 正在运行的 strokeflow：进程号与可执行文件完整路径。
-fn running_instances() -> Vec<(u32, PathBuf)> {
+pub(crate) fn running_instances() -> Vec<(u32, PathBuf)> {
     let mut found = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
