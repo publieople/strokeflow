@@ -1,10 +1,12 @@
-//! strokeflow 设置界面的 Iced 原生验证（spike）。
+//! strokeflow 设置界面的 Iced 原生实现：手势、选项、关于三页。
 //!
-//! 用法见 [`USAGE`]；本 crate 只读配置，不写回，也不碰现有设置界面。
+//! 用法见 [`USAGE`]；保存走 strokeflow-settings-core，不碰现有 Tauri 界面。
 
 mod app;
-mod config_source;
 mod ipc;
+mod model;
+mod pages;
+mod theme;
 mod virtual_list;
 
 use std::path::PathBuf;
@@ -18,7 +20,8 @@ const USAGE: &str = "用法：strokeflow-settings-iced [--measure | --daemon | -
   --daemon   常驻：不开窗、不退出，等 --wake 或托盘唤起
   --wake     唤起常驻进程开窗
   --quit     让常驻进程退出
-  --config   改读别的配置文件（默认 %APPDATA%\\strokeflow\\config.toml，只读）";
+  --config   改用别的配置文件（默认 %APPDATA%\\strokeflow\\config.toml）。
+             给了它就只读写那个文件，不动系统的开机自启";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cli {
@@ -117,7 +120,7 @@ fn run(options: Options, started: Instant) -> ExitCode {
     }
 
     let wake = Arc::new(sources);
-    let config = options.config.or_else(config_source::default_config_path);
+    let config = options.config;
 
     let result = iced::daemon(
         move || app::boot(mode, config.clone(), started, wake.clone()),
@@ -126,6 +129,8 @@ fn run(options: Options, started: Instant) -> ExitCode {
     )
     .title("StrokeFlow 设置")
     .subscription(app::subscription)
+    .theme(|_state: &app::State, _window: iced::window::Id| theme::theme())
+    .style(|_state: &app::State, current: &iced::Theme| theme::window_style(current))
     .run();
 
     match result {

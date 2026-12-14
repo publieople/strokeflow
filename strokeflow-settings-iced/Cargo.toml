@@ -7,4 +7,5 @@ description = "strokeflow 设置界面 Iced 原生验证（spike）"
 
 [dependencies]
 gesture-core = { path = "../gesture-core" }
+strokeflow-settings-core = { path = "../strokeflow-settings-core" }
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "crisp", "web-colors"] }

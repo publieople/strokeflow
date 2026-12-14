@@ -4288,6 +4288,7 @@ version = "0.1.0"
 dependencies = [
  "gesture-core",
  "iced",
+ "strokeflow-settings-core",
 ]
 
 [[package]]
