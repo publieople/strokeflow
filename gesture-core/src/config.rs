@@ -414,6 +414,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// 通用选项：暂停/继续快捷键与开机自动运行。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -428,6 +436,9 @@ pub struct GeneralConfig {
     /// 整体禁用手势的应用：可执行文件名，忽略大小写；空表示不启用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_apps: Vec<String>,
+    /// 启动时自动检查 GitHub 正式 Release（默认开启；关闭后不写这一行，旧配置读作开启）
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub check_updates: bool,
 }
 
 impl Default for GeneralConfig {
@@ -437,6 +448,7 @@ impl Default for GeneralConfig {
             auto_start: false,
             auto_start_elevated: false,
             disabled_apps: Vec::new(),
+            check_updates: true,
         }
     }
 }
@@ -1530,6 +1542,19 @@ action = { type = "keys", sequence = ["ctrl", "t"] }
         let general = GeneralConfig::default();
         assert!(!general.auto_start);
         assert_eq!(general.pause_resume_hotkey, vec!["ctrl", "shift", "alt", "w"]);
+        assert!(general.check_updates, "默认开启启动时检查更新");
+    }
+
+    #[test]
+    fn update_check_switch_defaults_on_and_only_serializes_when_disabled() {
+        let old = Config::from_toml("[general]\nauto_start = true\n").unwrap();
+        assert!(old.general.check_updates, "旧配置读作开启");
+        assert!(!old.to_toml().contains("check_updates"), "默认开启不额外写一行");
+        let mut off = old.clone();
+        off.general.check_updates = false;
+        let text = off.to_toml();
+        assert!(text.contains("check_updates = false"), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), off);
     }
 
     #[test]
@@ -1668,6 +1693,7 @@ action = { type = "window", op = "close" }
             "pause_resume_hotkey",
             "auto_start",
             "auto_start_elevated",
+            "check_updates",
             "stroke",
             "modifiers",
             "trigger",

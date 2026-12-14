@@ -6,14 +6,17 @@ pub mod dialogs;
 pub mod matching;
 pub mod portable;
 pub mod record;
+pub mod update;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gesture_core::action::Action;
 use gesture_core::config::{matchers_overlap, modifier_mask, AppRule, Config, GestureRule};
@@ -95,9 +98,22 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// 只读查询本机已登记的开机自启选项；用于恢复损坏配置时保持原状。
+/// 隔离测试不查询真实注册表/计划任务。
 pub fn machine_autostart_now() -> Option<(bool, bool)> {
+    if std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some() {
+        return None;
+    }
     let exe = resident_program_path()?;
     Some(strokeflow_win::autostart::current_options(&exe))
+}
+
+/// 把已查询到的本机自启状态写回配置；传 None 时保持配置原值（测试可模拟，不碰真实系统）。
+pub fn with_machine_autostart(mut config: Config, machine: Option<(bool, bool)>) -> Config {
+    if let Some((auto_start, auto_start_elevated)) = machine {
+        config.general.auto_start = auto_start;
+        config.general.auto_start_elevated = auto_start_elevated;
+    }
+    config
 }
 
 /// 读配置。文件不存在就按常驻进程的做法生成一份默认配置；解析失败直接报错，不悄悄换成默认值。
@@ -411,19 +427,43 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), Issue> {
     write_config_file(path, config)
 }
 
-/// 校验、备份、原子写盘：任何一步不过都不动原文件。
-///
-/// 覆盖已有文件之前先把整份内容备份到 [`backup_path`] 并逐字节核对，
-/// 备份做不出来或对不上就放弃写盘——用户配置永远不会被无备份地覆盖。
-pub(crate) fn write_config_file(path: &Path, config: &Config) -> Result<(), Issue> {
+/// 读取可用的 `.bak`：只有能解析并通过校验才返回，用于恢复界面引导从有效备份恢复。
+pub fn valid_backup(path: &Path) -> Option<Config> {
+    let bytes = std::fs::read(backup_path(path)).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let config = Config::from_toml(text).ok()?;
+    validate(&config).ok()?;
+    Some(config)
+}
+
+/// 损坏配置恢复的结果：损坏原件若存在，会被另存到不覆盖任何历史文件的冲突文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub preserved: Option<PathBuf>,
+}
+
+fn validated_text(config: &Config) -> Result<String, Issue> {
     validate(config)?;
     // 序列化器出错或 panic 都不能写盘；写盘前再解析一遍，确认落盘内容与内存一致
     let text = std::panic::catch_unwind(|| config.to_toml()).map_err(|_| Issue::general("配置无法序列化，未写盘"))?;
     match Config::from_toml(&text) {
-        Ok(back) if &back == config => {}
-        _ => return Err(Issue::general("配置序列化结果与内存中的不一致，未写盘")),
+        Ok(back) if &back == config => Ok(text),
+        _ => Err(Issue::general("配置序列化结果与内存中的不一致，未写盘")),
     }
+}
+
+/// 校验、备份、原子写盘：任何一步不过都不动原文件。
+///
+/// 覆盖已有文件之前先把整份内容备份到 [`backup_path`] 并逐字节核对；
+/// 若当前原文件本身已损坏/无法解析，则绝不覆盖已有的 `.bak`，而是把损坏原件另存到唯一的
+/// `.conflict-<时间>`（必要时追加序号）文件后再写盘。
+pub(crate) fn write_config_file(path: &Path, config: &Config) -> Result<(), Issue> {
+    let text = validated_text(config)?;
     backup_existing(path)?;
+    write_text_plain(path, &text)
+}
+
+fn write_text_plain(path: &Path, text: &str) -> Result<(), Issue> {
     // 先写临时文件再改名：常驻进程盯着 config.toml，直接覆写会先截断，中间那一瞬它会读到空文件
     let temp = temp_path(path);
     std::fs::write(&temp, text)
@@ -439,15 +479,128 @@ fn backup_existing(path: &Path) -> Result<(), Issue> {
     if !path.exists() {
         return Ok(());
     }
+    let original = std::fs::read(path).map_err(|error| Issue::general(format!("备份原配置失败（{error}），未写盘")))?;
+    let valid = std::str::from_utf8(&original).ok().and_then(|text| Config::from_toml(text).ok()).is_some();
+    if !valid {
+        // 损坏的原件不能覆盖已有的良好 .bak；另存到唯一冲突文件，.bak 保持原样
+        preserve_original_unique(path, &original)?;
+        return Ok(());
+    }
     let backup = backup_path(path);
-    std::fs::copy(path, &backup).map_err(|error| Issue::general(format!("备份原配置失败（{error}），未写盘")))?;
-    let (Ok(original), Ok(copied)) = (std::fs::read(path), std::fs::read(&backup)) else {
-        return Err(Issue::general("备份原配置失败（读不回备份内容），未写盘"));
-    };
+    let mut temp_name = backup.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    temp_name.push(".tmp");
+    let temp = backup.with_file_name(temp_name);
+    if let Err(error) = std::fs::write(&temp, &original) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Issue::general(format!("备份原配置失败（{error}），未写盘")));
+    }
+    let copied = std::fs::read(&temp).map_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+        Issue::general("备份原配置失败（读不回备份内容），未写盘")
+    })?;
     if original != copied {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Issue::general("备份内容与原配置不一致，未写盘"));
+    }
+    if let Err(error) = std::fs::rename(&temp, &backup) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Issue::general(format!("备份原配置失败（{error}），未写盘")));
+    }
+    let written = std::fs::read(&backup).map_err(|_| Issue::general("备份原配置失败（读不回备份内容），未写盘"))?;
+    if original != written {
         return Err(Issue::general("备份内容与原配置不一致，未写盘"));
     }
     Ok(())
+}
+
+/// 把损坏/冲突原件写到同目录的唯一文件：用 create_new 保证绝不覆盖已有留存文件。
+fn preserve_original_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, Issue> {
+    let base_name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    for attempt in 0..1000u32 {
+        let mut name = base_name.clone();
+        if attempt == 0 {
+            name.push(format!(".conflict-{stamp}"));
+        } else {
+            name.push(format!(".conflict-{stamp}-{attempt}"));
+        }
+        let candidate = path.with_file_name(name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(Issue::general(format!("另存损坏原件失败（{error}），未覆盖")));
+                }
+                drop(file);
+                let copied = std::fs::read(&candidate)
+                    .map_err(|error| Issue::general(format!("另存损坏原件后读不回（{error}），未覆盖")))?;
+                if copied != bytes {
+                    return Err(Issue::general("另存损坏原件内容不一致，未覆盖"));
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Issue::general(format!("另存损坏原件失败（{error}），未覆盖"))),
+        }
+    }
+    Err(Issue::general("无法生成不冲突的损坏原件文件名，未覆盖"))
+}
+
+enum CurrentDisk {
+    Missing,
+    Present(Vec<u8>),
+}
+
+fn read_current_disk(path: &Path) -> Result<CurrentDisk, Issue> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(CurrentDisk::Present(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CurrentDisk::Missing),
+        Err(error) => Err(Issue::general(format!("读取当前配置失败（{error}），未覆盖"))),
+    }
+}
+
+/// 在恢复写盘前后核实磁盘仍与故障时的基线完全一致；读失败或外部变化都阻断。
+fn verify_expected_disk(path: &Path, expected: Option<&[u8]>) -> Result<Option<Vec<u8>>, Issue> {
+    match read_current_disk(path)? {
+        CurrentDisk::Missing => {
+            if expected.is_none() {
+                Ok(None)
+            } else {
+                Err(Issue::general("配置文件在确认期间已被删除或移动，请重新读取后再决定，未覆盖"))
+            }
+        }
+        CurrentDisk::Present(bytes) => match expected {
+            Some(exp) if exp == bytes.as_slice() => Ok(Some(bytes)),
+            Some(_) => Err(Issue::general("配置文件在确认期间已被修改，请重新读取后再决定，未覆盖")),
+            None => Err(Issue::general("配置文件在确认期间出现，请重新读取后再决定，未覆盖")),
+        },
+    }
+}
+
+/// 恢复损坏配置：要求当前磁盘仍等于故障时基线，读失败或外部变化都阻断；
+/// 损坏原件只另存到唯一的 `.conflict-<时间>` 文件，绝不改动已有 `.bak`，最后临时文件加改名替换。
+pub fn recover_config_file(path: &Path, expected: Option<&[u8]>, config: &Config) -> Result<RecoveryOutcome, Issue> {
+    let text = validated_text(config)?;
+    let current = verify_expected_disk(path, expected)?;
+    let preserved = match &current {
+        Some(bytes) => Some(preserve_original_unique(path, bytes)?),
+        None => None,
+    };
+    let temp = temp_path(path);
+    if let Err(error) = std::fs::write(&temp, &text) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Issue::general(format!("写配置失败（{error}）")));
+    }
+    // 真正替换前再比较一次基线，防止确认/另存期间外部已修好配置
+    if let Err(issue) = verify_expected_disk(path, expected) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(issue);
+    }
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        Issue::general(format!("写配置失败（{error}）"))
+    })?;
+    Ok(RecoveryOutcome { preserved })
 }
 
 /// 用 gesture-core 的识别器把划出来的点列变成方向序列。
@@ -1875,11 +2028,16 @@ action = {{ type = "window", op = "minimize" }}
     fn saving_replaces_the_file_at_once_and_leaves_no_temp_file() {
         let dir = temp_dir("atomic");
         let path = dir.join("config.toml");
-        std::fs::write(&path, "原文件").unwrap();
+        let old_config = Config::from_toml(
+            "[[gestures]]\nstroke = [\"S\"]\naction = { type = \"window\", op = \"minimize\" }\n",
+        )
+        .unwrap();
+        let old_text = old_config.to_toml();
+        std::fs::write(&path, &old_text).unwrap();
         let config = Config::from_toml(BUILT_IN).unwrap();
         save_to(&path, &config).unwrap();
         assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap(), config);
-        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "原文件");
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), old_text);
         assert!(!temp_path(&path).exists());
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1887,6 +2045,118 @@ action = {{ type = "window", op = "minimize" }}
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn conflict_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with("config.toml.conflict-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn saving_over_corrupt_config_keeps_the_good_backup_and_saves_original_uniquely() {
+        let dir = temp_dir("corrupt-backup");
+        let path = dir.join("config.toml");
+        let backup_text = Config::from_toml(BUILT_IN).unwrap().to_toml();
+        std::fs::write(&path, "[[broken").unwrap();
+        std::fs::write(backup_path(&path), &backup_text).unwrap();
+        let config = Config::from_toml(BUILT_IN).unwrap();
+        save_to(&path, &config).unwrap();
+        assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap(), config);
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), backup_text, "不能把损坏原件覆盖到良好 .bak");
+        let conflicts = conflict_files(&dir);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(std::fs::read(&conflicts[0]).unwrap(), b"[[broken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_blocks_external_change_and_read_failure_before_writing() {
+        let dir = temp_dir("recover-blocks");
+        let path = dir.join("config.toml");
+        let baseline = b"[[broken".to_vec();
+        std::fs::write(&path, &baseline).unwrap();
+        let fixed = Config::from_toml(BUILT_IN).unwrap().to_toml();
+        std::fs::write(&path, &fixed).unwrap();
+        let config = Config::from_toml(BUILT_IN).unwrap();
+        let blocked = recover_config_file(&path, Some(&baseline), &config).unwrap_err();
+        assert!(blocked.message.contains("重新读取"), "{}", blocked.message);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixed, "外部修好的文件不能被默认配置覆盖");
+        assert!(conflict_files(&dir).is_empty());
+        assert!(!temp_path(&path).exists());
+
+        let unreadable = dir.join("as-directory");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let blocked = recover_config_file(&unreadable, None, &config).unwrap_err();
+        assert!(blocked.message.contains("读取当前配置失败"), "{}", blocked.message);
+        assert!(unreadable.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_preserves_existing_backup_and_never_overwrites_previous_files() {
+        let dir = temp_dir("recover-preserve");
+        let path = dir.join("config.toml");
+        let config = Config::from_toml(BUILT_IN).unwrap();
+        let backup_text = config.to_toml();
+        std::fs::write(backup_path(&path), &backup_text).unwrap();
+
+        let first = b"[[broken-one".to_vec();
+        std::fs::write(&path, &first).unwrap();
+        let outcome = recover_config_file(&path, Some(&first), &config).unwrap();
+        let first_preserved = outcome.preserved.expect("损坏原件应另存");
+        assert_eq!(std::fs::read(&first_preserved).unwrap(), first);
+        assert_eq!(std::fs::read(&path).unwrap(), config.to_toml().as_bytes());
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), backup_text.as_bytes(), "已有 .bak 不能被改动");
+
+        let second = b"[[broken-two".to_vec();
+        std::fs::write(&path, &second).unwrap();
+        let outcome = recover_config_file(&path, Some(&second), &config).unwrap();
+        let second_preserved = outcome.preserved.expect("第二次也应另存");
+        assert_ne!(first_preserved, second_preserved, "冲突文件不能覆盖之前留存文件");
+        assert_eq!(std::fs::read(&first_preserved).unwrap(), first);
+        assert_eq!(std::fs::read(&second_preserved).unwrap(), second);
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), backup_text.as_bytes());
+        assert_eq!(conflict_files(&dir).len(), 2);
+        assert!(!temp_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_backup_requires_parseable_and_valid_config() {
+        let dir = temp_dir("valid-backup");
+        let path = dir.join("config.toml");
+        let config = Config::from_toml(BUILT_IN).unwrap();
+        std::fs::write(backup_path(&path), config.to_toml()).unwrap();
+        assert_eq!(valid_backup(&path), Some(config));
+        std::fs::write(backup_path(&path), "[[broken").unwrap();
+        assert_eq!(valid_backup(&path), None);
+        std::fs::write(
+            backup_path(&path),
+            "[[gestures]]\nstroke = [\"E\"]\naction = { type = \"keys\", sequence = [] }\n",
+        )
+        .unwrap();
+        assert_eq!(valid_backup(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simulated_machine_autostart_is_preserved_without_touching_the_system() {
+        let mut config = Config::from_toml(BUILT_IN).unwrap();
+        config.general.auto_start = false;
+        config.general.auto_start_elevated = false;
+        let kept = with_machine_autostart(config.clone(), Some((true, true)));
+        assert!(kept.general.auto_start && kept.general.auto_start_elevated);
+        let unchanged = with_machine_autostart(config.clone(), None);
+        assert!(!unchanged.general.auto_start && !unchanged.general.auto_start_elevated);
     }
 
     #[test]

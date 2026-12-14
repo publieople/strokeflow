@@ -32,15 +32,55 @@ $arch = switch ($triple.Split('-')[0]) {
     default { throw "unsupported host triple: $triple" }
 }
 
+function Enable-ReleasePathRemap {
+    # 正式发行二进制不嵌入本机账户/工作树绝对路径（本地与 CI 都按各自环境做路径映射）。
+    $entries = New-Object System.Collections.Generic.List[string]
+    $rootFull = (Resolve-Path -LiteralPath $root).ProviderPath.TrimEnd('\')
+    $entries.Add("--remap-path-prefix=$rootFull=/strokeflow")
+    $userProfile = if ($env:USERPROFILE) { $env:USERPROFILE.TrimEnd('\') } else { '' }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME.TrimEnd('\') } elseif ($userProfile) { Join-Path $userProfile '.cargo' } else { '' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME.TrimEnd('\') } elseif ($userProfile) { Join-Path $userProfile '.rustup' } else { '' }
+    if ($cargoHome) { $entries.Add("--remap-path-prefix=$cargoHome=/cargo") }
+    if ($rustupHome) { $entries.Add("--remap-path-prefix=$rustupHome=/rustup") }
+    if ($userProfile) { $entries.Add("--remap-path-prefix=$userProfile=/home") }
+    if ($entries.Count -eq 0) { return }
+    $separator = [string][char]0x1f
+    if ($env:CARGO_ENCODED_RUSTFLAGS) {
+        $env:CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS + $separator + ($entries -join $separator)
+    } else {
+        $env:CARGO_ENCODED_RUSTFLAGS = ($entries -join $separator)
+    }
+    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+}
+
 if (-not $SkipBuild) {
+    Enable-ReleasePathRemap
     cargo build --release -p strokeflow-win -p strokeflow-settings-gpui
     if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
 }
 
 $resident = 'target/release/strokeflow-win.exe'
 $settings = 'target/release/strokeflow-gpui.exe'
+function Assert-NoLocalPaths([string]$path) {
+    $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $path).Path)
+    $text = [System.Text.Encoding]::Latin1.GetString($bytes)
+    $needles = New-Object System.Collections.Generic.List[string]
+    $workspaceRoot = (Resolve-Path -LiteralPath $root).ProviderPath.TrimEnd('\')
+    $rootSlash = $workspaceRoot.Replace('\', '/')
+    $needles.Add($workspaceRoot); $needles.Add($rootSlash)
+    if ($env:USERPROFILE) {
+        $profile = $env:USERPROFILE.TrimEnd('\')
+        $needles.Add($profile); $needles.Add($profile.Replace('\', '/'))
+    }
+    foreach ($needle in $needles) {
+        if ($needle -and $text.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "发行二进制仍含本机路径（$needle）：$path；请检查 RUSTFLAGS 路径映射"
+        }
+    }
+}
 foreach ($exe in @($resident, $settings)) {
     if (-not (Test-Path -LiteralPath $exe)) { throw "缺少 $exe；先跑 cargo build --release" }
+    Assert-NoLocalPaths $exe
 }
 
 $distRoot = Join-Path $root 'dist'

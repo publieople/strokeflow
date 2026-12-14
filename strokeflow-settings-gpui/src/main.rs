@@ -157,8 +157,8 @@ fn main() -> ExitCode {
         Ok(path) => path.display().to_string(),
         Err(error) => format!("（未知：{error}）"),
     };
-    let initial_status = if let Some(error) = &load_error {
-        format!("配置读取失败：{error}")
+    let initial_status = if load_error.is_some() {
+        "配置读取失败：文件未改动，以安全空配置运行（详见顶部提示）".to_string()
     } else if options.config.is_some() {
         format!("读自配置副本 {config_path}")
     } else {
@@ -226,6 +226,7 @@ fn main() -> ExitCode {
     let slot_for_test = shell_slot.clone();
     let slot_for_wake = shell_slot.clone();
     let slot_for_reload = shell_slot.clone();
+    let slot_for_update = shell_slot.clone();
 
     let show_on_load_error = load_error.is_some();
     let application = application();
@@ -292,6 +293,14 @@ fn main() -> ExitCode {
                             started.elapsed().as_secs_f64() * 1000.0,
                             strokeflow_settings_core::own_window_hwnd_value()
                         );
+                    }
+                    if !self_test {
+                        let shell = slot_for_update.borrow().clone();
+                        if let Some(shell) = shell {
+                            async_cx.update(|cx| {
+                                shell.update(cx, |this, cx| this.start_auto_update_check(cx));
+                            });
+                        }
                     }
                     if self_test {
                         let shell = slot_for_test.borrow().clone();

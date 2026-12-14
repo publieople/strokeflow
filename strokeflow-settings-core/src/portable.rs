@@ -197,9 +197,14 @@ action = { type = "window", op = "maximize" }
     fn exporting_over_an_existing_file_backs_it_up_first() {
         let dir = temp_dir("export-backup");
         let path = dir.join("export.toml");
-        std::fs::write(&path, "旧内容").unwrap();
+        let old_text = Config::from_toml(
+            "[[gestures]]\nstroke = [\"W\"]\naction = { type = \"window\", op = \"close\" }\n",
+        )
+        .unwrap()
+        .to_toml();
+        std::fs::write(&path, &old_text).unwrap();
         export_to(&path, &sample()).unwrap();
-        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "旧内容");
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), old_text);
         assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap(), sample());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -255,14 +260,19 @@ action = { type = "window", op = "maximize" }
         let source = dir.join("incoming.toml");
         let target = dir.join("config.toml");
         let incoming = sample();
+        let old_text = Config::from_toml(
+            "[[gestures]]\nstroke = [\"W\"]\naction = { type = \"window\", op = \"close\" }\n",
+        )
+        .unwrap()
+        .to_toml();
         std::fs::write(&source, incoming.to_toml()).unwrap();
-        std::fs::write(&target, "用户原来的配置").unwrap();
+        std::fs::write(&target, &old_text).unwrap();
 
         let preview = import_from(&source).unwrap();
         apply_import(&target, &preview).unwrap();
 
         // 原配置整份进了备份，新内容原子替换上去，目录里不留临时文件
-        assert_eq!(std::fs::read_to_string(backup_path(&target)).unwrap(), "用户原来的配置");
+        assert_eq!(std::fs::read_to_string(backup_path(&target)).unwrap(), old_text);
         assert_eq!(Config::from_toml(&std::fs::read_to_string(&target).unwrap()).unwrap(), incoming);
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -277,15 +287,20 @@ action = { type = "window", op = "maximize" }
         let dir = temp_dir("no-backup");
         let source = dir.join("incoming.toml");
         let target = dir.join("config.toml");
+        let old_text = Config::from_toml(
+            "[[gestures]]\nstroke = [\"W\"]\naction = { type = \"window\", op = \"close\" }\n",
+        )
+        .unwrap()
+        .to_toml();
         std::fs::write(&source, sample().to_toml()).unwrap();
-        std::fs::write(&target, "用户原来的配置").unwrap();
+        std::fs::write(&target, &old_text).unwrap();
         // 备份路径被一个目录占住：备份做不出来，就必须放弃写盘
         std::fs::create_dir_all(backup_path(&target)).unwrap();
 
         let preview = import_from(&source).unwrap();
         let issue = apply_import(&target, &preview).unwrap_err();
         assert!(issue.message.contains("备份"), "{}", issue.message);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "用户原来的配置");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), old_text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -932,6 +932,7 @@ impl TextField {
 pub enum SwitchField {
     AutoStart,
     AutoStartElevated,
+    CheckUpdates,
     DisableInFullscreen,
     AllowDiagonal,
     EnableWindowsKey,
@@ -951,6 +952,7 @@ impl SwitchField {
         match self {
             SwitchField::AutoStart => config.general.auto_start,
             SwitchField::AutoStartElevated => config.general.auto_start_elevated,
+            SwitchField::CheckUpdates => config.general.check_updates,
             SwitchField::DisableInFullscreen => config.recognizer.disable_in_fullscreen,
             SwitchField::AllowDiagonal => config.recognizer.allow_diagonal,
             SwitchField::EnableWindowsKey => config.recognizer.enable_windows_key,
@@ -970,6 +972,7 @@ impl SwitchField {
         match self {
             SwitchField::AutoStart => config.general.auto_start = value,
             SwitchField::AutoStartElevated => config.general.auto_start_elevated = value,
+            SwitchField::CheckUpdates => config.general.check_updates = value,
             SwitchField::DisableInFullscreen => config.recognizer.disable_in_fullscreen = value,
             SwitchField::AllowDiagonal => config.recognizer.allow_diagonal = value,
             SwitchField::EnableWindowsKey => config.recognizer.enable_windows_key = value,
@@ -2311,7 +2314,7 @@ action = { type = "window", op = "close" }
 
     #[test]
     fn old_configs_keep_screen_actions_empty_and_restore_only_touches_the_draft() {
-        use gesture_core::screen_edges::{ScreenCorner, ScreenEdge};
+        use gesture_core::screen_edges::ScreenCorner;
         let old = Config::from_toml(
             r#"
 [[gestures]]

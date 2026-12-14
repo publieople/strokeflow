@@ -324,6 +324,23 @@ fn no_selection_text(total_rules: usize, visible_rules: usize, filter_active: bo
 }
 
 /// 某条已保存动作在动作输入框里应显示的文本（非文本动作为空）。
+/// 是否允许自动检查更新：自检/副本/隔离默认不自动联网；隔离下仅显式模拟响应可走纯模拟路径。
+fn auto_update_allowed(
+    copy_mode: bool,
+    self_test: bool,
+    isolated: bool,
+    simulated: bool,
+    check_updates: bool,
+) -> bool {
+    if self_test || !check_updates {
+        return false;
+    }
+    if copy_mode || isolated {
+        return simulated;
+    }
+    true
+}
+
 fn action_input_text(action: &gesture_core::action::Action) -> String {
     let draft = ActionDraft::from_action(action);
     action_field(draft.kind()).map(|field| draft.text(field).to_string()).unwrap_or_default()
@@ -583,6 +600,24 @@ impl Wake {
     }
 }
 
+/// 关于页更新检查的界面状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    Result(settings::update::UpdateStatus),
+}
+
+impl UpdateUiState {
+    fn summary(&self) -> String {
+        match self {
+            UpdateUiState::Idle => "尚未检查（启动时后台检查一次，也可手动检查）".to_string(),
+            UpdateUiState::Checking => "正在检查更新…".to_string(),
+            UpdateUiState::Result(status) => status.summary(),
+        }
+    }
+}
+
 pub struct AppShell {
     page: Page,
     draft: Draft,
@@ -635,6 +670,7 @@ pub struct AppShell {
     confirm_restore: bool,
     confirm_screen_restore: bool,
     load_error: Option<String>,
+    recovery_backup: Option<Config>,
     confirm_recover_default: bool,
     engine_quit_pending: bool,
     close_followup: CloseFollowup,
@@ -664,6 +700,9 @@ pub struct AppShell {
     elevation_spawned: bool,
     elevation_feedback: Option<ElevationFeedback>,
     restarting: bool,
+    update_state: UpdateUiState,
+    update_auto_checked: bool,
+    update_last_finished: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1554,6 +1593,7 @@ impl AppShell {
         self.screen_pending.clear();
         self.reload_screen_editor(window, cx);
         self.load_error = None;
+        self.recovery_backup = None;
         self.external_conflict = None;
         self.confirm_overwrite_external = false;
         self.overwrite_followup = None;
@@ -2886,6 +2926,89 @@ impl AppShell {
         });
     }
 
+    fn auto_update_check_allowed(&self) -> bool {
+        let isolated = std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some();
+        let simulated = isolated && std::env::var_os("STROKEFLOW_TEST_UPDATE_RESPONSE").is_some();
+        auto_update_allowed(
+            self.copy_mode(),
+            self.self_test,
+            isolated,
+            simulated,
+            self.draft.config.general.check_updates,
+        )
+    }
+
+    /// 启动时后台检查一次；复制配置/隔离/自检不自动联网，且不阻塞窗口热开。
+    pub fn start_auto_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.update_auto_checked {
+            return;
+        }
+        self.update_auto_checked = true;
+        if !self.draft.config.general.check_updates || !self.auto_update_check_allowed() {
+            return;
+        }
+        self.spawn_update_check(false, cx);
+    }
+
+    fn request_manual_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.self_test {
+            self.set_status("自检模式不检查更新", StatusKind::Info);
+            cx.notify();
+            return;
+        }
+        if matches!(self.update_state, UpdateUiState::Checking) {
+            self.set_status("正在检查更新…", StatusKind::Info);
+            cx.notify();
+            return;
+        }
+        if self.update_last_finished.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+            self.set_status("刚刚检查过更新，请稍后再试", StatusKind::Info);
+            cx.notify();
+            return;
+        }
+        self.spawn_update_check(true, cx);
+    }
+
+    fn spawn_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.update_state = UpdateUiState::Checking;
+        if manual {
+            self.set_status("正在检查更新（只查询公开 Release，不下载或安装）", StatusKind::Info);
+        }
+        cx.notify();
+        let current = VERSION.to_string();
+        let task = cx.background_executor().spawn(async move { settings::update::check_latest_release(&current) });
+        let entity = cx.entity();
+        cx.spawn(async move |_weak, async_cx| {
+            let outcome = task.await;
+            let _ = async_cx.update(|cx| {
+                entity.update(cx, |this, cx| {
+                    this.update_last_finished = Some(Instant::now());
+                    let summary = outcome.summary();
+                    let kind = match &outcome {
+                        settings::update::UpdateStatus::UpdateAvailable { .. } => StatusKind::Warn,
+                        settings::update::UpdateStatus::UpToDate { .. } => StatusKind::Ok,
+                        settings::update::UpdateStatus::Skipped { .. } => StatusKind::Info,
+                        _ => StatusKind::Error,
+                    };
+                    this.update_state = UpdateUiState::Result(outcome);
+                    if manual || this.page == Page::About {
+                        this.set_status(summary, kind);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn open_release_page_action(&mut self, cx: &mut Context<Self>) {
+        match settings::update::open_releases_page() {
+            Ok(()) => self.set_status("已用默认浏览器打开发布页；strokeflow 不会自动下载或安装", StatusKind::Info),
+            Err(error) => self.set_status(format!("打开发布页失败：{error}"), StatusKind::Error),
+        }
+        cx.notify();
+    }
+
     fn open_config_folder(&mut self, cx: &mut Context<Self>) {
         let result = model::config_path(self.config_override.as_deref()).and_then(|path| {
             let folder = path
@@ -3199,6 +3322,7 @@ impl AppShell {
                 self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
                 self.disk_baseline = model::DiskFileState::Present(written_bytes);
                 self.load_error = None;
+                self.recovery_backup = None;
                 let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
                 self.external_conflict = None;
                 self.confirm_overwrite_external = false;
@@ -3311,85 +3435,137 @@ impl AppShell {
     fn retry_load_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match model::load_with_baseline(self.config_override.as_deref()) {
             Ok(loaded) => {
-                self.draft = Draft::new(loaded.config);
-                self.dirty_rules.clear();
-                self.opacity_error = None;
-                self.screen_pending.clear();
-                self.screen_slot = None;
-                self.screen_action = None;
-                self.load_error = None;
-                self.external_conflict = None;
-                self.confirm_overwrite_external = false;
-                self.overwrite_followup = None;
-                self.overwrite_disk_state = None;
-                self.disk_baseline = loaded.baseline;
-                if let Some(path) = self.disk_config_path() {
-                    let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
-                }
-                self.note_draft_changed();
-                self.sync_inputs(window, cx);
-                self.clear_selection_if_hidden(window, cx);
+                self.apply_recovered_config(loaded.config, loaded.baseline, window, cx);
                 self.set_status("已重新读取配置", StatusKind::Ok);
                 eprintln!("config_reloaded manual=1");
             }
             Err(message) => {
-                self.load_error = Some(message.clone());
+                self.load_error = Some(message);
                 self.disk_baseline = model::disk_state(self.config_override.as_deref());
-                self.set_status(format!("读取配置失败：{message}（文件未改动）"), StatusKind::Error);
+                self.recovery_backup = model::config_path(self.config_override.as_deref())
+                    .ok()
+                    .and_then(|path| settings::valid_backup(&path));
+                self.set_status("读取配置失败：文件未改动，请查看顶部提示", StatusKind::Error);
                 eprintln!("config_reload_error=1");
             }
         }
         cx.notify();
     }
 
-    /// 显式用默认配置覆盖损坏/无法读取的配置：先由 save_to 备份原文件，再原子写盘。
+    fn apply_recovered_config(
+        &mut self,
+        config: Config,
+        baseline: model::DiskFileState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft = Draft::new(config);
+        self.dirty_rules.clear();
+        self.opacity_error = None;
+        self.screen_pending.clear();
+        self.screen_slot = None;
+        self.screen_action = None;
+        self.load_error = None;
+        self.recovery_backup = None;
+        self.external_conflict = None;
+        self.confirm_overwrite_external = false;
+        self.overwrite_followup = None;
+        self.overwrite_disk_state = None;
+        self.disk_baseline = baseline;
+        if let Some(path) = self.disk_config_path() {
+            let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
+        }
+        self.note_draft_changed();
+        self.sync_inputs(window, cx);
+        self.clear_selection_if_hidden(window, cx);
+    }
+
+    fn expected_disk_baseline(&self) -> Option<Vec<u8>> {
+        match &self.disk_baseline {
+            model::DiskFileState::Present(bytes) => Some(bytes.clone()),
+            model::DiskFileState::Missing => None,
+        }
+    }
+
+    fn report_recovery_failure(&mut self, issue: settings::Issue) {
+        self.load_error = Some(issue.message);
+        self.recovery_backup = model::config_path(self.config_override.as_deref())
+            .ok()
+            .and_then(|path| settings::valid_backup(&path));
+        self.set_status("恢复失败：原文件未被覆盖，请查看顶部提示", StatusKind::Error);
+        eprintln!("config_recover_failed=1");
+    }
+
+    /// 显式用默认配置覆盖损坏/无法读取的配置：核对基线、另存损坏原件、绝不覆盖已有 .bak。
     fn recover_defaults_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_recover_default = false;
         let path = match model::config_path(self.config_override.as_deref()) {
             Ok(path) => path,
             Err(error) => {
                 self.load_error = Some(error.clone());
-                self.set_status(format!("无法定位配置文件：{error}"), StatusKind::Error);
+                self.set_status("无法定位配置文件，未写入", StatusKind::Error);
                 cx.notify();
                 return;
             }
         };
-        let mut config = settings::default_config();
-        if let Some((auto_start, auto_start_elevated)) = settings::machine_autostart_now() {
-            config.general.auto_start = auto_start;
-            config.general.auto_start_elevated = auto_start_elevated;
-        }
+        let config = settings::with_machine_autostart(settings::default_config(), settings::machine_autostart_now());
         let baseline_bytes = config.to_toml().into_bytes();
-        match settings::save_to(&path, &config) {
-            Ok(()) => {
-                self.draft = Draft::new(config);
-                self.dirty_rules.clear();
-                self.opacity_error = None;
-                self.screen_pending.clear();
-                self.screen_slot = None;
-                self.screen_action = None;
-                self.load_error = None;
-                self.external_conflict = None;
-                self.confirm_overwrite_external = false;
-                self.overwrite_followup = None;
-                self.overwrite_disk_state = None;
-                self.disk_baseline = model::DiskFileState::Present(baseline_bytes);
-                let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
-                self.note_draft_changed();
-                self.sync_inputs(window, cx);
-                self.clear_selection_if_hidden(window, cx);
+        let expected = self.expected_disk_baseline();
+        match settings::recover_config_file(&path, expected.as_deref(), &config) {
+            Ok(outcome) => {
+                self.apply_recovered_config(config, model::DiskFileState::Present(baseline_bytes), window, cx);
+                let preserved = outcome
+                    .preserved
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| format!("；损坏原件已另存为 {}", name.to_string_lossy()))
+                    .unwrap_or_default();
                 self.set_status(
-                    "已用默认配置覆盖（原文件已备份到 config.toml.bak；常驻进程会自动重新加载）",
+                    format!("已用默认配置覆盖（原 .bak 保持不动{preserved}；常驻进程会自动重新加载）"),
                     StatusKind::Ok,
                 );
                 eprintln!("config_recovered_default=1");
             }
-            Err(issue) => {
-                let message = format!("{}（损坏文件未被覆盖）", issue.message);
-                self.load_error = Some(message.clone());
-                self.set_status(format!("恢复失败：{message}"), StatusKind::Error);
-                eprintln!("config_recover_failed=1");
+            Err(issue) => self.report_recovery_failure(issue),
+        }
+        cx.notify();
+    }
+
+    /// 从校验通过的 .bak 恢复：同样核对故障时基线、另存损坏原件，且不改动既有 .bak。
+    fn recover_from_backup_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backup) = self.recovery_backup.clone() else {
+            self.set_status("没有可用的 config.toml.bak 备份", StatusKind::Warn);
+            cx.notify();
+            return;
+        };
+        let path = match model::config_path(self.config_override.as_deref()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.load_error = Some(error);
+                self.set_status("无法定位配置文件，未写入", StatusKind::Error);
+                cx.notify();
+                return;
             }
+        };
+        let config = settings::with_machine_autostart(backup, settings::machine_autostart_now());
+        let baseline_bytes = config.to_toml().into_bytes();
+        let expected = self.expected_disk_baseline();
+        match settings::recover_config_file(&path, expected.as_deref(), &config) {
+            Ok(outcome) => {
+                self.apply_recovered_config(config, model::DiskFileState::Present(baseline_bytes), window, cx);
+                let preserved = outcome
+                    .preserved
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| format!("；损坏原件已另存为 {}", name.to_string_lossy()))
+                    .unwrap_or_default();
+                self.set_status(
+                    format!("已从 config.toml.bak 恢复（原备份保留{preserved}；常驻进程会自动重新加载）"),
+                    StatusKind::Ok,
+                );
+                eprintln!("config_recovered_backup=1");
+            }
+            Err(issue) => self.report_recovery_failure(issue),
         }
         cx.notify();
     }
@@ -3980,8 +4156,9 @@ impl AppShell {
                 // 非法动作草稿：清空按键后改名、换行、切页、保存都不能静默丢弃错误或放行旧动作
                 let pending_raw = 0;
                 self.select_raw(pending_raw, window, cx);
-                let saved_action = self.draft.config.gestures[pending_raw].action.clone();
+                // 先切到 keys 再取「已保存动作」：纯 send_text 样例切换后默认动作已变，不能再拿旧动作比较
                 self.set_rule_action_kind(ActionKind::Keys, window, cx);
+                let saved_action = self.draft.config.gestures[pending_raw].action.clone();
                 self.action_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
                 self.on_action_input_change(cx);
                 if self.draft.blocked().is_none() || !self.dirty_rules.contains(&pending_raw) {
@@ -4503,6 +4680,88 @@ impl AppShell {
             self.screen_pending.clear();
             self.draft.refresh();
             self.select_page(Page::Gestures, cx);
+        }
+
+        // 损坏配置恢复回归：优先从有效备份恢复、保留 .bak、另存损坏原件；确认期间外部修好则拒绝覆盖
+        {
+            let probe = std::env::temp_dir().join(format!("strokeflow-gpui-selftest-recovery-{}.toml", std::process::id()));
+            let probe_bak = settings::backup_path(&probe);
+            let old = Config::from_toml(
+                "[[gestures]]\nstroke = [\"W\"]\nname = \"备份规则\"\naction = { type = \"window\", op = \"close\" }\n",
+            )
+            .unwrap();
+            let old_text = old.to_toml();
+            let corrupt = b"[[recovery-broken".to_vec();
+            let _ = std::fs::read_dir(std::env::temp_dir()).ok().map(|entries| {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(&format!("strokeflow-gpui-selftest-recovery-{}.toml", std::process::id())) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            });
+            std::fs::write(&probe, &corrupt).unwrap();
+            std::fs::write(&probe_bak, &old_text).unwrap();
+            let saved_draft = self.draft.clone();
+            let saved_override = self.config_override.clone();
+            let saved_baseline = self.disk_baseline.clone();
+            let saved_load_error = self.load_error.clone();
+            let saved_backup = self.recovery_backup.clone();
+            self.config_override = Some(probe.clone());
+            self.disk_baseline = model::DiskFileState::Present(corrupt.clone());
+            self.load_error = Some("配置解析失败（自检）".to_string());
+            self.recovery_backup = Some(old.clone());
+            self.recover_from_backup_action(window, cx);
+            if self.load_error.is_some() {
+                failures.push("从有效备份恢复失败".to_string());
+            } else {
+                match std::fs::read_to_string(&probe).map(|text| Config::from_toml(&text)) {
+                    Ok(Ok(config)) if config.gestures.get(0).and_then(|r| r.name.as_deref()) == Some("备份规则") => {}
+                    _ => failures.push("从有效备份恢复后的配置内容不对".to_string()),
+                }
+            }
+            if std::fs::read_to_string(&probe_bak).ok().as_deref() != Some(old_text.as_str()) {
+                failures.push("从有效备份恢复改动了原 .bak".to_string());
+            }
+            let conflicts: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().starts_with(&format!("strokeflow-gpui-selftest-recovery-{}.toml.conflict-", std::process::id())))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if conflicts.len() != 1 || std::fs::read(&conflicts[0]).ok() != Some(corrupt.clone()) {
+                failures.push("损坏原件没有另存到唯一冲突文件".to_string());
+            }
+            // 确认期间外部修好：默认覆盖必须拒绝并保留外部文件，重新读取应载入修好的配置
+            let corrupt2 = b"[[recovery-broken-2".to_vec();
+            std::fs::write(&probe, &corrupt2).unwrap();
+            self.disk_baseline = model::DiskFileState::Present(corrupt2);
+            self.load_error = Some("配置解析失败（自检）".to_string());
+            self.recovery_backup = None;
+            std::fs::write(&probe, old.to_toml()).unwrap();
+            self.recover_defaults_action(window, cx);
+            if self.load_error.is_none() || std::fs::read_to_string(&probe).ok().as_deref() != Some(old_text.as_str()) {
+                failures.push("确认期间外部修好后仍被默认配置覆盖了".to_string());
+            }
+            self.retry_load_config(window, cx);
+            if self.load_error.is_some() || self.draft.config.gestures.get(0).and_then(|r| r.name.as_deref()) != Some("备份规则") {
+                failures.push("恢复冲突后重新读取没有载入外部修好的配置".to_string());
+            }
+            for path in [probe.clone(), probe_bak.clone()] {
+                let _ = std::fs::remove_file(path);
+            }
+            for path in conflicts {
+                let _ = std::fs::remove_file(path);
+            }
+            self.draft = saved_draft;
+            self.config_override = saved_override;
+            self.disk_baseline = saved_baseline;
+            self.load_error = saved_load_error;
+            self.recovery_backup = saved_backup;
+            self.draft.refresh();
         }
 
         // 收尾：确认传入副本和既有备份始终没被碰过，清掉自测自己的临时文件
@@ -6264,7 +6523,7 @@ impl AppShell {
                             .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("全局鼠标手势工具 · 设置界面（GPUI）")),
                     ),
             )
-            .child(self.about_field("版本", VERSION.to_string(), None, cx))
+            .child(self.about_field("版本", format!("v{VERSION}"), None, cx))
             .child(self.about_field("许可证", "Apache-2.0".to_string(), None, cx))
             .child(self.about_field("手势", format!("{} 条", self.draft.config.gestures.len()), None, cx))
             .child(self.about_field("场景", format!("{} 个", self.draft.config.scenes.len()), None, cx))
@@ -6280,6 +6539,59 @@ impl AppShell {
                         view_copy.update(cx, |this, cx| this.copy_to_clipboard(backup.clone(), "备份路径", cx));
                     })
             }), cx));
+
+        let update_summary = match &self.update_state {
+            UpdateUiState::Idle if !self.draft.config.general.check_updates => {
+                "尚未检查（启动时自动检查已关闭，可手动检查）".to_string()
+            }
+            state => state.summary(),
+        };
+        let checking = matches!(self.update_state, UpdateUiState::Checking);
+        let view_check = view.clone();
+        let check_button = Button::new("about-check-update")
+            .small()
+            .label(if checking { "正在检查…" } else { "检查更新" })
+            .disabled(checking)
+            .on_click(move |_, _window, cx| {
+                view_check.update(cx, |this, cx| this.request_manual_update_check(cx));
+            });
+        let view_release = view.clone();
+        let release_button = Button::new("about-open-releases")
+            .small()
+            .ghost()
+            .label("前往官方发布页")
+            .on_click(move |_, _window, cx| {
+                view_release.update(cx, |this, cx| this.open_release_page_action(cx));
+            });
+        let view_toggle = view.clone();
+        let update_switch = self.switch_control(
+            "about-switch-check-updates".into(),
+            self.draft.config.general.check_updates,
+            false,
+            move |checked, _window, cx| {
+                view_toggle.update(cx, |this, cx| this.set_switch_field(SwitchField::CheckUpdates, checked, cx));
+            },
+        );
+        let update_card = self
+            .page_card(cx)
+            .child(self.card_heading(
+                "检查更新",
+                "只查询公开仓库 publieople/strokeflow 的最新正式 Release；不发送本地数据，不静默下载或安装。",
+                cx,
+            ))
+            .child(self.about_field("更新状态", update_summary, None, cx))
+            .child(div().flex().flex_wrap().items_center().gap_2().child(check_button).child(release_button))
+            .child(self.setting_row(
+                "启动时自动检查更新",
+                update_switch,
+                Some("启动后在后台检查一次，不阻塞窗口热开；关闭后仍可手动检查。"),
+                None,
+                cx,
+            ))
+            .child(self.hint_line(
+                "离线、超时、仓库或正式版本尚不可查会如实显示；「前往官方发布页」只用默认浏览器打开 GitHub 发布页，不会自动下载或运行安装包。",
+                cx,
+            ));
 
         let can_restart = !self.copy_mode() && !self.restarting;
         let view_restart = view.clone();
@@ -6331,7 +6643,7 @@ impl AppShell {
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
-                .child(div().flex().flex_col().gap_3().pb_4().child(card).child(daemon_card)),
+                .child(div().flex().flex_col().gap_3().pb_4().child(card).child(update_card).child(daemon_card)),
         )
     }
 
@@ -7031,7 +7343,7 @@ impl AppShell {
                     .gap_3()
                     .child(div().text_lg().font_semibold().child("用默认配置覆盖损坏的配置？"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "原配置文件会先整份备份到 config.toml.bak，再写入出厂默认配置：66 条手势、3 个默认场景、4 个触发角与左/右摩擦边；上/下摩擦边默认什么也不做。默认配置不改变已登记的开机自启选项；所有错误都内联显示。",
+                        "会先核对配置文件是否仍与故障时一致；如果期间被外部修改或无法读取，不会覆盖。损坏原件会另存为不重名的 config.toml.conflict-*，已有 config.toml.bak 保持原样。确认后写入出厂默认配置：66 条手势、3 个默认场景、4 个触发角与左/右摩擦边；上/下摩擦边默认什么也不做。默认配置不改变已登记的开机自启选项。如检测到可用的 config.toml.bak，建议先取消并从备份恢复。",
                     ))
                     .child(
                         div()
@@ -7363,7 +7675,44 @@ impl Render for AppShell {
         if let Some(error) = self.load_error.clone() {
             let view_retry = view.clone();
             let view_recover = view.clone();
+            let view_backup = view.clone();
             let view_folder = view.clone();
+            let has_backup = self.recovery_backup.is_some();
+            let mut banner_actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Button::new("config-retry").small().label("重新读取配置").on_click(move |_, window, cx| {
+                    view_retry.update(cx, |this, cx| this.retry_load_config(window, cx));
+                }));
+            if has_backup {
+                banner_actions = banner_actions.child(
+                    Button::new("config-recover-backup")
+                        .small()
+                        .primary()
+                        .label("从有效备份恢复")
+                        .on_click(move |_, window, cx| {
+                            view_backup.update(cx, |this, cx| this.recover_from_backup_action(window, cx));
+                        }),
+                );
+            }
+            banner_actions = banner_actions
+                .child(Button::new("config-recover-default").small().label("用默认配置覆盖（另存损坏原件）").on_click(move |_, _window, cx| {
+                    view_recover.update(cx, |this, cx| {
+                        this.confirm_recover_default = true;
+                        this.set_status("用默认配置覆盖损坏配置：确认后另存损坏原件，不改动已有 .bak", StatusKind::Warn);
+                        cx.notify();
+                    });
+                }))
+                .child(Button::new("config-open-folder").small().ghost().label("打开配置所在文件夹").on_click(move |_, _window, cx| {
+                    view_folder.update(cx, |this, cx| this.open_config_folder(cx));
+                }));
+            let backup_hint = if has_backup {
+                "检测到可通过校验的 config.toml.bak，建议优先从备份恢复（原备份保留，损坏原件另存）。"
+            } else {
+                "恢复前会核对配置文件：确认期间被外部修改或无法读取时不会覆盖；损坏原件另存为不重名的 config.toml.conflict-*，已有 config.toml.bak 不会被覆盖。"
+            };
             page_column = page_column.child(
                 div()
                     .px_4()
@@ -7380,29 +7729,10 @@ impl Render for AppShell {
                             .text_color(theme.danger)
                             .whitespace_normal()
                             .child(format!(
-                                "配置读取失败：{error}\n损坏/无法读取的配置文件未被改动；当前以安全空配置运行，不会执行任何手势、触发角或摩擦边动作。可修复文件后重新读取，或用默认配置覆盖（原文件会先备份到 config.toml.bak）。"
+                                "配置读取失败：{error}\n损坏/无法读取的配置文件未被改动；当前以安全空配置运行，不会执行任何手势、触发角或摩擦边动作。{backup_hint}"
                             )),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(Button::new("config-retry").small().label("重新读取配置").on_click(move |_, window, cx| {
-                                view_retry.update(cx, |this, cx| this.retry_load_config(window, cx));
-                            }))
-                            .child(Button::new("config-recover-default").small().label("用默认配置覆盖（先备份）").on_click(move |_, _window, cx| {
-                                view_recover.update(cx, |this, cx| {
-                                    this.confirm_recover_default = true;
-                                    this.set_status("用默认配置覆盖损坏配置：确认后先备份原文件，再写入默认配置", StatusKind::Warn);
-                                    cx.notify();
-                                });
-                            }))
-                            .child(Button::new("config-open-folder").small().ghost().label("打开配置所在文件夹").on_click(move |_, _window, cx| {
-                                view_folder.update(cx, |this, cx| this.open_config_folder(cx));
-                            })),
-                    ),
+                    .child(banner_actions),
             );
         }
         if let Some(error) = self.reload_error.clone() {
@@ -7645,6 +7975,13 @@ pub fn mount(
     let initial_reload_error = model::config_path(config_override.as_deref())
         .ok()
         .and_then(|path| settings::read_reload_error_for_path(&path));
+    let recovery_backup = if load_error.is_some() {
+        model::config_path(config_override.as_deref())
+            .ok()
+            .and_then(|path| settings::valid_backup(&path))
+    } else {
+        None
+    };
     let shell = cx.new(|cx| AppShell {
         page: start_page,
         draft,
@@ -7696,6 +8033,7 @@ pub fn mount(
         confirm_restore: false,
         confirm_screen_restore: false,
         load_error,
+        recovery_backup,
         confirm_recover_default: false,
         engine_quit_pending: false,
         close_followup: CloseFollowup::HideOrDestroy,
@@ -7725,6 +8063,9 @@ pub fn mount(
         elevation_spawned: false,
         elevation_feedback: None,
         restarting: false,
+        update_state: UpdateUiState::Idle,
+        update_auto_checked: false,
+        update_last_finished: None,
         _subscriptions: Vec::new(),
     });
     shell.update(cx, |this, cx| {
@@ -8009,6 +8350,20 @@ action = { type = "window", op = "close" }
         let desc = keys(true);
         assert_eq!(asc.len(), 2);
         assert_ne!(asc, desc, "按场景排序切升降序后分组顺序必须变化");
+    }
+
+    #[test]
+    fn auto_update_allowed_is_off_for_copy_isolated_and_self_test() {
+        // 正式配置 + 开启：允许后台检查
+        assert!(auto_update_allowed(false, false, false, false, true));
+        // 关闭自动检查、自检、副本、隔离未模拟：一律不自动联网
+        assert!(!auto_update_allowed(false, false, false, false, false));
+        assert!(!auto_update_allowed(false, true, false, false, true));
+        assert!(!auto_update_allowed(false, true, true, true, true));
+        assert!(!auto_update_allowed(true, false, false, false, true));
+        assert!(!auto_update_allowed(false, false, true, false, true));
+        // 隔离+模拟响应允许走纯模拟路径（不联网），供界面核对
+        assert!(auto_update_allowed(true, false, true, true, true));
     }
 
     #[test]

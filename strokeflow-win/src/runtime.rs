@@ -28,12 +28,20 @@ pub fn run() -> ExitCode {
             None
         }
     };
-    let config = config_file::load_or_create();
+    let loaded = config_file::load_or_create_report();
+    let config = loaded.config;
     let gestures = config.gestures.len();
     // 仅隔离自动测试用：不碰系统自启注册表、不装全局鼠标钩子；托盘、预热与退出生命周期照常真实运行
     let isolated_test = std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some();
-    if !isolated_test {
-        autostart::sync(config.general.auto_start, config.general.auto_start_elevated);
+    if let Some((auto_start, auto_start_elevated)) = autostart_sync_plan(
+        isolated_test,
+        loaded.state,
+        config.general.auto_start,
+        config.general.auto_start_elevated,
+    ) {
+        autostart::sync(auto_start, auto_start_elevated);
+    } else {
+        eprintln!("strokeflow: 隔离测试或配置损坏/读不到，跳过开机自启同步（不改系统状态）");
     }
     eprintln!(
         "strokeflow: 已启动，{gestures} 条手势；起始移动 {} px，起手超时 {} ms，停留超时 {} ms",
@@ -109,6 +117,20 @@ fn wants_takeover(args: &[String]) -> bool {
     args.iter().any(|arg| arg == elevate::TAKEOVER_ARG)
 }
 
+/// 开机自启同步决策：隔离测试或配置损坏/读不到时绝不写系统状态；纯函数便于测试模拟。
+fn autostart_sync_plan(
+    isolated: bool,
+    state: config_file::ConfigLoadState,
+    auto_start: bool,
+    auto_start_elevated: bool,
+) -> Option<(bool, bool)> {
+    if isolated || !state.allows_autostart_sync() {
+        None
+    } else {
+        Some((auto_start, auto_start_elevated))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +141,16 @@ mod tests {
         assert!(wants_takeover(&args));
         assert!(!wants_takeover(&["strokeflow.exe".to_string()]));
         assert!(!wants_takeover(&["strokeflow.exe".to_string(), "--takeoverx".to_string()]));
+    }
+
+    #[test]
+    fn autostart_sync_is_skipped_for_fallback_or_isolated_runs() {
+        use config_file::ConfigLoadState::*;
+        // 模拟自启同步决策，不调用真实注册表/计划任务
+        assert_eq!(autostart_sync_plan(false, Loaded, true, false), Some((true, false)));
+        assert_eq!(autostart_sync_plan(false, Created, false, false), Some((false, false)));
+        assert_eq!(autostart_sync_plan(false, Fallback, false, false), None);
+        assert_eq!(autostart_sync_plan(false, NoPath, false, false), None);
+        assert_eq!(autostart_sync_plan(true, Loaded, true, true), None);
     }
 }

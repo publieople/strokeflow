@@ -12,29 +12,58 @@ pub fn config_path() -> Option<PathBuf> {
     Some(PathBuf::from(appdata).join("strokeflow").join("config.toml"))
 }
 
+/// 本次配置加载的状态；只有确实读到（或成功首次生成）配置时才允许同步系统开机自启。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLoadState {
+    Loaded,
+    Created,
+    Fallback,
+    NoPath,
+}
+
+impl ConfigLoadState {
+    pub fn allows_autostart_sync(self) -> bool {
+        matches!(self, ConfigLoadState::Loaded | ConfigLoadState::Created)
+    }
+}
+
+/// 一次配置加载的结果：配置、同次读取的字节基线，以及是否可用于同步系统状态。
+pub struct ConfigLoad {
+    pub config: Config,
+    pub baseline: Option<Vec<u8>>,
+    pub state: ConfigLoadState,
+}
+
+/// 读配置并返回加载状态（供常驻进程判断是否允许同步开机自启）。
+pub fn load_or_create_report() -> ConfigLoad {
+    let Some(path) = config_path() else {
+        eprintln!("strokeflow: 找不到 %APPDATA%，当前以安全空配置运行");
+        return ConfigLoad { config: gesture_core::defaults::empty_config(), baseline: None, state: ConfigLoadState::NoPath };
+    };
+    load_or_create_at_report(&path)
+}
+
 /// 读配置；文件不存在先写一份安全默认配置。
 /// 文件存在但损坏/读不到时不覆盖它，写入 reload-error 伴随提示，并返回不含任何动作的安全空配置，
 /// 避免程序在配置无效时执行默认手势或边角动作；设置界面会显示可见的恢复入口。
 pub fn load_or_create() -> Config {
-    load_or_create_with_baseline().0
+    load_or_create_report().config
 }
 
 /// 读配置同时返回本次真正读取的原始字节（不存在/读不到时为 None），设置界面据此保证草稿与基线同版本。
 pub fn load_or_create_with_baseline() -> (Config, Option<Vec<u8>>) {
-    let Some(path) = config_path() else {
-        eprintln!("strokeflow: 找不到 %APPDATA%，当前以安全空配置运行");
-        return (gesture_core::defaults::empty_config(), None);
-    };
-    load_or_create_at_with_baseline(&path)
+    let loaded = load_or_create_report();
+    (loaded.config, loaded.baseline)
 }
 
 #[cfg(test)]
 fn load_or_create_at(path: &std::path::Path) -> Config {
-    load_or_create_at_with_baseline(path).0
+    load_or_create_at_report(path).config
 }
 
-fn load_or_create_at_with_baseline(path: &std::path::Path) -> (Config, Option<Vec<u8>>) {
-    if !path.exists() {
+fn load_or_create_at_report(path: &std::path::Path) -> ConfigLoad {
+    let created = !path.exists();
+    if created {
         if let Some(dir) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(dir) {
                 eprintln!("strokeflow: 建配置目录失败（{error}）");
@@ -56,13 +85,21 @@ fn load_or_create_at_with_baseline(path: &std::path::Path) -> (Config, Option<Ve
             match parsed {
                 Ok(config) => {
                     let _ = std::fs::remove_file(reload_error_path(path));
-                    (config, Some(bytes))
+                    ConfigLoad {
+                        config,
+                        baseline: Some(bytes),
+                        state: if created { ConfigLoadState::Created } else { ConfigLoadState::Loaded },
+                    }
                 }
                 Err(error) => {
                     let message = format!("配置解析失败（{error}）；损坏文件未被改动，当前以空配置运行");
                     eprintln!("strokeflow: {message}");
                     let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
-                    (gesture_core::defaults::empty_config(), Some(bytes))
+                    ConfigLoad {
+                        config: gesture_core::defaults::empty_config(),
+                        baseline: Some(bytes),
+                        state: ConfigLoadState::Fallback,
+                    }
                 }
             }
         }
@@ -70,7 +107,7 @@ fn load_or_create_at_with_baseline(path: &std::path::Path) -> (Config, Option<Ve
             let message = format!("读配置失败（{error}）；配置文件未被改动，当前以空配置运行");
             eprintln!("strokeflow: {message}");
             let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
-            (gesture_core::defaults::empty_config(), None)
+            ConfigLoad { config: gesture_core::defaults::empty_config(), baseline: None, state: ConfigLoadState::Fallback }
         }
     }
 }
@@ -155,8 +192,10 @@ mod tests {
         let created = String::from_utf8(created_bytes.clone()).unwrap();
         let parsed = Config::from_toml(&created).unwrap();
         assert_eq!(parsed, first, "首次落盘内容必须和返回的配置一致");
-        let (_, baseline) = load_or_create_at_with_baseline(&path);
-        assert_eq!(baseline, Some(created_bytes), "基线必须和本次解析的字节一致");
+        let report = load_or_create_at_report(&path);
+        assert_eq!(report.baseline, Some(created_bytes), "基线必须和本次解析的字节一致");
+        assert_eq!(report.state, ConfigLoadState::Loaded);
+        assert!(report.state.allows_autostart_sync());
         assert_eq!(load_or_create_at(&path), first, "再次打开必须和首次一致");
 
         // 用户改过的配置不能被重新生成覆盖
@@ -192,7 +231,10 @@ action = { type = "window", op = "minimize" }
         // 坏掉的配置：不改写损坏文件，不启用任何手势/边角动作，写入伴随错误文件供设置界面提示
         let broken = "这不是 TOML";
         std::fs::write(&path, broken).unwrap();
-        let fallback = load_or_create_at(&path);
+        let fallback_report = load_or_create_at_report(&path);
+        assert_eq!(fallback_report.state, ConfigLoadState::Fallback);
+        assert!(!fallback_report.state.allows_autostart_sync(), "损坏/读不到时不得同步系统自启");
+        let fallback = fallback_report.config;
         assert_eq!(fallback, gesture_core::defaults::empty_config());
         assert!(fallback.gestures.is_empty() && fallback.scenes.is_empty());
         assert!(fallback.hot_corners.is_empty() && fallback.rub_edges.is_empty());
@@ -204,6 +246,19 @@ action = { type = "window", op = "minimize" }
         let fixed = load_or_create_at(&path);
         assert_eq!(fixed.gestures.len(), 1);
         assert!(!error_file.exists());
+
+        // 首次生成成功才标记 Created；目录不可写导致写失败后回退必须标记 Fallback
+        let fresh = dir.join("fresh").join("config.toml");
+        let fresh_report = load_or_create_at_report(&fresh);
+        assert_eq!(fresh_report.state, ConfigLoadState::Created);
+        assert!(fresh_report.state.allows_autostart_sync());
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let blocked_path = blocked.join("config.toml");
+        std::fs::create_dir_all(&blocked_path).unwrap();
+        let blocked_report = load_or_create_at_report(&blocked_path);
+        assert_eq!(blocked_report.state, ConfigLoadState::Fallback);
+        assert!(!blocked_report.state.allows_autostart_sync());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
