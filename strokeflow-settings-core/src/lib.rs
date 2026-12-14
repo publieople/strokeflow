@@ -414,19 +414,60 @@ pub enum Pick {
     Timeout,
 }
 
-/// 拾取器：等左键松开，读光标下的窗口所属进程的可执行文件名。
+/// 拾取阶段：先等一次新的左键按下（点按钮那一下已经松开），再等这次按下松开后取样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickPhase {
+    WaitPress,
+    WaitRelease,
+}
+
+/// 根据当前左键状态推进拾取阶段；返回 None 表示一次按下并松开已经完成，可以取样了。
+fn next_pick_phase(phase: PickPhase, left_down: bool) -> Option<PickPhase> {
+    match phase {
+        // 按钮的 on_click 在松开时触发：等用户之后在目标窗口上重新按住左键
+        PickPhase::WaitPress => Some(if left_down { PickPhase::WaitRelease } else { PickPhase::WaitPress }),
+        // 已经按住：等这次拖动松开再取样
+        PickPhase::WaitRelease => left_down.then_some(PickPhase::WaitRelease),
+    }
+}
+
+/// 拾取器：等用户重新按住左键、再松开，读光标下的窗口所属进程的可执行文件名。
 /// 只读光标位置与窗口信息，不注入输入、不动任何窗口。
 pub fn pick_window() -> Result<Pick, String> {
     let deadline = Instant::now() + PICK_TIMEOUT;
-    while is_down(VK_LBUTTON) {
+    let mut phase = PickPhase::WaitPress;
+    loop {
         if Instant::now() >= deadline {
             return Ok(Pick::Timeout);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        match next_pick_phase(phase, is_down(VK_LBUTTON)) {
+            Some(next) => {
+                phase = next;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => break,
+        }
     }
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.map_err(|error| format!("读不到光标位置（{error}）"))?;
     Ok(unsafe { process_under(WindowFromPoint(point)) })
+}
+
+#[cfg(test)]
+mod pick_phase_tests {
+    use super::{next_pick_phase, PickPhase};
+
+    #[test]
+    fn picking_waits_for_a_fresh_press_and_release_after_the_button_click() {
+        // 点「拾取窗口」时左键已经松开：不能立刻取样（否则采到设置窗口自己）
+        assert_eq!(next_pick_phase(PickPhase::WaitPress, false), Some(PickPhase::WaitPress));
+        // 用户在目标窗口上重新按住左键：进入等松开阶段
+        assert_eq!(next_pick_phase(PickPhase::WaitPress, true), Some(PickPhase::WaitRelease));
+        // 还按着：继续等
+        assert_eq!(next_pick_phase(PickPhase::WaitRelease, true), Some(PickPhase::WaitRelease));
+        // 松开：这次按下并松开完成，可以取样
+        assert_eq!(next_pick_phase(PickPhase::WaitRelease, false), None);
+    }
 }
 
 /// 光标下窗口所属进程的可执行文件名；自己的窗口与没有窗口分开报，界面上才能给不同的提示。

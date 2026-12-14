@@ -26,7 +26,7 @@ use strokeflow_settings_core::record::Stroke;
 use crate::gestures::{self, SceneFilter};
 use crate::model::{self, Draft, SwitchField, TextField};
 use crate::test_panel::{self, TestPanel};
-use crate::transfer::{Gate, TransferState};
+use crate::transfer::{self, Gate, TransferState};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -231,7 +231,7 @@ fn option_placeholder(field: TextField) -> &'static str {
 fn option_description(field: TextField) -> Option<&'static str> {
     match field {
         TextField::PauseHotkey => Some("按下后暂停或继续识别手势；不设就清空。最后一个必须是主键。"),
-        TextField::DisabledApps => Some("名单里的应用里所有手势都不触发，鼠标照常使用；只按可执行文件名匹配。"),
+        TextField::DisabledApps => Some("名单里的应用里所有手势都不触发，鼠标照常使用；只按可执行文件名匹配。多个用逗号、分号或换行分隔，名字里有空格（如 My Game.exe）也原样保留。"),
         TextField::MinSegmentPx => Some("一段方向至少要移动的像素数；实际取它与起手屏幕宽度 2.5% 的较大者。"),
         TextField::InitialMovePx => Some("指针离开起点超过这个距离才算起手。"),
         TextField::InitialStayTimeoutMs => Some("按下后静止这么久再移动，就还原成普通拖拽；0 表示关闭。"),
@@ -240,6 +240,19 @@ fn option_description(field: TextField) -> Option<&'static str> {
         TextField::ColorRight | TextField::ColorMiddle | TextField::ColorX | TextField::ColorUnrecognized => {
             Some("写成 #RRGGBB 或 #RRGGBBAA；X1 与 X2 共用一个颜色。")
         }
+    }
+}
+
+/// 手势页右侧详情在没选中规则时的提示：区分筛选无结果、列表为空与只是还没选中。
+fn no_selection_text(total_rules: usize, visible_rules: usize, filter_active: bool) -> &'static str {
+    if total_rules == 0 {
+        "还没有手势规则。阶段 3 起「新增」会直接进入录制。"
+    } else if visible_rules == 0 && filter_active {
+        "当前搜索 / 场景筛选没有匹配的手势；清空搜索或切回「全部」场景后再选。"
+    } else if visible_rules == 0 {
+        "列表里没有可显示的手势。"
+    } else {
+        "在左侧选中一条规则后，在这里查看和修改名称、启用状态。"
     }
 }
 
@@ -335,6 +348,8 @@ pub struct AppShell {
     opacity_error: Option<String>,
     scene_filter: SceneFilter,
     dirty_rules: BTreeSet<usize>,
+    /// 草稿修订号：任何会改变草稿内容的操作都会递增，用来让过期的二次确认失效
+    draft_revision: u64,
     test: TestPanel,
     test_process: Entity<InputState>,
     test_path: Entity<InputState>,
@@ -381,6 +396,12 @@ impl AppShell {
     fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
         self.status = text.into().into();
         self.status_kind = kind;
+    }
+
+    /// 草稿内容变了：递增修订号并让所有未完成的二次确认（导入/覆盖）失效。
+    fn note_draft_changed(&mut self) {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.transfer.clear_confirmations();
     }
 
     fn option_input(&self, field: TextField) -> &Entity<InputState> {
@@ -467,6 +488,7 @@ impl AppShell {
         }
         if gestures::apply_rename_active(&mut self.draft, Some(raw), value).is_some() {
             self.mark_rule_dirty(raw);
+            self.note_draft_changed();
             // 正在改名时即使新名称暂时不命中搜索，也保留选中和输入框，让用户能连续敲完
             self.set_status("有未保存的改动", StatusKind::Info);
             cx.notify();
@@ -518,6 +540,7 @@ impl AppShell {
     fn toggle_rule(&mut self, raw: usize, enabled: bool, cx: &mut Context<Self>) {
         if gestures::apply_toggle(&mut self.draft, raw, enabled) {
             self.mark_rule_dirty(raw);
+            self.note_draft_changed();
             self.set_status("有未保存的改动", StatusKind::Info);
             cx.notify();
         }
@@ -527,6 +550,7 @@ impl AppShell {
         if let Some(raw) = self.active_selected() {
             if gestures::apply_toggle(&mut self.draft, raw, enabled) {
                 self.mark_rule_dirty(raw);
+                self.note_draft_changed();
                 self.set_status("有未保存的改动", StatusKind::Info);
                 cx.notify();
             }
@@ -541,15 +565,20 @@ impl AppShell {
         }
         self.scene_filter = SceneFilter::All;
         let index = self.draft.add_rule();
+        self.note_draft_changed();
         self.shift_dirty_for_insert(index);
         self.name.update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        self.set_status("已新增一条空白规则（保存前需录入方向或加修饰键）", StatusKind::Info);
+        self.set_status(
+            "已新增一条空白停用规则（保存前需录入方向并设置动作；阶段 3 起「新建」会直接进入录制）",
+            StatusKind::Info,
+        );
         cx.notify();
     }
 
     fn copy_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(raw) = self.active_selected() else { return };
         let Some(new_index) = self.draft.copy_rule(raw) else { return };
+        self.note_draft_changed();
         self.shift_dirty_for_insert(new_index);
         let text = self.draft.config.gestures.get(new_index).and_then(|rule| rule.name.clone()).unwrap_or_default();
         self.name.update(cx, |state, cx| state.set_value(text, window, cx));
@@ -561,6 +590,7 @@ impl AppShell {
     fn delete_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(raw) = self.active_selected() else { return };
         self.draft.delete_rule(raw);
+        self.note_draft_changed();
         self.shift_dirty_for_delete(raw);
         self.clear_name_input(window, cx);
         self.set_status("已删除 1 条（可「放弃修改」还原）", StatusKind::Info);
@@ -578,10 +608,15 @@ impl AppShell {
         self.draft.mark_saved(config);
         self.dirty_rules.clear();
         self.opacity_error = None;
+        self.note_draft_changed();
         self.sync_inputs(window, cx);
         match note {
             Some(note) => self.set_status(note, StatusKind::Warn),
             None => match path {
+                Some(path) if self.copy_mode() => self.set_status(
+                    format!("已保存到 {}（配置副本；未改动真实配置、常驻进程或系统自启）", path.display()),
+                    StatusKind::Ok,
+                ),
                 Some(path) => self.set_status(format!("已保存到 {}；常驻进程会自动重新加载", path.display()), StatusKind::Ok),
                 None => self.set_status("已保存，常驻进程会自动重新加载", StatusKind::Ok),
             },
@@ -649,6 +684,7 @@ impl AppShell {
         self.draft.revert();
         self.opacity_error = None;
         self.dirty_rules.clear();
+        self.note_draft_changed();
         self.sync_inputs(window, cx);
         self.clear_selection_if_hidden(window, cx);
         self.set_status("已放弃未保存的改动", StatusKind::Info);
@@ -660,6 +696,7 @@ impl AppShell {
     fn on_option_text_change(&mut self, field: TextField, cx: &mut Context<Self>) {
         let value = self.option_input(field).read(cx).value().to_string();
         self.draft.set_option_text(field, value);
+        self.note_draft_changed();
         if let Some(error) = self.draft.options_errors.first() {
             self.set_status(format!("先改好这一项再保存：{}", error.message), StatusKind::Error);
         } else if self.draft.problems.general.is_some() {
@@ -675,6 +712,7 @@ impl AppShell {
             return;
         }
         self.draft.set_switch(field, value);
+        self.note_draft_changed();
         if let Some(problem) = self.draft.problems.general.clone() {
             self.set_status(problem, StatusKind::Error);
         } else if self.is_dirty() {
@@ -688,12 +726,14 @@ impl AppShell {
             return;
         }
         self.draft.set_position(position);
+        self.note_draft_changed();
         self.set_status("有未保存的改动", StatusKind::Info);
         cx.notify();
     }
 
     fn on_opacity_change(&mut self, cx: &mut Context<Self>) {
         let text = self.opacity_input.read(cx).value().to_string();
+        self.note_draft_changed();
         match parse_opacity_percent(&text) {
             Ok(value) => {
                 self.opacity_error = None;
@@ -1037,7 +1077,7 @@ impl AppShell {
     }
 
     fn pick_test_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_status("按住左键拖到目标窗口上松开…", StatusKind::Info);
+        self.set_status("请在目标窗口上按住左键拖动再松开（不是点按钮的这一下）…", StatusKind::Info);
         cx.notify();
         self.run_async(window, cx, settings::pick_window, |this, result, window, cx| {
             match result {
@@ -1090,6 +1130,10 @@ impl AppShell {
         });
     }
 
+    fn machine_autostart(&self, target: &Path) -> (bool, bool) {
+        transfer::machine_autostart_of(target, &self.draft.saved)
+    }
+
     fn transfer_preview(&mut self, cx: &mut Context<Self>) {
         let path = self.transfer.import_path.trim().to_string();
         if path.is_empty() {
@@ -1102,10 +1146,15 @@ impl AppShell {
         self.transfer.note = None;
         self.transfer.preview = None;
         self.transfer.confirm_apply = false;
+        self.transfer.confirm_apply_revision = None;
         match portable::import_from(Path::new(&path)) {
             Ok(preview) => {
                 let count = preview.summary.rules;
-                self.transfer.preview = Some(preview);
+                let machine = model::config_path(self.config_override.as_deref())
+                    .map(|target| self.machine_autostart(&target))
+                    .unwrap_or((self.draft.saved.general.auto_start, self.draft.saved.general.auto_start_elevated));
+                // 预览里就按最终会写入的内容展示：本机的开机自启两项保留
+                self.transfer.preview = Some(transfer::import_with_machine_autostart(&preview, machine));
                 self.set_status(format!("预览好了：{count} 条规则，确认后再应用"), StatusKind::Ok);
             }
             Err(error) => {
@@ -1118,7 +1167,7 @@ impl AppShell {
     }
 
     fn transfer_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.transfer.apply_gate(self.is_dirty()) {
+        match self.transfer.apply_gate_at(self.is_dirty(), self.draft_revision) {
             Gate::Blocked(reason) => {
                 self.transfer.error = Some(reason.clone());
                 self.set_status(format!("导入没有应用：{reason}"), StatusKind::Error);
@@ -1126,7 +1175,7 @@ impl AppShell {
                 return;
             }
             Gate::Confirm => {
-                self.transfer.confirm_apply = true;
+                self.transfer.confirm_apply_at(self.draft_revision);
                 self.transfer.error = None;
                 self.set_status("有未保存的改动：应用导入会丢掉它们，再点一次「确认应用」", StatusKind::Warn);
                 cx.notify();
@@ -1135,6 +1184,7 @@ impl AppShell {
             Gate::Ready => {}
         }
         self.transfer.confirm_apply = false;
+        self.transfer.confirm_apply_revision = None;
         let path = match model::config_path(self.config_override.as_deref()) {
             Ok(path) => path,
             Err(error) => {
@@ -1145,23 +1195,34 @@ impl AppShell {
             }
         };
         let Some(preview) = self.transfer.preview.clone() else { return };
-        match portable::apply_import(&path, &preview) {
+        // 导入文件里的开机自启两项一律忽略，沿用本机目标配置里已保存的值
+        let machine = self.machine_autostart(&path);
+        let effective = transfer::import_with_machine_autostart(&preview, machine);
+        match portable::apply_import(&path, &effective) {
             Ok(()) => {
-                self.draft = Draft::new(preview.config.clone());
+                self.draft = Draft::new(effective.config.clone());
                 self.dirty_rules.clear();
                 self.opacity_error = None;
                 self.scene_filter = SceneFilter::All;
                 self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.note_draft_changed();
                 self.sync_inputs(window, cx);
                 self.transfer.preview = None;
                 self.transfer.confirm_apply = false;
+                self.transfer.confirm_apply_revision = None;
                 self.transfer.error = None;
-                self.transfer.note = Some("导入完成，配置已生效".to_string());
-                self.set_status("导入完成，配置已生效", StatusKind::Ok);
+                let message = if self.copy_mode() {
+                    "导入完成，已写入配置副本；未改动真实配置、常驻进程或系统自启"
+                } else {
+                    "导入完成，配置已生效（保留本机的开机自启两项），常驻进程会自动重新加载"
+                };
+                self.transfer.note = Some(message.to_string());
+                self.set_status(message, StatusKind::Ok);
             }
             Err(issue) => {
                 self.transfer.error = Some(issue.message.clone());
                 self.transfer.confirm_apply = false;
+                self.transfer.confirm_apply_revision = None;
                 self.set_status(format!("导入失败：{}", issue.message), StatusKind::Error);
             }
         }
@@ -1171,6 +1232,7 @@ impl AppShell {
     fn transfer_cancel(&mut self, cx: &mut Context<Self>) {
         self.transfer.preview = None;
         self.transfer.confirm_apply = false;
+        self.transfer.confirm_apply_revision = None;
         self.transfer.error = None;
         self.transfer.note = None;
         self.set_status("已放弃这份预览", StatusKind::Info);
@@ -1210,7 +1272,7 @@ impl AppShell {
         };
         let target = self.transfer.export_path.trim().to_string();
         let exists = !target.is_empty() && Path::new(&target).exists();
-        match self.transfer.export_gate(&config_path, exists) {
+        match self.transfer.export_gate_at(&config_path, exists, self.draft_revision) {
             Gate::Blocked(reason) => {
                 self.transfer.error = Some(reason.clone());
                 self.set_status(format!("没有导出：{reason}"), StatusKind::Error);
@@ -1218,7 +1280,7 @@ impl AppShell {
                 return;
             }
             Gate::Confirm => {
-                self.transfer.confirm_overwrite = true;
+                self.transfer.confirm_overwrite_at(self.draft_revision);
                 self.transfer.error = None;
                 self.set_status(format!("{target} 已经存在：再点一次「导出」就覆盖它"), StatusKind::Warn);
                 cx.notify();
@@ -1227,6 +1289,7 @@ impl AppShell {
             Gate::Ready => {}
         }
         self.transfer.confirm_overwrite = false;
+        self.transfer.confirm_overwrite_revision = None;
         self.transfer.error = None;
         self.transfer.note = None;
         match portable::export_to(Path::new(&target), &self.draft.config) {
@@ -1247,6 +1310,10 @@ impl AppShell {
     pub fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page == Page::Test && page != Page::Test && self.test_session.is_some() {
             self.cancel_test_session(cx);
+        }
+        // 不在导入导出页时，任何未完成的二次确认都作废；离开再回来要重新确认
+        if page != Page::Transfer {
+            self.transfer.clear_confirmations();
         }
         self.page = page;
         self.set_status(format!("{} 页", page.label()), StatusKind::Info);
@@ -1467,6 +1534,30 @@ impl AppShell {
         if self.transfer.preview.is_some() || self.status_kind == StatusKind::Error {
             failures.push("放弃预览没有清掉预览状态".to_string());
         }
+        // 导出覆盖确认同样按修订号失效：草稿变化或离开页面后都要重新确认
+        let export_before = std::fs::read(&export_tmp).ok();
+        self.transfer_export(cx);
+        if !self.transfer.overwrite_confirmed(self.draft_revision) || std::fs::read(&export_tmp).ok() != export_before {
+            failures.push("导出到已存在文件首次点击没有停在确认而是直接覆盖".to_string());
+        }
+        let fade_export = self.draft.config.display.fade_out;
+        self.set_switch_field(SwitchField::FadeOut, !fade_export, cx);
+        self.transfer_export(cx);
+        if !self.transfer.overwrite_confirmed(self.draft_revision) || std::fs::read(&export_tmp).ok() != export_before {
+            failures.push("草稿变化后过期的导出覆盖确认仍然直接覆盖了文件".to_string());
+        }
+        self.select_page(Page::Gestures, cx);
+        self.select_page(Page::Transfer, cx);
+        self.transfer_export(cx);
+        if !self.transfer.overwrite_confirmed(self.draft_revision) || std::fs::read(&export_tmp).ok() != export_before {
+            failures.push("离开页面后过期的导出覆盖确认仍然直接覆盖了文件".to_string());
+        }
+        self.transfer_export(cx);
+        match std::fs::read_to_string(&export_tmp).map(|text| Config::from_toml(&text)) {
+            Ok(Ok(config)) if config.display.fade_out == !fade_export => {}
+            _ => failures.push("重新确认后的导出覆盖没有写入最新草稿".to_string()),
+        }
+        self.discard(window, cx);
         let _ = std::fs::remove_file(&export_tmp);
         let _ = std::fs::remove_file(settings::backup_path(&export_tmp));
 
@@ -1496,6 +1587,143 @@ impl AppShell {
                     _ => failures.push("普通保存没有先备份上一份文件".to_string()),
                 }
             }
+        }
+
+        // 12. 导入应用、导出与从备份恢复（全部在独立临时目标上，不碰传入副本）：
+        // 保留本机自启两项；修订号变化/离开页面后旧确认不能生效；备份可原样恢复。
+        self.select_page(Page::Transfer, cx);
+        let import_target = std::env::temp_dir().join(format!("strokeflow-gpui-selftest-import-{}.toml", std::process::id()));
+        let import_incoming = std::env::temp_dir().join(format!("strokeflow-gpui-selftest-incoming-{}.toml", std::process::id()));
+        let import_after_export = std::env::temp_dir().join(format!("strokeflow-gpui-selftest-after-export-{}.toml", std::process::id()));
+        for path in [&import_target, &import_incoming, &import_after_export] {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(settings::backup_path(path));
+        }
+        let import_backup = settings::backup_path(&import_target);
+        let mut local_config = Config::from_toml(
+            "[[gestures]]\nstroke = [\"W\"]\nname = \"本机规则\"\naction = { type = \"window\", op = \"close\" }\n",
+        )
+        .unwrap();
+        local_config.general.auto_start = false;
+        local_config.general.auto_start_elevated = false;
+        let local_text = local_config.to_toml();
+        let prepared = std::fs::write(&import_target, &local_text)
+            .map_err(|error| format!("准备导入隔离目标失败：{error}"))
+            .and_then(|()| {
+                let mut incoming = Config::from_toml(
+                    "[[gestures]]\nstroke = [\"N\", \"S\"]\nname = \"导入规则\"\naction = { type = \"window\", op = \"close\" }\n",
+                )
+                .unwrap();
+                incoming.general.auto_start = true;
+                incoming.general.auto_start_elevated = true;
+                incoming.general.disabled_apps = vec!["My Game.exe".to_string()];
+                incoming.recognizer.min_segment_px = 48.0;
+                portable::export_to(&import_incoming, &incoming)
+                    .map_err(|issue| format!("准备导入文件失败：{}", issue.message))
+                    .map(|()| incoming)
+            });
+        match prepared {
+            Err(error) => failures.push(error),
+            Ok(_incoming) => {
+                let previous_override = self.config_override.clone();
+                self.config_override = Some(import_target.clone());
+                self.import_input
+                    .update(cx, |state, cx| state.set_value(import_incoming.display().to_string(), window, cx));
+                self.on_import_path_change(cx);
+                self.transfer_preview(cx);
+                if self.transfer.preview.as_ref().is_none_or(|preview| !preview.issues.is_empty()) {
+                    failures.push("隔离导入文件预览失败".to_string());
+                } else {
+                    // 先让草稿变脏并留下一个确认，再改草稿让确认过期
+                    let fade = self.draft.config.display.fade_out;
+                    self.set_switch_field(SwitchField::FadeOut, !fade, cx);
+                    let target_before_confirm = std::fs::read(&import_target).ok();
+                    self.transfer_apply(window, cx);
+                    if self.transfer.confirm_apply_revision != Some(self.draft_revision)
+                        || std::fs::read(&import_target).ok() != target_before_confirm
+                    {
+                        failures.push("脏草稿首次点应用就写入了目标或没有记录确认修订号".to_string());
+                    }
+                    let show_name = self.draft.config.display.show_gesture_name;
+                    self.set_switch_field(SwitchField::ShowGestureName, !show_name, cx);
+                    self.transfer_apply(window, cx);
+                    if std::fs::read(&import_target).ok() != target_before_confirm {
+                        failures.push("草稿变化后过期的导入确认仍然应用了导入".to_string());
+                    }
+                    // 离开再回来，未完成的确认必须作废
+                    self.select_page(Page::Gestures, cx);
+                    self.select_page(Page::Transfer, cx);
+                    self.transfer_apply(window, cx);
+                    if std::fs::read(&import_target).ok() != target_before_confirm {
+                        failures.push("离开页面后过期的导入确认仍然应用了导入".to_string());
+                    }
+                    // 同一修订号下再点一次确认才真正应用
+                    self.transfer_apply(window, cx);
+                    if self.status_kind == StatusKind::Error {
+                        failures.push(format!("隔离导入应用失败：{}", self.status));
+                    } else {
+                        match std::fs::read_to_string(&import_target).map(|text| Config::from_toml(&text)) {
+                            Ok(Ok(config)) => {
+                                if config.gestures.len() != 1 || config.gestures[0].name.as_deref() != Some("导入规则") {
+                                    failures.push("导入应用后目标配置里没有导入的手势".to_string());
+                                }
+                                if config.general.auto_start || config.general.auto_start_elevated {
+                                    failures.push("导入应用把目标配置的本机开机自启两项改成了导入文件的值".to_string());
+                                }
+                                if config.recognizer.min_segment_px != 48.0
+                                    || config.general.disabled_apps != vec!["My Game.exe".to_string()]
+                                {
+                                    failures.push("导入应用没有写入导入文件的参数或含空格禁用名单".to_string());
+                                }
+                            }
+                            _ => failures.push("导入应用后的目标配置解析失败".to_string()),
+                        }
+                        match std::fs::read(&import_backup) {
+                            Ok(bytes) if bytes == local_text.as_bytes() => {}
+                            _ => failures.push("导入应用前没有把原目标配置完整备份到 .bak".to_string()),
+                        }
+                        if self.draft.config.general.auto_start || self.draft.config.general.auto_start_elevated {
+                            failures.push("导入后草稿没有保留本机的开机自启两项".to_string());
+                        }
+                        if !self.transfer.note.as_deref().is_some_and(|note| note.contains("副本")) {
+                            failures.push("副本模式导入完成的提示没有说明只写副本".to_string());
+                        }
+                        // 导入后导出当前草稿，核对导出的内容
+                        self.export_input
+                            .update(cx, |state, cx| state.set_value(import_after_export.display().to_string(), window, cx));
+                        self.on_export_path_change(cx);
+                        self.transfer_export(cx);
+                        match std::fs::read_to_string(&import_after_export).map(|text| Config::from_toml(&text)) {
+                            Ok(Ok(config)) if config.gestures.get(0).and_then(|rule| rule.name.as_deref()) == Some("导入规则") => {
+                                if config.general.auto_start || config.general.auto_start_elevated {
+                                    failures.push("导入后导出的配置没有保留本机开机自启两项".to_string());
+                                }
+                            }
+                            _ => failures.push("导入后的导出文件内容不对".to_string()),
+                        }
+                        // 用导入前的备份恢复目标配置
+                        self.import_input
+                            .update(cx, |state, cx| state.set_value(import_backup.display().to_string(), window, cx));
+                        self.on_import_path_change(cx);
+                        self.transfer_preview(cx);
+                        self.transfer_apply(window, cx);
+                        match std::fs::read_to_string(&import_target).map(|text| Config::from_toml(&text)) {
+                            Ok(Ok(config))
+                                if config.gestures.len() == 1
+                                    && config.gestures[0].name.as_deref() == Some("本机规则")
+                                    && !config.general.auto_start
+                                    && !config.general.auto_start_elevated => {}
+                            _ => failures.push("从备份恢复后的目标配置与导入前不一致".to_string()),
+                        }
+                    }
+                }
+                self.config_override = previous_override;
+                self.transfer = TransferState::default();
+            }
+        }
+        for path in [&import_target, &import_incoming, &import_after_export] {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(settings::backup_path(path));
         }
 
         // 收尾：确认传入副本和既有备份始终没被碰过，清掉自测自己的临时文件
@@ -1856,12 +2084,10 @@ impl AppShell {
             .border_l_1()
             .border_color(theme.border);
         let Some(raw) = self.active_selected() else {
-            return panel.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("在左侧选中一条规则后，在这里查看和修改名称、启用状态。当前筛选下没有可编辑的规则。"),
-            );
+            let visible = self.visible();
+            let filter_active = !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All;
+            let prompt = no_selection_text(self.draft.config.gestures.len(), visible.len(), filter_active);
+            return panel.child(div().text_sm().text_color(theme.muted_foreground).child(prompt));
         };
         let Some(rule) = self.draft.config.gestures.get(raw) else { return panel };
         let name_text = rule.name.clone().unwrap_or_default();
@@ -2248,7 +2474,11 @@ impl AppShell {
             ));
         }
         daemon_card = daemon_card.child(self.hint_line(
-            "改动保存后立即生效，不用重启 strokeflow；保存会按当前内容重写配置文件，原文件里的注释会丢失，上一份原文件留在备份里。",
+            "保存到正式配置后立即生效、常驻进程会自动重新加载，不用重启 strokeflow；使用配置副本试用时只写副本，不会改动真实配置或常驻进程。保存会按当前内容重写配置文件，原文件里的注释会丢失，上一份原文件留在备份里。",
+            cx,
+        ));
+        daemon_card = daemon_card.child(self.hint_line(
+            "当前阶段说明：托盘菜单与左键双击仍打开旧版设置入口；托盘接入 GPUI 在阶段 5 完成。",
             cx,
         ));
 
@@ -2288,10 +2518,12 @@ impl AppShell {
         let lines = [
             "strokeflow 是全局鼠标手势工具：按住起手鼠标键（默认右键）在屏幕上划出方向，松开即执行对应动作；常驻在托盘。",
             "第一次使用：托盘右键四项——暂停 / 继续（括号内是当前快捷键）、设置、快速入门、退出；左键双击托盘图标打开设置，单击不弹菜单。",
-            "改配置的流程：改动先落在草稿里；底栏「保存」立即生效（常驻进程会自动重新加载），「放弃修改」回到上次保存的内容。所有错误都内联显示，不弹窗报错。",
-            "录制怎么用：点新建 / 重录即进入录制；按住实际鼠标键画、松开只预览，可直接连续画、最后一笔为准、不设超时；点「保存录制」才结束并把最后一笔写入草稿（仍由底栏「保存」写盘）；「取消录制」、关窗、或设置窗口有焦点时按 Esc 作废。",
-            "场景与多程序：同一场景可挂多个程序/进程，可单独启停、打开程序所在文件夹、复制程序配置；两个场景命中同一窗口且起手键、修饰键、方向都相同时，保存会拦下并提示（运行期并列不触发）。",
+            "当前阶段说明：托盘菜单与左键双击仍打开旧版设置入口；GPUI 设置界面尚未接入托盘，托盘接入与单文件整合在阶段 5 完成。",
+            "改配置的流程：改动先落在草稿里；底栏「保存」写盘，保存到正式配置后常驻进程会自动重新加载生效，「放弃修改」回到上次保存的内容。使用配置副本试用时保存只写副本，不会改动真实配置、常驻进程或系统自启。所有错误都内联显示，不弹窗报错。",
+            "录制（阶段 3 尚未接入，当前录制页只占位）：计划点新建 / 重录即进入录制；按住实际鼠标键画、松开只预览，可直接连续画、最后一笔为准、不设超时；点「保存录制」才结束并把最后一笔写入草稿（仍由底栏「保存」写盘）；「取消录制」、关窗、或设置窗口有焦点时按 Esc 作废。",
+            "场景（阶段 3 才可编辑）：当前只能按已有场景筛选和查看；计划支持同一场景挂多个程序/进程、单独启停、打开程序所在文件夹、复制程序配置。跨场景命中同一窗口且起手键、修饰键、方向都相同时，保存会被现有校验拦下并提示（运行期并列不触发）。",
             "一次性提权在「选项 → 通用」：显示当前权限，区分等待 UAC / 成功 / 取消 / 失败原因；「开机自启时以管理员身份运行」是独立的另一项，默认关。",
+            "导入导出：导入会替换手势、场景、参数、显示与快捷键/禁用名单，本机的「开机自动运行」和「开机自启时以管理员身份运行」两项保留当前已保存设置；原配置先备份到同目录 .bak，写盘是原子的。",
             "配置文件位置：%APPDATA%\\strokeflow\\config.toml；保存前会把上一份原文件备份为同目录的 config.toml.bak，写盘先临时文件再原子替换。",
         ];
         let mut list = div().flex().flex_col().gap_2();
@@ -2494,7 +2726,10 @@ impl AppShell {
                 .items_center()
                 .gap_3()
                 .child(pick_button)
-                .child(self.hint_line("拾取：按住左键拖到目标窗口上松开，填它的进程名与路径；只影响这里的模拟，不改配置。", cx)),
+                .child(self.hint_line(
+                    "拾取时序：点「拾取窗口」后，再在目标窗口上按住左键拖动并松开（会用之后这一次拖动，不是刚才点按钮的那一下）；15 秒内没按住会取消。只读取窗口信息，不改配置。",
+                    cx,
+                )),
         );
         content = content.child(input_card);
 
@@ -2546,6 +2781,10 @@ impl AppShell {
         let theme = cx.theme();
         let mut content = div().flex().flex_col().gap_3().pb_4();
         let config_path = model::config_path(self.config_override.as_deref());
+        let machine_autostart = match &config_path {
+            Ok(path) => self.machine_autostart(path),
+            Err(_) => (self.draft.saved.general.auto_start, self.draft.saved.general.auto_start_elevated),
+        };
 
         // 导入
         let mut import_card = self
@@ -2584,6 +2823,9 @@ impl AppShell {
             for (label, value) in self.transfer.summary_rows() {
                 preview_card = preview_card.child(self.about_field(&label, value, None, cx));
             }
+            for (label, value) in transfer::import_scope_rows(machine_autostart) {
+                preview_card = preview_card.child(self.about_field(&label, value, None, cx));
+            }
             if preview.issues.is_empty() {
                 preview_card = preview_card.child(self.hint_line("检查通过：这份配置可以写进来。", cx));
             } else {
@@ -2600,7 +2842,7 @@ impl AppShell {
         if let Some(note) = &self.transfer.note {
             import_card = import_card.child(self.notice_box(note.clone(), theme.success, cx));
         }
-        if self.transfer.confirm_apply {
+        if self.is_dirty() && self.transfer.apply_confirmed(self.draft_revision) {
             import_card = import_card.child(self.notice_box(
                 "草稿里有没保存的改动，应用导入会把它们丢掉。再点一次「确认应用」就真的覆盖。",
                 theme.warning,
@@ -2627,7 +2869,10 @@ impl AppShell {
             });
         import_card = import_card
             .child(div().flex().items_center().gap_2().child(apply_button).child(cancel_button))
-            .child(self.hint_line("导入会整份替换当前配置；原文件先备份到同目录的 .bak，写盘是原子的。导入只改配置文件，不动开机自启那一项。", cx));
+            .child(self.hint_line(
+                "导入范围：手势、场景、参数、显示、暂停/继续快捷键与禁用手势的应用以导入文件为准；本机的「开机自动运行」与「开机自启时以管理员身份运行」两项沿用当前已保存设置，导入文件里的这两项会被忽略，不会悄悄改动机器启动项。原文件先备份到同目录的 .bak，写盘是原子的。",
+                cx,
+            ));
         content = content.child(import_card);
 
         // 导出
@@ -2658,8 +2903,12 @@ impl AppShell {
                 None,
                 cx,
             ));
-        if self.transfer.confirm_overwrite {
-            export_card = export_card.child(self.notice_box("这个文件已经存在：再点一次「导出」就把它覆盖掉。", theme.warning, cx));
+        if self.transfer.overwrite_confirmed(self.draft_revision) {
+            export_card = export_card.child(self.notice_box(
+                "这个文件已经存在：再点一次「导出」就把它覆盖掉。草稿或页面一旦变化，需要重新确认。",
+                theme.warning,
+                cx,
+            ));
         }
         export_card = export_card.child(self.hint_line(
             "不能导到当前配置文件、它的备份文件或非 .toml 文件；导出目标不能是当前配置文件。",
@@ -2941,6 +3190,7 @@ pub fn mount(
         opacity_error: None,
         scene_filter: SceneFilter::All,
         dirty_rules: BTreeSet::new(),
+        draft_revision: 0,
         test: TestPanel::default(),
         test_process: test_process.clone(),
         test_path: test_path.clone(),
@@ -3034,8 +3284,18 @@ mod tests {
         assert_eq!(opacity_to_text(0.5), "50");
         assert_eq!(opacity_to_text(0.555), "55.5");
         assert!(parse_opacity_percent("abc").is_err());
+        assert!(parse_opacity_percent("五十").is_err());
         assert!(parse_opacity_percent("101").is_err());
         assert!(parse_opacity_percent("-1").is_err());
+    }
+
+    #[test]
+    fn selection_hint_distinguishes_empty_filter_from_no_selection() {
+        assert!(no_selection_text(219, 219, false).contains("在左侧选中一条规则"));
+        assert!(!no_selection_text(219, 219, false).contains("没有可编辑"));
+        assert!(no_selection_text(219, 0, true).contains("没有匹配的手势"));
+        assert!(no_selection_text(0, 0, false).contains("还没有手势规则"));
+        assert!(no_selection_text(3, 0, false).contains("没有可显示"));
     }
 
     #[test]

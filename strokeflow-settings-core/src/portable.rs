@@ -68,11 +68,21 @@ pub fn import_from(path: &Path) -> Result<ImportPreview, String> {
 ///
 /// 预览里带着校验问题的配置一律拒绝：写进去会让常驻进程读到一份保存不了的配置。
 /// 现有配置不存在时没有东西可丢，直接写盘。
+///
+/// 开机自启两项（`auto_start` 与 `auto_start_elevated`）始终沿用目标配置里本机已保存的值，
+/// 不被导入文件覆盖：常驻进程热重载时会按配置同步系统启动项，导入不能悄悄改动机器自启。
 pub fn apply_import(config_path: &Path, preview: &ImportPreview) -> Result<(), Issue> {
     if let Some(issue) = preview.issues.first() {
         return Err(issue.clone());
     }
-    write_config_file(config_path, &preview.config)
+    let mut config = preview.config.clone();
+    if let Ok(existing) = std::fs::read_to_string(config_path).map(|text| Config::from_toml(&text)) {
+        if let Ok(existing) = existing {
+            config.general.auto_start = existing.general.auto_start;
+            config.general.auto_start_elevated = existing.general.auto_start_elevated;
+        }
+    }
+    write_config_file(config_path, &config)
 }
 
 /// 配置的数量摘要：只数数量与类别，不看具体内容。
@@ -320,6 +330,32 @@ action = { type = "window", op = "close" }
         apply_import(&target, &preview).unwrap();
         let written = Config::from_toml(&std::fs::read_to_string(&target).unwrap()).unwrap();
         assert!(written.gestures[0].scene.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applying_an_import_keeps_the_target_machine_autostart_flags() {
+        let dir = temp_dir("keep-autostart");
+        let source = dir.join("incoming.toml");
+        let target = dir.join("config.toml");
+        let mut incoming = sample();
+        incoming.general.auto_start = true;
+        incoming.general.auto_start_elevated = true;
+        let mut local = sample();
+        local.general.auto_start = false;
+        local.general.auto_start_elevated = false;
+        std::fs::write(&source, incoming.to_toml()).unwrap();
+        std::fs::write(&target, local.to_toml()).unwrap();
+
+        let preview = import_from(&source).unwrap();
+        assert!(preview.config.general.auto_start && preview.config.general.auto_start_elevated);
+        apply_import(&target, &preview).unwrap();
+
+        let written = Config::from_toml(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert!(!written.general.auto_start, "导入不能打开本机的开机自动运行");
+        assert!(!written.general.auto_start_elevated, "导入不能打开本机的开机自启管理员");
+        assert_eq!(written.gestures, incoming.gestures);
+        assert_eq!(std::fs::read_to_string(backup_path(&target)).unwrap(), local.to_toml());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

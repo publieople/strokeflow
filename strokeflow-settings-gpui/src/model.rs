@@ -929,17 +929,15 @@ pub fn parse_keys(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 禁用名单写法：逗号或换行分隔，一律只取可执行文件名。
+/// 禁用名单写法：逗号、分号或换行分隔，一律只取可执行文件名。
+///
+/// 不再按空白拆开：Windows 可执行文件名本身可以带空格（如 `My Game.exe`），
+/// 空白拆分会在其他字段联动重写配置时把名单悄悄拆坏。
 pub fn parse_process_list(text: &str) -> Vec<String> {
     text.split([',', '，', '\n', '\r', ';', '；'])
-        .flat_map(|part| {
-            if part.contains(['\\', '/']) {
-                vec![part.trim().to_string()]
-            } else {
-                part.split_whitespace().map(str::to_string).collect::<Vec<_>>()
-            }
-        })
-        .map(|part| process_of(&part))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(process_of)
         .filter(|part| !part.is_empty())
         .collect()
 }
@@ -963,10 +961,13 @@ fn parse_count(field: TextField, text: &str) -> Result<usize, FieldError> {
 }
 
 /// 颜色写法：`#RRGGBB`（不透明）或 `#RRGGBBAA`。
+///
+/// 先确认内容全是 ASCII 十六进制字符再切片：直接按字节下标切非 ASCII 文本会 panic，
+/// 也会让用户输入非法颜色时丢掉整份草稿。
 pub fn parse_color(field: TextField, text: &str) -> Result<[u8; 4], FieldError> {
     let error = || FieldError { field, message: format!("{}写成 #RRGGBB 或 #RRGGBBAA", field.label()) };
     let hex = text.trim().trim_start_matches('#');
-    if hex.len() != 6 && hex.len() != 8 {
+    if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(error());
     }
     let channel = |index: usize| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).map_err(|_| error());
@@ -976,18 +977,21 @@ pub fn parse_color(field: TextField, text: &str) -> Result<[u8; 4], FieldError> 
 
 // ── 规则 ──────────────────────────────────────────────────────────
 
-/// 新规则的初值：方向序列这轮只能靠录制录入，先给一段向右的，保存前用户可以改起手键、修饰键和作用范围。
+/// 新规则的初值：空白且默认停用，不带任何会立即生效的预置手势或动作。
+///
+/// 方向序列只能靠录制录入；阶段 3 起「新建」会先进入录制，这里保留空白规则让未录制的内容
+/// 无法通过校验写盘，不再预置一条启用着的「右键向右 Ctrl+C」占位规则。
 pub fn new_rule() -> GestureRule {
     GestureRule {
-        stroke: vec![Direction::E],
+        stroke: Vec::new(),
         modifiers: Vec::new(),
         trigger: TriggerKey::Right,
         execute_on_modifier: false,
-        enabled: true,
+        enabled: false,
         name: None,
         app: None,
         scene: None,
-        action: Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".to_string(), "c".to_string()]) },
+        action: Action::Keys { sequence: KeySequence::Chord(Vec::new()) },
     }
 }
 
@@ -1615,6 +1619,63 @@ action = { type = "volume", delta = 2 }
         assert_eq!(parse_color(TextField::ColorRight, "2F5BFF").unwrap(), [47, 91, 255, 255]);
         assert!(parse_color(TextField::ColorRight, "#12345").is_err());
         assert!(parse_color(TextField::ColorRight, "#gg0000").is_err());
+        // 非 ASCII 文本不能触发按字节切片 panic，也要按格式错误拒绝
+        for bad in ["#红色", "#红红红", "红色", "＃2f5bff", "#2f5bff红", "#2f5bff00红"] {
+            let error = parse_color(TextField::ColorRight, bad).unwrap_err();
+            assert!(error.message.contains("#RRGGBB"), "{bad}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_process_name_with_spaces_survives_other_option_edits() {
+        let mut config = config();
+        config.general.disabled_apps = vec!["My Game.exe".to_string(), "Other Tool.exe".to_string()];
+        let mut draft = Draft::new(config.clone());
+
+        // 只改最小分段距离：名单不能被重新解析拆成 My / Game.exe
+        draft.set_option_text(TextField::MinSegmentPx, "48".to_string());
+        assert_eq!(draft.config.general.disabled_apps, vec!["My Game.exe", "Other Tool.exe"]);
+        assert!(gesture_core::config::app_disabled(&draft.config.general.disabled_apps, Some("My Game.exe")));
+        assert!(draft.options_errors.is_empty());
+
+        // 名单文本本身也按逗号/分号/换行分隔，含空格的名字原样保留
+        draft.set_option_text(TextField::DisabledApps, "My Game.exe; 另一个 程序.exe\nGame.exe".to_string());
+        assert_eq!(
+            draft.config.general.disabled_apps,
+            vec!["My Game.exe", "另一个 程序.exe", "Game.exe"]
+        );
+        assert_eq!(draft.options.disabled_apps, "My Game.exe; 另一个 程序.exe\nGame.exe");
+    }
+
+    #[test]
+    fn a_non_ascii_color_is_reported_and_keeps_the_last_valid_config_and_draft() {
+        let mut config = config();
+        config.display.path_color_right = [47, 91, 255, 255];
+        let mut draft = Draft::new(config.clone());
+        draft.set_option_text(TextField::ColorRight, "#红色".to_string());
+        assert_eq!(draft.config.display.path_color_right, [47, 91, 255, 255]);
+        assert_eq!(draft.options.path_color_right, "#红色");
+        assert_eq!(draft.options_errors.len(), 1);
+        assert_eq!(draft.options_errors[0].field, TextField::ColorRight);
+        assert!(draft.is_dirty());
+        assert!(draft.blocked().is_some());
+
+        // 其他非 ASCII 文本输入也不 panic：数字字段留错误、文本字段原样记录
+        for (field, text) in [
+            (TextField::MinSegmentPx, "二十"),
+            (TextField::Fuzz, "一"),
+            (TextField::PauseHotkey, "控制+切换"),
+            (TextField::DisabledApps, "我的 游戏.exe"),
+        ] {
+            draft.set_option_text(field, text.to_string());
+            assert_eq!(field.get(&draft.options), text);
+        }
+        assert!(draft.options_errors.iter().any(|error| error.field == TextField::MinSegmentPx));
+        assert!(draft.options_errors.iter().any(|error| error.field == TextField::Fuzz));
+
+        draft.revert();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.options.path_color_right, "#2f5bffff");
     }
 
     #[test]
@@ -1626,6 +1687,13 @@ action = { type = "volume", delta = 2 }
         assert_eq!(added, 3);
         assert_eq!(draft.selected(), Some(3));
         assert_eq!(draft.visible.len(), 4);
+        // 新增不再预置一条启用着的「右键向右 Ctrl+C」规则：空白、停用、保存会被校验拦下
+        let fresh = &draft.config.gestures[added];
+        assert!(fresh.stroke.is_empty());
+        assert!(fresh.modifiers.is_empty());
+        assert!(!fresh.enabled);
+        assert!(matches!(fresh.action, Action::Keys { ref sequence } if sequence.chords().iter().all(|chord| chord.is_empty())));
+        assert!(settings::validate(&draft.config).is_err());
 
         let copied = draft.copy_rule(0).unwrap();
         assert_eq!(copied, 1);
