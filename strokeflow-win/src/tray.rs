@@ -168,6 +168,8 @@ pub fn run() {
         )
         .expect("创建托盘窗口失败");
         TRAY_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+        // 提权结果事件要一直活到退出：设置界面靠它区分成功、取消与失败
+        let _outcome_events = crate::elevate::create_outcome_events();
         listen_for_elevate();
 
         // 托盘图标取自 exe 资源；进程没有 DPI 感知，SM_CXSMICON 永远是 96 DPI 下的值，得按系统 DPI 放大
@@ -219,9 +221,18 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         return LRESULT(0);
     }
     if msg == ELEVATE_MESSAGE {
-        // 拉起成功才退出：用户取消 UAC 时当前实例照常运行
-        if crate::elevate::relaunch_as_admin() {
-            PostQuitMessage(0);
+        // 拉起成功才退出：用户取消 UAC 时当前实例照常运行；结果回告给设置界面
+        match crate::elevate::relaunch_as_admin_result() {
+            Ok(()) => {
+                crate::elevate::report_outcome(crate::elevate::ElevateOutcome::Started);
+                PostQuitMessage(0);
+            }
+            Err(crate::elevate::RelaunchError::Cancelled) => {
+                crate::elevate::report_outcome(crate::elevate::ElevateOutcome::Cancelled);
+            }
+            Err(crate::elevate::RelaunchError::Failed(_)) => {
+                crate::elevate::report_outcome(crate::elevate::ElevateOutcome::Failed);
+            }
         }
         return LRESULT(0);
     }

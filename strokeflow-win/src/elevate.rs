@@ -5,19 +5,119 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
     TOKEN_QUERY,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, ResetEvent, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// 新实例带上它才允许顶替正在运行的实例：等旧实例退出后接手单实例互斥量。
 pub const TAKEOVER_ARG: &str = "--takeover";
+
+/// 提权重启尝试的结果：常驻进程通过按配置目录命名的结果事件回告设置界面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevateOutcome {
+    Started,
+    Cancelled,
+    Failed,
+}
+
+/// 常驻进程持有的结果事件句柄；进程退出前不能丢。
+pub struct OutcomeEvents {
+    handles: [HANDLE; 3],
+}
+
+impl Drop for OutcomeEvents {
+    fn drop(&mut self) {
+        for handle in self.handles {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// 常驻进程启动时建好三个结果事件（成功启动 / UAC 取消 / 启动失败）。
+pub fn create_outcome_events() -> Option<OutcomeEvents> {
+    let names = outcome_event_names(&std::env::var("APPDATA").unwrap_or_default().to_lowercase());
+    let mut handles = [HANDLE::default(); 3];
+    for (index, name) in names.iter().enumerate() {
+        match unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) } {
+            Ok(handle) => handles[index] = handle,
+            Err(_) => {
+                for created in handles.iter().take(index) {
+                    let _ = unsafe { CloseHandle(*created) };
+                }
+                return None;
+            }
+        }
+    }
+    Some(OutcomeEvents { handles })
+}
+
+/// 常驻进程弹出 UAC 并拿到结果后，点亮相应的结果事件告诉设置界面。
+pub fn report_outcome(outcome: ElevateOutcome) {
+    let names = outcome_event_names(&std::env::var("APPDATA").unwrap_or_default().to_lowercase());
+    for (index, name) in names.iter().enumerate() {
+        let wanted = matches!(
+            (index, outcome),
+            (0, ElevateOutcome::Started) | (1, ElevateOutcome::Cancelled) | (2, ElevateOutcome::Failed)
+        );
+        if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) } {
+            if wanted {
+                let _ = unsafe { SetEvent(event) };
+            } else {
+                let _ = unsafe { ResetEvent(event) };
+            }
+            let _ = unsafe { CloseHandle(event) };
+        }
+    }
+}
+
+/// 设置界面发起新的提权请求前，把上一次残留的结果事件清掉。
+pub fn reset_outcome() {
+    let names = outcome_event_names(&std::env::var("APPDATA").unwrap_or_default().to_lowercase());
+    for name in &names {
+        if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) } {
+            let _ = unsafe { ResetEvent(event) };
+            let _ = unsafe { CloseHandle(event) };
+        }
+    }
+}
+
+/// 设置界面读走最近一次提权结果；还没有结果或常驻进程是旧版本时返回 None。
+pub fn take_outcome() -> Option<ElevateOutcome> {
+    let names = outcome_event_names(&std::env::var("APPDATA").unwrap_or_default().to_lowercase());
+    let outcomes = [ElevateOutcome::Started, ElevateOutcome::Cancelled, ElevateOutcome::Failed];
+    for (name, outcome) in names.iter().zip(outcomes) {
+        let access = EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE;
+        let Ok(event) = (unsafe { OpenEventW(access, false, PCWSTR(name.as_ptr())) }) else {
+            continue;
+        };
+        let signaled = unsafe { WaitForSingleObject(event, 0) == WAIT_OBJECT_0 };
+        if signaled {
+            let _ = unsafe { ResetEvent(event) };
+        }
+        let _ = unsafe { CloseHandle(event) };
+        if signaled {
+            return Some(outcome);
+        }
+    }
+    None
+}
+
+fn outcome_event_names(config_dir: &str) -> [Vec<u16>; 3] {
+    let hash = fnv1a(config_dir);
+    [
+        wide(&format!("Local\\strokeflow-elevate-started-{hash:016x}")),
+        wide(&format!("Local\\strokeflow-elevate-cancelled-{hash:016x}")),
+        wide(&format!("Local\\strokeflow-elevate-failed-{hash:016x}")),
+    ]
+}
 
 /// 常驻进程启动时建好事件，句柄要一直留着：设置界面发的信号靠它收着。
 pub fn request_event() -> HANDLE {
@@ -99,15 +199,23 @@ pub fn is_admin_account() -> bool {
     }
 }
 
-/// 用 runas 重新拉起自己（会弹 UAC）；用户取消或启动失败时返回 false，当前实例照常运行。
-pub fn relaunch_as_admin() -> bool {
+/// 用 runas 重新拉起自己失败的两种情形：用户关了 UAC，或者启动本身出错。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaunchError {
+    Cancelled,
+    Failed(String),
+}
+
+/// 用 runas 重新拉起自己（会弹 UAC）；成功返回 Ok，取消与失败分开报原因，当前实例照常运行。
+pub fn relaunch_as_admin_result() -> Result<(), RelaunchError> {
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return Err(RelaunchError::Failed("取不到本程序路径".to_string()));
     };
     let operation = wide("runas");
     let file = wide(&exe.to_string_lossy());
     let parameters = wide(TAKEOVER_ARG);
-    // ShellExecute 的返回值大于 32 才算成功；用户取消 UAC 时是 ERROR_CANCELLED（1223）
+    // ShellExecute 的返回值大于 32 才算成功；用户取消 UAC 时错误码是 ERROR_CANCELLED（1223）
+    unsafe { SetLastError(Default::default()) };
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -118,7 +226,22 @@ pub fn relaunch_as_admin() -> bool {
             SW_SHOWNORMAL,
         )
     };
-    result.0 as isize > 32
+    if result.0 as isize > 32 {
+        return Ok(());
+    }
+    let code = unsafe { GetLastError() }.0;
+    if code == 1223 {
+        Err(RelaunchError::Cancelled)
+    } else {
+        Err(RelaunchError::Failed(format!(
+            "无法以管理员身份启动 strokeflow（ShellExecute 失败，错误码 {code}）"
+        )))
+    }
+}
+
+/// 兼容旧调用：只关心起没起来。
+pub fn relaunch_as_admin() -> bool {
+    relaunch_as_admin_result().is_ok()
 }
 
 fn event_name(config_dir: &str) -> Vec<u16> {
@@ -148,6 +271,20 @@ mod tests {
         assert!(open_failure(2).contains("没有在监听"), "{}", open_failure(2));
         assert!(open_failure(5).contains("拒绝访问"), "{}", open_failure(5));
         assert!(open_failure(87).contains("87"), "{}", open_failure(87));
+    }
+
+    #[test]
+    fn the_outcome_events_are_named_after_the_config_directory() {
+        let names = outcome_event_names("c:\\users\\a\\appdata\\roaming");
+        assert_eq!(names.len(), 3);
+        let rendered: Vec<String> = names
+            .iter()
+            .map(|name| String::from_utf16_lossy(&name[..name.len() - 1]))
+            .collect();
+        assert!(rendered.iter().all(|name| name.starts_with("Local\\strokeflow-elevate-")));
+        assert!(rendered.iter().all(|name| name != &rendered[0] || rendered.iter().filter(|other| *other == &rendered[0]).count() == 1));
+        let other = outcome_event_names("d:\\test\\appdata");
+        assert_ne!(names, other);
     }
 
     #[test]

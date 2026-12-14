@@ -688,12 +688,21 @@ pub fn elevation() -> Elevation {
     }
 }
 
+/// 提权重启尝试的结果（成功启动 / 用户取消 UAC / 启动失败）。
+pub use strokeflow_win::elevate::ElevateOutcome as ElevationOutcome;
+
+/// 读走最近一次提权尝试的结果；还没结果或常驻进程是旧版本时返回 None。
+pub fn elevation_outcome() -> Option<ElevationOutcome> {
+    strokeflow_win::elevate::take_outcome()
+}
+
 /// 通知正在跑的常驻进程提权重启：UAC 由它自己弹，用户取消时它照常运行。失败一律说清原因，不静默。
 pub fn elevate() -> Result<String, String> {
     let pid = our_resident()?;
     if elevation().state == State::Elevated {
         return Err("strokeflow 已经以管理员身份运行，不用再提权".to_string());
     }
+    strokeflow_win::elevate::reset_outcome();
     strokeflow_win::elevate::request()?;
     Ok(format!("已通知 strokeflow（PID {pid}）"))
 }
