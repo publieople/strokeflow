@@ -238,16 +238,57 @@ pub fn empty_config() -> Config {
     gesture_core::defaults::empty_config()
 }
 
-/// 读配置。给了 `--config` 时只读那个文件，不存在就按出厂默认；没给就走 core 的读取。
-pub fn load(override_path: Option<&Path>) -> Result<Config, String> {
-    let Some(path) = override_path else {
-        return settings::load();
-    };
-    if !path.exists() {
-        return Ok(settings::default_config());
+/// 磁盘配置在最近一次成功加载/写入时的内容；`Missing` 表示当时文件不存在。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskFileState {
+    Missing,
+    Present(Vec<u8>),
+}
+
+/// 一次读取的结果：配置草稿与同一份磁盘内容基线，不二次读取。
+pub struct LoadedConfig {
+    pub config: Config,
+    pub baseline: DiskFileState,
+}
+
+fn state_of(bytes: Option<Vec<u8>>) -> DiskFileState {
+    match bytes {
+        Some(bytes) => DiskFileState::Present(bytes),
+        None => DiskFileState::Missing,
     }
-    let text = std::fs::read_to_string(path).map_err(|error| format!("读配置失败（{error}）"))?;
-    Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）"))
+}
+
+/// 只读当前磁盘状态（读失败按缺失返回；恢复/冲突流程会再单独读盘核实，不会据此写盘）。
+pub fn disk_state(override_path: Option<&Path>) -> DiskFileState {
+    let Ok(path) = config_path(override_path) else {
+        return DiskFileState::Missing;
+    };
+    state_of(std::fs::read(path).ok())
+}
+
+/// 读配置并同时给出同一次读取的原始字节基线。给了 `--config` 时只读那个文件，不存在就按出厂默认。
+pub fn load_with_baseline(override_path: Option<&Path>) -> Result<LoadedConfig, String> {
+    let Some(path) = override_path else {
+        let (config, bytes) = settings::load_with_baseline()?;
+        return Ok(LoadedConfig { config, baseline: state_of(bytes) });
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes).map_err(|error| format!("读配置失败（{error}）"))?;
+            let config = Config::from_toml(text).map_err(|error| format!("配置解析失败（{error}）"))?;
+            Ok(LoadedConfig { config, baseline: DiskFileState::Present(bytes) })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
+            config: settings::default_config(),
+            baseline: DiskFileState::Missing,
+        }),
+        Err(error) => Err(format!("读配置失败（{error}）")),
+    }
+}
+
+/// 兼容调用方：只取配置。
+pub fn load(override_path: Option<&Path>) -> Result<Config, String> {
+    load_with_baseline(override_path).map(|loaded| loaded.config)
 }
 
 // ── 搜索过滤 ──────────────────────────────────────────────────────
@@ -2147,6 +2188,30 @@ action = { type = "volume", delta = 2 }
         draft.select(Some(1));
         draft.select(Some(0));
         assert!(draft.editor.as_ref().is_some_and(|editor| editor.action_error.is_none()));
+    }
+
+    #[test]
+    fn load_with_baseline_keeps_the_exact_bytes_it_parsed() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-gpui-model-baseline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("send_text.toml");
+        let text = r#"
+[[gestures]]
+stroke = ["E"]
+name = "发文本"
+action = { type = "send_text", text = "你好" }
+"#;
+        std::fs::write(&path, text).unwrap();
+        let loaded = load_with_baseline(Some(&path)).unwrap();
+        assert!(matches!(&loaded.config.gestures[0].action, gesture_core::action::Action::SendText { text } if text == "你好"));
+        assert_eq!(loaded.baseline, DiskFileState::Present(text.as_bytes().to_vec()));
+        let changed = format!("{text}\n# changed\n");
+        std::fs::write(&path, &changed).unwrap();
+        let reloaded = load_with_baseline(Some(&path)).unwrap();
+        assert_ne!(reloaded.baseline, loaded.baseline);
+        assert_eq!(reloaded.baseline, DiskFileState::Present(changed.into_bytes()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

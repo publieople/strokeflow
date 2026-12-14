@@ -4,7 +4,7 @@
 //! 所以常驻进程、托盘与设置界面能跨进程互相定位；不同配置目录互不干扰。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCWSTR};
@@ -23,6 +23,28 @@ use crate::wide;
 
 /// 启动预热后记录设置进程号，常驻进程退出时等它完成抢锁再发退出信号，避免漏掉刚启动的进程。
 static PREWARM_CHILD: AtomicU32 = AtomicU32::new(0);
+/// 托盘/常驻进程已开始退出握手；预热线程看到它就不再拉起新的设置进程。
+static SETTINGS_EXITING: AtomicBool = AtomicBool::new(false);
+/// 预热真正 spawn 前持锁检查退出标志，避免退出握手和拉起同时发生留下孤立 GPUI。
+static PREWARM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 设置端确认存在未保存草稿后最多再等这么久；超时就按兜底退出并记录日志，绝不无限挂住退出线程。
+pub const BLOCKED_QUIT_WAIT_LIMIT: Duration = Duration::from_secs(180);
+
+/// 开始退出握手：先持锁拦住正在 spawn 的预热线程，再置位退出标志。
+pub fn begin_settings_exit() {
+    let _guard = PREWARM_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    SETTINGS_EXITING.store(true, Ordering::SeqCst);
+}
+
+/// 退出被用户取消：允许后续预热继续工作。
+pub fn cancel_settings_exit() {
+    SETTINGS_EXITING.store(false, Ordering::SeqCst);
+}
+
+pub fn settings_exit_in_progress() -> bool {
+    SETTINGS_EXITING.load(Ordering::SeqCst)
+}
 
 /// 设置界面单实例互斥量的宽字符名（与设置核心 acquire 共用）。
 pub fn settings_instance_wide_name() -> Vec<u16> {
@@ -150,6 +172,9 @@ pub fn request_settings_quit(initial_timeout: std::time::Duration) -> SettingsQu
             if !blocked_seen && started.elapsed() >= initial_timeout {
                 return finish(SettingsQuitOutcome::TimedOut);
             }
+        } else if started.elapsed() >= BLOCKED_QUIT_WAIT_LIMIT {
+            eprintln!("strokeflow: 等待设置界面处理草稿超过 {} 秒，按超时兜底退出", BLOCKED_QUIT_WAIT_LIMIT.as_secs());
+            return finish(SettingsQuitOutcome::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -201,15 +226,28 @@ pub fn start_settings_prewarm() {
         return;
     }
     let _ = std::thread::Builder::new().name("strokeflow-prewarm".into()).spawn(move || {
+        if settings_exit_in_progress() {
+            return;
+        }
         // 已有设置实例时不要抢着起第二个：等它退出（重启/提权交接，可能正显示未保存草稿确认框），
-        // 最多等 60 秒；超过仍在使用旧实例就跳过，避免空转。
+        // 最多等 60 秒；退出握手开始就立刻放弃，避免退出后又拉起孤立窗口。
         let deadline = Instant::now() + Duration::from_secs(60);
         while settings_instance_running() {
+            if settings_exit_in_progress() {
+                return;
+            }
             if Instant::now() >= deadline {
                 eprintln!("strokeflow: 已有设置界面在运行，跳过预热");
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if settings_exit_in_progress() {
+            return;
+        }
+        let _guard = PREWARM_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if settings_exit_in_progress() {
+            return;
         }
         let mut command = std::process::Command::new(&gpui);
         command.arg("--resident");
@@ -231,6 +269,7 @@ pub fn start_settings_prewarm() {
 
 /// 常驻引擎退出/重启时关闭对应的设置窗口与通道；先等刚拉起的预热进程拿到锁，再发退出信号并等它释放。
 pub fn shutdown_settings_ui(timeout: Duration) -> bool {
+    begin_settings_exit();
     let child = PREWARM_CHILD.swap(0, Ordering::SeqCst);
     if child != 0 && !settings_instance_running() {
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -320,4 +359,19 @@ pub fn own_window_hwnd_value() -> isize {
 pub fn own_window_state() -> (bool, bool) {
     let Some(hwnd) = own_window() else { return (false, false) };
     unsafe { (IsIconic(hwnd).as_bool(), IsWindowVisible(hwnd).as_bool()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_flag_blocks_prewarm_only_until_cancelled() {
+        cancel_settings_exit();
+        assert!(!settings_exit_in_progress());
+        begin_settings_exit();
+        assert!(settings_exit_in_progress());
+        cancel_settings_exit();
+        assert!(!settings_exit_in_progress());
+    }
 }

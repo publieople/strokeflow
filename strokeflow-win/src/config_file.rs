@@ -16,14 +16,24 @@ pub fn config_path() -> Option<PathBuf> {
 /// 文件存在但损坏/读不到时不覆盖它，写入 reload-error 伴随提示，并返回不含任何动作的安全空配置，
 /// 避免程序在配置无效时执行默认手势或边角动作；设置界面会显示可见的恢复入口。
 pub fn load_or_create() -> Config {
-    let Some(path) = config_path() else {
-        eprintln!("strokeflow: 找不到 %APPDATA%，当前以安全空配置运行");
-        return gesture_core::defaults::empty_config();
-    };
-    load_or_create_at(&path)
+    load_or_create_with_baseline().0
 }
 
+/// 读配置同时返回本次真正读取的原始字节（不存在/读不到时为 None），设置界面据此保证草稿与基线同版本。
+pub fn load_or_create_with_baseline() -> (Config, Option<Vec<u8>>) {
+    let Some(path) = config_path() else {
+        eprintln!("strokeflow: 找不到 %APPDATA%，当前以安全空配置运行");
+        return (gesture_core::defaults::empty_config(), None);
+    };
+    load_or_create_at_with_baseline(&path)
+}
+
+#[cfg(test)]
 fn load_or_create_at(path: &std::path::Path) -> Config {
+    load_or_create_at_with_baseline(path).0
+}
+
+fn load_or_create_at_with_baseline(path: &std::path::Path) -> (Config, Option<Vec<u8>>) {
     if !path.exists() {
         if let Some(dir) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(dir) {
@@ -37,24 +47,30 @@ fn load_or_create_at(path: &std::path::Path) -> Config {
             Err(error) => eprintln!("strokeflow: 写默认配置失败（{error}）"),
         }
     }
-    match std::fs::read_to_string(path) {
-        Ok(text) => match Config::from_toml(&text) {
-            Ok(config) => {
-                let _ = std::fs::remove_file(reload_error_path(path));
-                config
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let parsed: Result<Config, String> = match std::str::from_utf8(&bytes) {
+                Ok(text) => Config::from_toml(text).map_err(|error| error.to_string()),
+                Err(error) => Err(format!("不是有效文本：{error}")),
+            };
+            match parsed {
+                Ok(config) => {
+                    let _ = std::fs::remove_file(reload_error_path(path));
+                    (config, Some(bytes))
+                }
+                Err(error) => {
+                    let message = format!("配置解析失败（{error}）；损坏文件未被改动，当前以空配置运行");
+                    eprintln!("strokeflow: {message}");
+                    let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
+                    (gesture_core::defaults::empty_config(), Some(bytes))
+                }
             }
-            Err(error) => {
-                let message = format!("配置解析失败（{error}）；损坏文件未被改动，当前以空配置运行");
-                eprintln!("strokeflow: {message}");
-                let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
-                gesture_core::defaults::empty_config()
-            }
-        },
+        }
         Err(error) => {
             let message = format!("读配置失败（{error}）；配置文件未被改动，当前以空配置运行");
             eprintln!("strokeflow: {message}");
             let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
-            gesture_core::defaults::empty_config()
+            (gesture_core::defaults::empty_config(), None)
         }
     }
 }
@@ -135,9 +151,12 @@ mod tests {
         // 安全默认值：出厂摩擦边上/下什么也不做，不自动锁屏/关机
         assert!(first.rub_edges.top.is_none());
         assert!(first.rub_edges.bottom.is_none());
-        let created = std::fs::read_to_string(&path).unwrap();
+        let created_bytes = std::fs::read(&path).unwrap();
+        let created = String::from_utf8(created_bytes.clone()).unwrap();
         let parsed = Config::from_toml(&created).unwrap();
         assert_eq!(parsed, first, "首次落盘内容必须和返回的配置一致");
+        let (_, baseline) = load_or_create_at_with_baseline(&path);
+        assert_eq!(baseline, Some(created_bytes), "基线必须和本次解析的字节一致");
         assert_eq!(load_or_create_at(&path), first, "再次打开必须和首次一致");
 
         // 用户改过的配置不能被重新生成覆盖

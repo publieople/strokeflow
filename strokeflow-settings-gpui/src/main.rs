@@ -142,11 +142,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (config, load_error) = match model::load(options.config.as_deref()) {
-        Ok(config) => (config, None),
+    let (config, disk_baseline, load_error) = match model::load_with_baseline(options.config.as_deref()) {
+        Ok(loaded) => (loaded.config, loaded.baseline, None),
         Err(message) if !options.self_test => {
             eprintln!("读配置失败：{message}（文件未改动，以安全空配置打开恢复界面）");
-            (model::empty_config(), Some(message))
+            (model::empty_config(), model::disk_state(options.config.as_deref()), Some(message))
         }
         Err(message) => {
             eprintln!("读配置失败：{message}");
@@ -168,7 +168,10 @@ fn main() -> ExitCode {
     // 正式窗口参与单实例：已开着就把已有窗口叫到前面，自己退出。
     // 自测窗口（--config / --self-test）不参与，读的是另一份配置。
     let single_instance = options.config.is_none() && !options.self_test;
-    let resident = single_instance;
+    // 只有引擎预热或托盘拉起的设置界面才常驻隐藏；用户直接打开时关窗正常退出进程。
+    let resident = single_instance
+        && (options.resident_prewarm
+            || std::env::var_os(strokeflow_settings_core::RESIDENT_EXE_ENV).is_some());
     let prewarm = options.resident_prewarm;
     let _primary = if single_instance {
         match strokeflow_settings_core::acquire() {
@@ -243,6 +246,7 @@ fn main() -> ExitCode {
             move |window, cx| {
                 let mounted = app::mount(
                     config,
+                    disk_baseline,
                     config_override,
                     config_path,
                     start_page,

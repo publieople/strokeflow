@@ -162,6 +162,14 @@ impl CloseFollowup {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskWriteGate {
+    Skipped,
+    Clean,
+    Changed(model::DiskFileState),
+    Unreadable(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
     Info,
@@ -313,6 +321,12 @@ fn no_selection_text(total_rules: usize, visible_rules: usize, filter_active: bo
     } else {
         "在左侧选中一条规则后，在这里查看和修改名称、启用状态。"
     }
+}
+
+/// 某条已保存动作在动作输入框里应显示的文本（非文本动作为空）。
+fn action_input_text(action: &gesture_core::action::Action) -> String {
+    let draft = ActionDraft::from_action(action);
+    action_field(draft.kind()).map(|field| draft.text(field).to_string()).unwrap_or_default()
 }
 
 fn action_field(kind: ActionKind) -> Option<ActionField> {
@@ -622,11 +636,13 @@ pub struct AppShell {
     confirm_screen_restore: bool,
     load_error: Option<String>,
     confirm_recover_default: bool,
+    engine_quit_pending: bool,
     close_followup: CloseFollowup,
     overwrite_followup: Option<CloseFollowup>,
-    disk_baseline: Option<Vec<u8>>,
+    disk_baseline: model::DiskFileState,
     external_conflict: Option<String>,
     confirm_overwrite_external: bool,
+    overwrite_disk_state: Option<model::DiskFileState>,
     screen_slot: Option<ScreenSlot>,
     screen_name_input: Entity<InputState>,
     screen_action_input: Entity<InputState>,
@@ -1257,10 +1273,60 @@ impl AppShell {
         model::config_path(self.config_override.as_deref()).ok()
     }
 
+    fn read_disk_state(&self) -> Result<Option<model::DiskFileState>, String> {
+        let Some(path) = self.disk_config_path() else { return Ok(None) };
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(model::DiskFileState::Present(bytes))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(model::DiskFileState::Missing)),
+            Err(error) => Err(format!("读配置失败（{error}）：{}", path.display())),
+        }
+    }
+
+    fn disk_write_gate(&mut self) -> DiskWriteGate {
+        match self.read_disk_state() {
+            Ok(None) => DiskWriteGate::Skipped,
+            Ok(Some(state)) if state == self.disk_baseline => DiskWriteGate::Clean,
+            Ok(Some(state)) => DiskWriteGate::Changed(state),
+            Err(error) => DiskWriteGate::Unreadable(error),
+        }
+    }
+
+    fn on_unreadable_disk_write(&mut self, error: &str) {
+        let message = format!("保存前无法读取磁盘配置：{error}；未写入，避免覆盖未知内容。请检查文件权限后重试或取消。");
+        self.external_conflict = Some(message.clone());
+        self.set_status(message, StatusKind::Error);
+        eprintln!("disk_unreadable_write_blocked=1");
+    }
+
+    fn set_disk_conflict(&mut self, cx: &mut Context<Self>) {
+        let message = "配置文件已被其他程序或进程修改；当前未保存的草稿不会自动覆盖磁盘。请选择「重新载入磁盘版本」（放弃草稿）或「用草稿覆盖保存…」。".to_string();
+        if self.external_conflict.as_deref() != Some(message.as_str()) {
+            self.external_conflict = Some(message);
+            eprintln!("disk_conflict_set dirty=1");
+            self.schedule_test_conflict_response(cx);
+        }
+    }
+
     /// 外部配置文件变化检测：干净草稿自动重新加载；有未保存草稿时只标记冲突，绝不静默覆盖。
     pub fn refresh_disk_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() {
+            return;
+        }
         let Some(path) = self.disk_config_path() else { return };
-        let current = std::fs::read(&path).ok();
+        let current = match std::fs::read(&path) {
+            Ok(bytes) => model::DiskFileState::Present(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => model::DiskFileState::Missing,
+            Err(error) => {
+                let message = format!("无法读取配置文件（{error}）：{}。当前草稿不会覆盖磁盘；请检查权限后重试。", path.display());
+                if self.external_conflict.as_deref() != Some(message.as_str()) {
+                    self.external_conflict = Some(message);
+                    self.set_status("无法读取配置文件：已阻止静默覆盖", StatusKind::Error);
+                    eprintln!("disk_read_error poll=1 path={}", path.display());
+                    cx.notify();
+                }
+                return;
+            }
+        };
         if current == self.disk_baseline {
             if self.external_conflict.take().is_some() {
                 self.set_status("配置文件已恢复一致", StatusKind::Info);
@@ -1270,21 +1336,19 @@ impl AppShell {
             return;
         }
         if self.is_dirty() || self.record_locked() {
-            let message = "配置文件已被其他程序或进程修改；当前未保存的草稿不会自动覆盖磁盘。请选择「重新载入磁盘版本」（放弃草稿）或「用草稿覆盖保存…」。".to_string();
-            if self.external_conflict.as_deref() != Some(message.as_str()) {
-                self.external_conflict = Some(message);
+            if self.external_conflict.is_none() {
                 self.set_status("检测到配置文件被外部修改：当前草稿有未保存改动，已阻止静默覆盖", StatusKind::Warn);
-                eprintln!("disk_conflict_set dirty=1 path={}", path.display());
-                self.schedule_test_conflict_response(cx);
-                cx.notify();
             }
+            self.set_disk_conflict(cx);
+            cx.notify();
             return;
         }
-        let parsed = current
-            .as_deref()
-            .ok_or_else(|| "配置文件已被删除或无法读取".to_string())
-            .and_then(|bytes| std::str::from_utf8(bytes).map_err(|error| format!("不是有效文本：{error}")))
-            .and_then(|text| Config::from_toml(text).map_err(|error| format!("配置解析失败：{error}")));
+        let parsed = match &current {
+            model::DiskFileState::Missing => Err("配置文件已被删除或无法读取".to_string()),
+            model::DiskFileState::Present(bytes) => std::str::from_utf8(bytes)
+                .map_err(|error| format!("不是有效文本：{error}"))
+                .and_then(|text| Config::from_toml(text).map_err(|error| format!("配置解析失败：{error}"))),
+        };
         match parsed {
             Ok(config) => {
                 self.draft.mark_saved(config);
@@ -1296,6 +1360,7 @@ impl AppShell {
                 self.external_conflict = None;
                 self.confirm_overwrite_external = false;
                 self.overwrite_followup = None;
+                self.overwrite_disk_state = None;
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
                 self.clear_selection_if_hidden(window, cx);
@@ -1325,6 +1390,11 @@ impl AppShell {
         let Some(path) = self.disk_config_path() else { return };
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.set_status(format!("重新载入失败：配置文件已不存在（{}）", path.display()), StatusKind::Error);
+                cx.notify();
+                return;
+            }
             Err(error) => {
                 self.set_status(format!("重新载入失败：读不到 {}（{error}）", path.display()), StatusKind::Error);
                 cx.notify();
@@ -1336,17 +1406,25 @@ impl AppShell {
             .and_then(|text| Config::from_toml(text).map_err(|error| format!("配置解析失败：{error}")));
         match parsed {
             Ok(config) => {
+                let quit_pending = self.engine_quit_pending
+                    || self.close_followup == CloseFollowup::Quit
+                    || self.overwrite_followup == Some(CloseFollowup::Quit);
                 self.draft.mark_saved(config);
                 self.dirty_rules.clear();
                 self.opacity_error = None;
                 self.screen_pending.clear();
                 self.reload_screen_editor(window, cx);
-                self.disk_baseline = Some(bytes);
+                self.disk_baseline = model::DiskFileState::Present(bytes);
                 self.external_conflict = None;
                 self.confirm_overwrite_external = false;
                 self.overwrite_followup = None;
+                self.overwrite_disk_state = None;
                 self.pending_close = false;
                 self.close_followup = CloseFollowup::HideOrDestroy;
+                self.engine_quit_pending = false;
+                if quit_pending {
+                    settings::signal_quit_cancelled();
+                }
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
                 self.clear_selection_if_hidden(window, cx);
@@ -1362,37 +1440,101 @@ impl AppShell {
     }
 
     fn request_overwrite_from_banner(&mut self, cx: &mut Context<Self>) {
-        self.overwrite_followup = None;
-        self.confirm_overwrite_external = true;
-        self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消", StatusKind::Warn);
-        cx.notify();
+        match self.read_disk_state() {
+            Err(error) => {
+                self.on_unreadable_disk_write(&error);
+                cx.notify();
+                return;
+            }
+            Ok(None) => return,
+            Ok(Some(state)) if state == self.disk_baseline => {
+                self.external_conflict = None;
+                self.confirm_overwrite_external = false;
+                self.overwrite_followup = None;
+                self.overwrite_disk_state = None;
+                self.set_status("磁盘配置已与基线一致，无需覆盖", StatusKind::Info);
+                cx.notify();
+                return;
+            }
+            Ok(Some(state)) => {
+                self.overwrite_followup = None;
+                self.overwrite_disk_state = Some(state);
+                self.confirm_overwrite_external = true;
+                eprintln!("disk_overwrite_prompt=1");
+                self.schedule_test_overwrite_response(cx);
+                self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消", StatusKind::Warn);
+                cx.notify();
+            }
+        }
     }
 
     fn confirm_overwrite_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_overwrite_external = false;
-        let followup = self.overwrite_followup.take();
         if self.record_locked() {
+            self.confirm_overwrite_external = false;
+            self.overwrite_disk_state = None;
+            if let Some(followup) = self.overwrite_followup.take() {
+                self.close_followup = followup;
+                self.pending_close = true;
+            }
             self.set_status("录制中：先点「保存录制」或「取消录制」再保存配置", StatusKind::Warn);
             cx.notify();
             return;
         }
         if let Some(reason) = self.blocked_reason() {
+            self.confirm_overwrite_external = false;
+            self.overwrite_disk_state = None;
+            if let Some(followup) = self.overwrite_followup.take() {
+                self.close_followup = followup;
+                self.pending_close = true;
+            }
             self.set_status(format!("先改好这一项再保存：{reason}"), StatusKind::Error);
             cx.notify();
             return;
         }
-        self.save_now(window, cx);
-        if self.status_kind != StatusKind::Error && !self.is_dirty() {
+        let current = match self.read_disk_state() {
+            Ok(Some(state)) => state,
+            Ok(None) => model::DiskFileState::Missing,
+            Err(error) => {
+                self.on_unreadable_disk_write(&error);
+                cx.notify();
+                return;
+            }
+        };
+        if self.overwrite_disk_state.as_ref() != Some(&current) {
+            self.overwrite_disk_state = Some(current);
+            self.external_conflict.get_or_insert_with(|| "配置文件已被外部修改；覆盖前请重新核对磁盘当前内容".to_string());
+            self.set_status("磁盘配置在确认后再次变化：请重新核对后再确认覆盖，或取消", StatusKind::Warn);
+            eprintln!("disk_overwrite_recheck_changed=1");
+            self.schedule_test_next_overwrite_response(cx);
+            cx.notify();
+            return;
+        }
+        self.confirm_overwrite_external = false;
+        self.overwrite_disk_state = None;
+        let followup = self.overwrite_followup.take();
+        let saved = self.save_now(window, cx);
+        if saved && !self.is_dirty() {
             if let Some(followup) = followup {
                 self.finish_close_followup(followup, window, cx);
             }
+        } else if let Some(followup) = followup {
+            self.close_followup = followup;
+            self.pending_close = true;
+            self.schedule_test_next_dialog_response(cx);
         }
         cx.notify();
     }
 
     fn cancel_overwrite_action(&mut self, cx: &mut Context<Self>) {
         self.confirm_overwrite_external = false;
-        self.overwrite_followup = None;
+        self.overwrite_disk_state = None;
+        let followup = self.overwrite_followup.take();
+        self.close_followup = CloseFollowup::HideOrDestroy;
+        let quit_pending = followup == Some(CloseFollowup::Quit) || self.engine_quit_pending;
+        self.engine_quit_pending = false;
+        if quit_pending {
+            settings::signal_quit_cancelled();
+        }
         self.set_status("已取消覆盖保存：磁盘配置未被改动，可从顶部提示重新载入", StatusKind::Info);
         cx.notify();
     }
@@ -1405,16 +1547,26 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let saved_bytes = config.to_toml().into_bytes();
         self.draft.mark_saved(config);
         self.dirty_rules.clear();
         self.opacity_error = None;
         self.screen_pending.clear();
         self.reload_screen_editor(window, cx);
+        self.load_error = None;
         self.external_conflict = None;
         self.confirm_overwrite_external = false;
         self.overwrite_followup = None;
+        self.overwrite_disk_state = None;
+        if let Some(disk_path) = self.disk_config_path() {
+            let _ = std::fs::remove_file(settings::reload_error_path_for(&disk_path));
+        }
         if !self.self_test {
-            self.disk_baseline = self.disk_config_path().and_then(|path| std::fs::read(path).ok());
+            if let Some(disk_path) = self.disk_config_path() {
+                if path.is_none_or(|saved| saved == disk_path.as_path()) {
+                    self.disk_baseline = model::DiskFileState::Present(saved_bytes);
+                }
+            }
         }
         self.note_draft_changed();
         self.sync_inputs(window, cx);
@@ -1444,10 +1596,16 @@ impl AppShell {
     }
 
     /// 指定路径的普通保存：校验、备份、原子写盘；自测里也用它验证备份与写盘仍有效。
-    fn save_to_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_to_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match settings::save_to(path, &self.draft.config) {
-            Ok(()) => self.apply_saved(self.draft.config.clone(), None, Some(path), window, cx),
-            Err(issue) => self.on_save_error(issue, window, cx),
+            Ok(()) => {
+                self.apply_saved(self.draft.config.clone(), None, Some(path), window, cx);
+                true
+            }
+            Err(issue) => {
+                self.on_save_error(issue, window, cx);
+                false
+            }
         }
     }
 
@@ -1467,18 +1625,30 @@ impl AppShell {
             cx.notify();
             return;
         }
-        if self.external_conflict.is_some() {
-            self.overwrite_followup = None;
-            self.confirm_overwrite_external = true;
-            self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消后从顶部重新载入", StatusKind::Warn);
-            cx.notify();
-            return;
+        match self.disk_write_gate() {
+            DiskWriteGate::Skipped | DiskWriteGate::Clean => {}
+            DiskWriteGate::Changed(state) => {
+                self.set_disk_conflict(cx);
+                self.overwrite_followup = None;
+                self.overwrite_disk_state = Some(state);
+                self.confirm_overwrite_external = true;
+                eprintln!("disk_overwrite_prompt=1");
+                self.schedule_test_overwrite_response(cx);
+                self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消后从顶部重新载入", StatusKind::Warn);
+                cx.notify();
+                return;
+            }
+            DiskWriteGate::Unreadable(error) => {
+                self.on_unreadable_disk_write(&error);
+                cx.notify();
+                return;
+            }
         }
         self.save_now(window, cx);
     }
 
     /// 真正写盘的路径；调用方已检查过录制/阻塞/外部冲突或已获得显式覆盖确认。
-    fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let destination = match resolve_save_path(
             self.config_override.as_deref(),
             self.self_test,
@@ -1488,14 +1658,20 @@ impl AppShell {
             Err(message) => {
                 self.set_status(message, StatusKind::Error);
                 cx.notify();
-                return;
+                return false;
             }
         };
         match destination {
             Some(path) => self.save_to_file(&path, window, cx),
             None => match settings::save(self.draft.config.clone()) {
-                Ok((config, note)) => self.apply_saved(config, note, None, window, cx),
-                Err(issue) => self.on_save_error(issue, window, cx),
+                Ok((config, note)) => {
+                    self.apply_saved(config, note, None, window, cx);
+                    true
+                }
+                Err(issue) => {
+                    self.on_save_error(issue, window, cx);
+                    false
+                }
             },
         }
     }
@@ -1726,6 +1902,9 @@ impl AppShell {
     }
 
     fn set_screen_action_kind(&mut self, kind: ActionKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen_action.as_ref().is_some_and(|action| action.kind() == kind) {
+            return;
+        }
         self.apply_screen_action_draft(ActionDraft::blank(kind), window, cx);
     }
 
@@ -2074,6 +2253,15 @@ impl AppShell {
     // ── 关窗保护与键盘 ──────────────────────────────────────────
 
     fn close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        // 已有确认框（含引擎退出握手）时反复点关闭不覆盖退出意图
+        if self.pending_close
+            || self.confirm_overwrite_external
+            || self.confirm_restore
+            || self.confirm_screen_restore
+            || self.confirm_recover_default
+        {
+            return false;
+        }
         if self.record_locked() {
             // 录制中关闭窗口：作废本次录制（新建的临时规则也拿掉），不弹录制确认；
             // 但草稿里其他未保存的改动仍要保护，有的话照常走保存/放弃对话框。
@@ -2104,6 +2292,19 @@ impl AppShell {
             self.cancel_recording(cx);
         }
         if self.is_dirty() {
+            self.engine_quit_pending = true;
+            if self.confirm_overwrite_external {
+                self.overwrite_followup = Some(CloseFollowup::Quit);
+                self.set_status("有未保存的改动：先处理配置覆盖确认；取消后常驻程序继续运行", StatusKind::Warn);
+                cx.notify();
+                return false;
+            }
+            if self.pending_close {
+                self.close_followup = CloseFollowup::Quit;
+                self.set_status("有未保存的改动：保存并退出、放弃并退出，或取消", StatusKind::Warn);
+                cx.notify();
+                return false;
+            }
             self.close_followup = CloseFollowup::Quit;
             self.pending_close = true;
             self.set_status("有未保存的改动：保存并退出、放弃并退出，或取消", StatusKind::Warn);
@@ -2116,6 +2317,10 @@ impl AppShell {
 
     fn schedule_test_dialog_response(&mut self, cx: &mut Context<Self>) {
         let Ok(response) = std::env::var("STROKEFLOW_TEST_DRAFT_RESPONSE") else { return };
+        self.schedule_test_dialog_action(response, cx);
+    }
+
+    fn schedule_test_dialog_action(&mut self, response: String, cx: &mut Context<Self>) {
         if response.is_empty() {
             return;
         }
@@ -2138,6 +2343,45 @@ impl AppShell {
         .detach();
     }
 
+    fn schedule_test_next_dialog_response(&mut self, cx: &mut Context<Self>) {
+        if let Ok(response) = std::env::var("STROKEFLOW_TEST_DRAFT_RESPONSE_NEXT") {
+            self.schedule_test_dialog_action(response, cx);
+        }
+    }
+
+    fn schedule_test_overwrite_response(&mut self, cx: &mut Context<Self>) {
+        let Ok(response) = std::env::var("STROKEFLOW_TEST_OVERWRITE_RESPONSE") else { return };
+        self.schedule_test_overwrite_action(response, cx);
+    }
+
+    fn schedule_test_overwrite_action(&mut self, response: String, cx: &mut Context<Self>) {
+        if response.is_empty() {
+            return;
+        }
+        let entity = cx.entity();
+        cx.spawn(async move |_weak, async_cx| {
+            async_cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = async_cx.update(|cx| {
+                if let Some(handle) = cx.windows().first().copied() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        entity.update(cx, |this, cx| match response.as_str() {
+                            "confirm" => this.confirm_overwrite_action(window, cx),
+                            "cancel" => this.cancel_overwrite_action(cx),
+                            _ => {}
+                        });
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_test_next_overwrite_response(&mut self, cx: &mut Context<Self>) {
+        if let Ok(response) = std::env::var("STROKEFLOW_TEST_OVERWRITE_RESPONSE_NEXT") {
+            self.schedule_test_overwrite_action(response, cx);
+        }
+    }
+
     fn schedule_test_conflict_response(&mut self, cx: &mut Context<Self>) {
         let Ok(response) = std::env::var("STROKEFLOW_TEST_CONFLICT_RESPONSE") else { return };
         if response.is_empty() {
@@ -2151,7 +2395,12 @@ impl AppShell {
                     let _ = handle.update(cx, |_, window, cx| {
                         entity.update(cx, |this, cx| match response.as_str() {
                             "reload" => this.reload_from_disk_action(window, cx),
-                            "overwrite" => this.confirm_overwrite_action(window, cx),
+                            "overwrite" => {
+                                this.request_overwrite_from_banner(cx);
+                                if this.confirm_overwrite_external {
+                                    this.confirm_overwrite_action(window, cx);
+                                }
+                            }
                             "cancel" => this.cancel_overwrite_action(cx),
                             _ => {}
                         });
@@ -2165,7 +2414,8 @@ impl AppShell {
     fn cancel_close(&mut self, cx: &mut Context<Self>) {
         let followup = std::mem::replace(&mut self.close_followup, CloseFollowup::HideOrDestroy);
         self.pending_close = false;
-        if followup == CloseFollowup::Quit {
+        if followup == CloseFollowup::Quit || self.engine_quit_pending {
+            self.engine_quit_pending = false;
             settings::signal_quit_cancelled();
         }
         self.set_status(format!("已取消{}", followup.verb()), StatusKind::Info);
@@ -2192,6 +2442,7 @@ impl AppShell {
                 }
             }
             CloseFollowup::Quit => {
+                self.engine_quit_pending = false;
                 eprintln!("settings_quit_after_draft hwnd={}", settings::own_window_hwnd_value());
                 cx.quit();
             }
@@ -2216,19 +2467,40 @@ impl AppShell {
             cx.notify();
             return;
         }
-        if self.external_conflict.is_some() {
-            self.pending_close = false;
-            self.overwrite_followup = Some(followup);
-            self.confirm_overwrite_external = true;
-            self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消后再处理", StatusKind::Warn);
-            cx.notify();
-            return;
+        match self.disk_write_gate() {
+            DiskWriteGate::Skipped | DiskWriteGate::Clean => {}
+            DiskWriteGate::Changed(state) => {
+                self.pending_close = false;
+                self.set_disk_conflict(cx);
+                self.overwrite_followup = Some(followup);
+                self.overwrite_disk_state = Some(state);
+                self.confirm_overwrite_external = true;
+                eprintln!("disk_overwrite_prompt=1");
+                self.schedule_test_overwrite_response(cx);
+                self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消后再处理", StatusKind::Warn);
+                cx.notify();
+                return;
+            }
+            DiskWriteGate::Unreadable(error) => {
+                self.on_unreadable_disk_write(&error);
+                self.schedule_test_next_dialog_response(cx);
+                cx.notify();
+                return;
+            }
         }
         self.pending_close = false;
-        self.save_now(window, cx);
-        if !self.is_dirty() && self.status_kind != StatusKind::Error {
+        let saved = self.save_now(window, cx);
+        if saved && !self.is_dirty() {
             self.finish_close_followup(followup, window, cx);
+        } else {
+            self.close_followup = followup;
+            self.pending_close = true;
+            if self.status_kind != StatusKind::Error {
+                self.set_status("保存失败：草稿仍保留，可重试或取消", StatusKind::Error);
+            }
+            self.schedule_test_next_dialog_response(cx);
         }
+        cx.notify();
     }
 
     fn discard_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2889,18 +3161,52 @@ impl AppShell {
             }
         };
         let Some(preview) = self.transfer.preview.clone() else { return };
+        match self.disk_write_gate() {
+            DiskWriteGate::Skipped | DiskWriteGate::Clean => {}
+            DiskWriteGate::Changed(_) => {
+                self.set_disk_conflict(cx);
+                let message = "配置文件已被其他程序或进程修改，导入没有应用；请先处理顶部冲突提示".to_string();
+                self.transfer.error = Some(message.clone());
+                self.transfer.confirm_apply = false;
+                self.transfer.confirm_apply_revision = None;
+                self.set_status(format!("导入没有应用：{message}"), StatusKind::Warn);
+                cx.notify();
+                return;
+            }
+            DiskWriteGate::Unreadable(error) => {
+                self.on_unreadable_disk_write(&error);
+                let message = format!("保存前无法读取磁盘配置：{error}；导入没有应用");
+                self.transfer.error = Some(message.clone());
+                self.transfer.confirm_apply = false;
+                self.transfer.confirm_apply_revision = None;
+                self.set_status(format!("导入没有应用：{message}"), StatusKind::Error);
+                cx.notify();
+                return;
+            }
+        }
         // 导入文件里的开机自启两项一律忽略，沿用本机目标配置里已保存的值
         let machine = self.machine_autostart(&path);
         let effective = transfer::import_with_machine_autostart(&preview, machine);
         match portable::apply_import(&path, &effective) {
             Ok(()) => {
+                let written_bytes = effective.config.to_toml().into_bytes();
                 self.draft = Draft::new(effective.config.clone());
                 self.dirty_rules.clear();
                 self.opacity_error = None;
+                self.screen_pending.clear();
+                self.reload_screen_editor(window, cx);
                 self.scene_filter = SceneFilter::All;
                 self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.disk_baseline = model::DiskFileState::Present(written_bytes);
+                self.load_error = None;
+                let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
+                self.external_conflict = None;
+                self.confirm_overwrite_external = false;
+                self.overwrite_followup = None;
+                self.overwrite_disk_state = None;
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
+                self.clear_selection_if_hidden(window, cx);
                 self.transfer.preview = None;
                 self.transfer.confirm_apply = false;
                 self.transfer.confirm_apply_revision = None;
@@ -3003,9 +3309,9 @@ impl AppShell {
 
     /// 配置读取失败后的恢复：重新读取磁盘文件；成功则替换空配置，失败保持损坏文件原样。
     fn retry_load_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match model::load(self.config_override.as_deref()) {
-            Ok(config) => {
-                self.draft = Draft::new(config);
+        match model::load_with_baseline(self.config_override.as_deref()) {
+            Ok(loaded) => {
+                self.draft = Draft::new(loaded.config);
                 self.dirty_rules.clear();
                 self.opacity_error = None;
                 self.screen_pending.clear();
@@ -3015,8 +3321,9 @@ impl AppShell {
                 self.external_conflict = None;
                 self.confirm_overwrite_external = false;
                 self.overwrite_followup = None;
+                self.overwrite_disk_state = None;
+                self.disk_baseline = loaded.baseline;
                 if let Some(path) = self.disk_config_path() {
-                    self.disk_baseline = std::fs::read(&path).ok();
                     let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
                 }
                 self.note_draft_changed();
@@ -3027,6 +3334,7 @@ impl AppShell {
             }
             Err(message) => {
                 self.load_error = Some(message.clone());
+                self.disk_baseline = model::disk_state(self.config_override.as_deref());
                 self.set_status(format!("读取配置失败：{message}（文件未改动）"), StatusKind::Error);
                 eprintln!("config_reload_error=1");
             }
@@ -3051,6 +3359,7 @@ impl AppShell {
             config.general.auto_start = auto_start;
             config.general.auto_start_elevated = auto_start_elevated;
         }
+        let baseline_bytes = config.to_toml().into_bytes();
         match settings::save_to(&path, &config) {
             Ok(()) => {
                 self.draft = Draft::new(config);
@@ -3063,7 +3372,8 @@ impl AppShell {
                 self.external_conflict = None;
                 self.confirm_overwrite_external = false;
                 self.overwrite_followup = None;
-                self.disk_baseline = std::fs::read(&path).ok();
+                self.overwrite_disk_state = None;
+                self.disk_baseline = model::DiskFileState::Present(baseline_bytes);
                 let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
@@ -3723,14 +4033,20 @@ impl AppShell {
                 {
                     failures.push("非法动作草稿下保存没有被拦下".to_string());
                 }
-                // 放弃：错误清除、动作恢复已保存值、输入框同步
+                // 放弃：错误清除、动作恢复已保存值、输入框同步（不假设首条是 keys，按实际保存动作推导）
                 self.discard(window, cx);
+                let restored_action = self.draft.config.gestures[pending_raw].action.clone();
+                let expected_action_text = action_input_text(&restored_action);
                 if self.draft.blocked().is_some()
                     || self.is_dirty()
                     || self.dirty_rules.contains(&pending_raw)
-                    || self.action_input.read(cx).value().is_empty()
+                    || self.action_input.read(cx).value().as_ref() != expected_action_text
                 {
-                    failures.push("放弃修改没有清掉非法动作草稿并恢复输入框".to_string());
+                    failures.push(format!(
+                        "放弃修改没有清掉非法动作草稿并恢复输入框：实际 {:?} 期望 {:?}",
+                        self.action_input.read(cx).value().as_ref(),
+                        expected_action_text
+                    ));
                 }
 
                 // 场景管理：启停、加删匹配、改字段、复制程序配置，放弃还原
@@ -3788,7 +4104,9 @@ impl AppShell {
                 } else if let Err(issue) = settings::validate(&self.draft.config) {
                     failures.push(format!("恢复默认手势后校验失败：{}", issue.message));
                 }
-                if !self.is_dirty() || self.confirm_restore {
+                let restore_changed = before_restore.gestures != default_config.gestures
+                    || before_restore.scenes != default_config.scenes;
+                if self.confirm_restore || (restore_changed && !self.is_dirty()) {
                     failures.push("恢复默认手势没有置脏或确认对话框未关闭".to_string());
                 }
                 self.discard(window, cx);
@@ -4110,6 +4428,14 @@ impl AppShell {
             let slot = ScreenSlot::Corner(ScreenCorner::LeftTop);
             self.select_page(Page::ScreenEdges, cx);
             self.select_screen_slot(slot, window, cx);
+            // 重复点击同一个动作类型不能把已有动作重置成默认值
+            if let Some(kind) = self.screen_action.as_ref().map(|action| action.kind()) {
+                let before_click = self.screen_action.clone();
+                self.set_screen_action_kind(kind, window, cx);
+                if self.screen_action != before_click {
+                    failures.push("重复点击同一动作类型重置了触发角动作".to_string());
+                }
+            }
             self.set_screen_action_kind(ActionKind::Keys, window, cx);
             self.screen_action_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
             self.on_screen_action_text_change(window, cx);
@@ -4122,7 +4448,8 @@ impl AppShell {
             }
             self.select_page(Page::ScreenEdges, cx);
             self.select_screen_slot(slot, window, cx);
-            self.set_screen_action_kind(ActionKind::Keys, window, cx);
+            self.screen_action_input.update(cx, |state, cx| state.set_value("ctrl+c".to_string(), window, cx));
+            self.on_screen_action_text_change(window, cx);
             if self.screen_pending.contains_key(&slot) {
                 failures.push("修正触发角动作后错误草稿没有清掉".to_string());
             }
@@ -5380,7 +5707,7 @@ impl AppShell {
             .page_card(cx)
             .child(self.card_heading(
                 "触发角与摩擦边",
-                "按 WGestures 的行为还原：默认动作来自其出厂库，可按槽位改成任意动作或「什么也不做」。",
+                "按 WGestures 的行为还原：四个触发角与左/右摩擦边默认来自出厂库；上/下摩擦边安全默认设为「什么也不做」。可按槽位改成任意动作或「什么也不做」。",
                 cx,
             ))
             .child(self.setting_row(
@@ -5398,7 +5725,7 @@ impl AppShell {
                 cx,
             ))
             .child(self.hint_line(
-                "鼠标按键按下时不触发；暂停或勾选「全屏时自动禁用手势」时也不会触发。禁用手势的应用名单只影响手势识别，与触发角/摩擦边无关。",
+                "任意鼠标键（含侧键 X1/X2）按下时不触发；录制中、暂停、全屏自动禁用或当前应用在禁用手势名单里时同样不触发；与手势共用隔离规则。",
                 cx,
             ));
         content = content.child(intro);
@@ -6752,7 +7079,7 @@ impl AppShell {
                     .gap_3()
                     .child(div().text_lg().font_semibold().child("恢复默认触发角与摩擦边"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "把四个触发角与四条摩擦边恢复为默认并重新打开两个总开关；上/下摩擦边默认什么也不做（安全差异，不会仅靠摩擦锁屏或关机）。不会改动手势、场景、选项和显示。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
+                        "把 8 个槽位恢复为出厂默认并重新打开两个总开关：四个触发角与左/右摩擦边带默认动作，上/下摩擦边什么也不做（安全差异，不会仅靠摩擦锁屏或关机）。不会改动手势、场景、选项和显示。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
                     ))
                     .child(
                         div()
@@ -7260,6 +7587,7 @@ fn resolve_save_path(
 /// 把设置界面挂进 gpui-component 的窗口根并接上输入框事件。
 pub fn mount(
     config: Config,
+    disk_baseline: model::DiskFileState,
     config_override: Option<PathBuf>,
     config_path: String,
     start_page: Page,
@@ -7317,11 +7645,6 @@ pub fn mount(
     let initial_reload_error = model::config_path(config_override.as_deref())
         .ok()
         .and_then(|path| settings::read_reload_error_for_path(&path));
-    let disk_baseline = if self_test {
-        None
-    } else {
-        model::config_path(config_override.as_deref()).ok().and_then(|path| std::fs::read(path).ok())
-    };
     let shell = cx.new(|cx| AppShell {
         page: start_page,
         draft,
@@ -7374,11 +7697,13 @@ pub fn mount(
         confirm_screen_restore: false,
         load_error,
         confirm_recover_default: false,
+        engine_quit_pending: false,
         close_followup: CloseFollowup::HideOrDestroy,
         overwrite_followup: None,
         disk_baseline,
         external_conflict: None,
         confirm_overwrite_external: false,
+        overwrite_disk_state: None,
         screen_slot: None,
         screen_name_input: screen_name_input.clone(),
         screen_action_input: screen_action_input.clone(),
@@ -7684,6 +8009,15 @@ action = { type = "window", op = "close" }
         let desc = keys(true);
         assert_eq!(asc.len(), 2);
         assert_ne!(asc, desc, "按场景排序切升降序后分组顺序必须变化");
+    }
+
+    #[test]
+    fn action_input_text_handles_send_text_and_non_text_actions() {
+        use gesture_core::action::Action;
+        let send = Action::SendText { text: "你好 world".into() };
+        assert_eq!(action_input_text(&send), "你好 world");
+        let close = Action::Window { op: WindowOp::Close };
+        assert_eq!(action_input_text(&close), "");
     }
 
     #[test]

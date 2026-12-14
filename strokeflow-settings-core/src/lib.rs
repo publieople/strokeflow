@@ -102,14 +102,22 @@ pub fn machine_autostart_now() -> Option<(bool, bool)> {
 
 /// 读配置。文件不存在就按常驻进程的做法生成一份默认配置；解析失败直接报错，不悄悄换成默认值。
 pub fn load() -> Result<Config, String> {
+    load_with_baseline().map(|(config, _)| config)
+}
+
+/// 读配置同时返回本次读取的原始字节（文件不存在/读不到时为 None）；界面初始化草稿和外部修改基线只用这一份。
+pub fn load_with_baseline() -> Result<(Config, Option<Vec<u8>>), String> {
     let path = config_path()?;
     if !path.exists() {
-        return Ok(config_file::load_or_create());
+        return Ok(config_file::load_or_create_with_baseline());
     }
-    let text =
-        std::fs::read_to_string(&path).map_err(|error| format!("读配置失败（{error}）：{}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|error| format!("读配置失败（{error}）：{}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("读配置失败（不是有效文本：{error}）：{}", path.display()))?;
     // 显式按应用规则保持 [gestures.app]，不再自动改成场景：保存重开不换作用范围模式
-    Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))
+    let config =
+        Config::from_toml(text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))?;
+    Ok((config, Some(bytes)))
 }
 
 /// 系统「辅助功能 → 视觉效果 → 动画效果」是否开启；读取只需要只读查询，不改系统设置。

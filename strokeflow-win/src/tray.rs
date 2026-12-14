@@ -246,12 +246,14 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // 在后台线程等设置界面释放单实例：没有草稿会立刻退出；有草稿会弹保存/放弃/取消；
         // 用户取消时这里什么都不做，托盘图标与引擎继续运行。
         if !EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            settings_ipc::begin_settings_exit();
             let raw = hwnd.0 as isize;
             let _ = std::thread::Builder::new().name("strokeflow-exit-handshake".into()).spawn(move || {
                 let outcome = settings_ipc::request_settings_quit(Duration::from_millis(2500));
                 EXIT_IN_PROGRESS.store(false, Ordering::SeqCst);
                 match outcome {
                     settings_ipc::SettingsQuitOutcome::Cancelled => {
+                        settings_ipc::cancel_settings_exit();
                         eprintln!("strokeflow: 退出已取消（设置界面里还有未保存的草稿）");
                     }
                     _ => unsafe {
@@ -270,6 +272,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // 拉起成功才退出：用户取消 UAC 时当前实例照常运行；结果回告给设置界面
         match crate::elevate::relaunch_as_admin_result() {
             Ok(()) => {
+                settings_ipc::begin_settings_exit();
                 crate::elevate::report_outcome(crate::elevate::ElevateOutcome::Started);
                 PostQuitMessage(0);
             }
