@@ -73,11 +73,12 @@ fn pick_window() -> Result<Pick, String> {
     settings::pick_window()
 }
 
-/// 开始录制：会话一直开着，松手不结束，可以反复画；每画完一笔发一条 record-stroke 事件。
+/// 开始录制：起手键一松开这一笔就定稿并发一条 record-stroke 事件，录制会话随即结束。
 /// 期间常驻进程暂停识别，结束录制时恢复。
+/// 触发时机意图先按「松手才执行」录，与前端现有的行为保持一致。
 #[tauri::command]
 fn start_record(recognizer: RecognizerConfig, display: DisplayConfig, app: tauri::AppHandle) -> Result<(), String> {
-    record::start(&recognizer, &display, move |stroke| {
+    record::start(&recognizer, &display, false, move |stroke| {
         let _ = app.emit("record-stroke", &stroke);
     })
 }

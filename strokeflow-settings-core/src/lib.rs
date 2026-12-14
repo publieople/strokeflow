@@ -1,6 +1,9 @@
 //! strokeflow 设置界面的后端逻辑：读写配置、校验、备份、重启常驻进程。
 //! 配置模型一律用 gesture-core 的，界面层不再另立一套。
 
+pub mod conflict;
+pub mod matching;
+pub mod portable;
 pub mod record;
 
 use std::collections::HashMap;
@@ -89,55 +92,79 @@ pub fn load() -> Result<Config, String> {
 
 /// 保存前的校验：数值范围、键名、命令、作用范围，以及会让两条规则同时失效的重复。
 pub fn validate(config: &Config) -> Result<(), Issue> {
+    match validate_all(config).into_iter().next() {
+        Some(issue) => Err(issue),
+        None => Ok(()),
+    }
+}
+
+/// 校验出的全部问题，按发现的先后顺序返回。
+///
+/// [`validate`] 只取第一条（保存被拦下时报的就是它），导入预览要一次看全，所以这里不提前返回。
+/// 第一条与 [`validate`] 原来的返回值完全一致：扫描顺序没变，只是出错后继续往下查。
+pub fn validate_all(config: &Config) -> Vec<Issue> {
+    let mut issues: Vec<Issue> = Vec::new();
     let recognizer = &config.recognizer;
-    positive("最小分段距离", recognizer.min_segment_px)?;
-    positive("起始移动距离", recognizer.initial_move_px)?;
+    if let Err(issue) = positive("最小分段距离", recognizer.min_segment_px) {
+        issues.push(issue);
+    }
+    if let Err(issue) = positive("起始移动距离", recognizer.initial_move_px) {
+        issues.push(issue);
+    }
     if !(0.0..=1.0).contains(&config.display.gesture_name_opacity) {
-        return Err(Issue::general("手势名称不透明度必须在 0 到 1 之间"));
+        issues.push(Issue::general("手势名称不透明度必须在 0 到 1 之间"));
     }
     let hotkey = &config.general.pause_resume_hotkey;
     for name in hotkey {
         if keys::virtual_key(name).is_none() {
-            return Err(Issue::general(format!("暂停/继续快捷键里有认不出的键：{name}")));
+            issues.push(Issue::general(format!("暂停/继续快捷键里有认不出的键：{name}")));
         }
     }
     if hotkey.last().is_some_and(|main| is_modifier(main)) {
-        return Err(Issue::general("暂停/继续快捷键的最后一个必须是主键，不能是修饰键"));
+        issues.push(Issue::general("暂停/继续快捷键的最后一个必须是主键，不能是修饰键"));
     }
 
     let mut ids: Vec<&str> = Vec::new();
     for scene in &config.scenes {
         let label = if scene.name.trim().is_empty() { scene.id.as_str() } else { scene.name.as_str() };
         if scene.id.trim().is_empty() {
-            return Err(Issue::general("场景的 id 不能为空"));
+            issues.push(Issue::general("场景的 id 不能为空"));
         }
         if ids.contains(&scene.id.as_str()) {
-            return Err(Issue::general(format!("场景 id 重复：{}", scene.id)));
+            issues.push(Issue::general(format!("场景 id 重复：{}", scene.id)));
         }
         ids.push(&scene.id);
         if scene.matches.is_empty() {
-            return Err(Issue::general(format!("场景「{label}」至少要有一条匹配")));
+            issues.push(Issue::general(format!("场景「{label}」至少要有一条匹配")));
         }
         for app in &scene.matches {
-            check_scope(app).map_err(|reason| Issue::general(format!("场景「{label}」的匹配{reason}")))?;
+            if let Err(reason) = check_scope(app) {
+                issues.push(Issue::general(format!("场景「{label}」的匹配{reason}")));
+            }
         }
     }
 
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (index, rule) in config.gestures.iter().enumerate() {
-        check_action(index, rule)?;
+        if let Err(issue) = check_action(index, rule) {
+            issues.push(issue);
+        }
         if rule.name.as_ref().is_some_and(|name| name.trim().is_empty()) {
-            return Err(Issue::rule(index, rule, "名称不能为空；不需要名称就清空这一项"));
+            issues.push(Issue::rule(index, rule, "名称不能为空；不需要名称就清空这一项"));
         }
         if rule.stroke.is_empty() && rule.modifiers.is_empty() {
-            return Err(Issue::rule(index, rule, "方向序列为空，又没有修饰键：这条规则会在原地点击时就触发。先录入方向，或加上修饰键"));
+            issues.push(Issue::rule(
+                index,
+                rule,
+                "方向序列为空，又没有修饰键：这条规则会在原地点击时就触发。先录入方向，或加上修饰键",
+            ));
         }
         if let Some(id) = &rule.scene {
             if rule.app.is_some() {
-                return Err(Issue::rule(index, rule, "作用范围不能同时写场景和按应用匹配"));
+                issues.push(Issue::rule(index, rule, "作用范围不能同时写场景和按应用匹配"));
             }
             if !config.scenes.iter().any(|scene| &scene.id == id) {
-                return Err(Issue::rule(index, rule, format!("引用的场景不存在：{id}")));
+                issues.push(Issue::rule(index, rule, format!("引用的场景不存在：{id}")));
             }
         }
         if let Some(app) = &rule.app {
@@ -146,7 +173,9 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
             } else {
                 ""
             };
-            check_scope(app).map_err(|reason| Issue::rule(index, rule, format!("作用范围{reason}{hint}")))?;
+            if let Err(reason) = check_scope(app) {
+                issues.push(Issue::rule(index, rule, format!("作用范围{reason}{hint}")));
+            }
         }
         // 关掉的规则不占位，两条相同的规则里有一条开着就能触发
         if rule.enabled {
@@ -157,7 +186,7 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
             };
             let key = format!("{:?}|{}|{:?}|{}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke, scope);
             if let Some(first) = seen.insert(key, index) {
-                return Err(Issue::rule(
+                issues.push(Issue::rule(
                     index,
                     rule,
                     format!("与第 {} 条规则完全相同（起手键、修饰键、方向、作用范围都一致），保存后两条都不会触发", first + 1),
@@ -183,7 +212,7 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
                     config.scenes.iter().find(|scene| scene.id == wanted).map(|scene| scene.matches.as_slice()).unwrap_or_default()
                 };
                 if matchers(id).iter().any(|a| matchers(other_id).iter().any(|b| matchers_overlap(a, b))) {
-                    return Err(Issue::rule(
+                    issues.push(Issue::rule(
                         *other,
                         &config.gestures[*other],
                         format!("与第 {} 条规则可能命中同一个窗口（起手键、修饰键、方向相同），保存后两条都不会触发；改掉其中一个场景的匹配或手势再保存", index + 1),
@@ -192,7 +221,7 @@ pub fn validate(config: &Config) -> Result<(), Issue> {
             }
         }
     }
-    Ok(())
+    issues
 }
 
 /// 作用范围里写的字段：至少要有一项，且不能有空白串。
@@ -301,6 +330,14 @@ pub fn apply_autostart(config: &mut Config) -> Option<String> {
 
 /// 校验、备份、写盘；任何一步不过都不动原文件。
 pub fn save_to(path: &Path, config: &Config) -> Result<(), Issue> {
+    write_config_file(path, config)
+}
+
+/// 校验、备份、原子写盘：任何一步不过都不动原文件。
+///
+/// 覆盖已有文件之前先把整份内容备份到 [`backup_path`] 并逐字节核对，
+/// 备份做不出来或对不上就放弃写盘——用户配置永远不会被无备份地覆盖。
+pub(crate) fn write_config_file(path: &Path, config: &Config) -> Result<(), Issue> {
     validate(config)?;
     // 序列化器出错或 panic 都不能写盘；写盘前再解析一遍，确认落盘内容与内存一致
     let text = std::panic::catch_unwind(|| config.to_toml()).map_err(|_| Issue::general("配置无法序列化，未写盘"))?;
@@ -308,10 +345,7 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), Issue> {
         Ok(back) if &back == config => {}
         _ => return Err(Issue::general("配置序列化结果与内存中的不一致，未写盘")),
     }
-    if path.exists() {
-        std::fs::copy(path, backup_path(path))
-            .map_err(|error| Issue::general(format!("备份原配置失败（{error}），未写盘")))?;
-    }
+    backup_existing(path)?;
     // 先写临时文件再改名：常驻进程盯着 config.toml，直接覆写会先截断，中间那一瞬它会读到空文件
     let temp = temp_path(path);
     std::fs::write(&temp, text)
@@ -320,6 +354,22 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), Issue> {
             let _ = std::fs::remove_file(&temp);
             Issue::general(format!("写配置失败（{error}）"))
         })
+}
+
+/// 覆盖已有文件前把它整份备份，并确认备份与原文件逐字节一致；对不上就不写盘。
+fn backup_existing(path: &Path) -> Result<(), Issue> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let backup = backup_path(path);
+    std::fs::copy(path, &backup).map_err(|error| Issue::general(format!("备份原配置失败（{error}），未写盘")))?;
+    let (Ok(original), Ok(copied)) = (std::fs::read(path), std::fs::read(&backup)) else {
+        return Err(Issue::general("备份原配置失败（读不回备份内容），未写盘"));
+    };
+    if original != copied {
+        return Err(Issue::general("备份内容与原配置不一致，未写盘"));
+    }
+    Ok(())
 }
 
 /// 用 gesture-core 的识别器把划出来的点列变成方向序列。

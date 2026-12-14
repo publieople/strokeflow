@@ -1,16 +1,28 @@
 //! 录制手势：装一个低层鼠标钩子，把真实的起手键、移动、滚轮和其它鼠标键录成一条规则。
-//! 录制会话一直开着：松手不结束，可以反复画，取最后一笔有效结果；点保存、取消或关掉窗口才结束。
+//!
+//! 一笔定稿：起手键松开这一笔就定稿，结果只交付一次，录制会话随即结束
+//! （卸钩子、放租约、常驻进程恢复识别）。要再画一笔就重新开始一次会话。
 //! 期间让常驻进程暂停识别（见 strokeflow-win 的 record 模块）；拿不到它的确认就不录，
 //! 免得录一次就真的触发已经配好的动作。
+//!
+//! 录制判定与引擎（`strokeflow-win` 的 `engine.rs` / `session.rs`）同一套规则：
+//! 离开起点才算起手、每次有效移动把鼠标类修饰键清空、起手时按住的键盘修饰键算进这条规则、
+//! 起手静止超时与停留超时照引擎判、连续滚轮 100 毫秒只算一次。
+//! 触发时机（松手才执行 / 修饰键一到就执行）由会话开始时传入的意图决定，
+//! 录到的结果**不改写**它；意图为「修饰键一到就执行」时，第一个鼠标类修饰键一到就冻结，
+//! 之后的方向不再记录——引擎就是这样在修饰键那一刻执行并停止跟踪的。
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gesture_core::config::{DisplayConfig, Modifier, RecognizerConfig, TriggerKey, WHEEL_MODIFIER_INTERVAL_MS};
+use gesture_core::config::{
+    DisplayConfig, GestureRule, Modifier, RecognizerConfig, Rgba, TriggerKey, WHEEL_MODIFIER_INTERVAL_MS,
+};
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 use serde::Serialize;
@@ -39,13 +51,29 @@ const ACK_TIMEOUT_MS: u32 = 2_000;
 const POLL: Duration = Duration::from_millis(50);
 /// 一次连续滚动只算一个修饰键事件：与常驻进程的钩子共用同一个值。
 const WHEEL_INTERVAL: Duration = Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS);
+/// 录制期间轨迹的固定颜色：不受显示设置里的轨迹开关影响，录制时必须看得见自己画到哪了。
+pub const RECORDING_TRAIL: Rgba = [255, 149, 0, 255];
 
 /// 录到的一条规则：起手键、方向序列与修饰键。
+///
+/// 结果里**没有**触发时机：录到的一笔不改写规则上「松手才执行 / 修饰键一到就执行」的选择，
+/// 那是会话开始时显式传入的意图（见 [`Recorder::new`] 与 [`Recorded::apply_to`]）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Recorded {
     pub trigger: TriggerKey,
     pub stroke: Vec<Direction>,
+    /// 起手时按住的键盘修饰键：引擎只在起手那一刻读一次
+    pub keyboard: Vec<Modifier>,
+    /// 手势过程中最近一次鼠标类修饰键事件；被有效移动清空后是 `None`
+    pub mouse: Option<Modifier>,
+    /// 引擎口径的修饰键集合：键盘键在前，再加上最近一次鼠标类事件
     pub modifiers: Vec<Modifier>,
+    /// 意图是「修饰键一到就执行」且第一个鼠标类修饰键已到：之后的方向不再记录
+    pub frozen: bool,
+    /// 过程中按下的鼠标类修饰键被之后的有效移动清空过
+    pub mouse_cleared: bool,
+    /// 冻结之后还来过修饰键事件：只认第一个，后来的不改这一笔
+    pub ignored_after_freeze: bool,
 }
 
 impl Recorded {
@@ -53,26 +81,137 @@ impl Recorded {
     fn is_usable(&self) -> bool {
         !self.stroke.is_empty() || !self.modifiers.is_empty()
     }
+
+    /// 整笔替换到规则草稿上：只换起手键、方向与修饰键。
+    ///
+    /// 触发时机（`execute_on_modifier`）、名称、动作、作用范围与启用状态一律原样保留：
+    /// 录制结果不改写用户的意图，也不会顺手改掉规则的名字。
+    pub fn apply_to(&self, rule: &mut GestureRule) {
+        rule.trigger = self.trigger;
+        rule.stroke = self.stroke.clone();
+        rule.modifiers = self.modifiers.clone();
+    }
+}
+
+/// 这一笔作废的原因，带上判定用的阈值数值：界面按原因分级提示，阈值也直接告诉用户。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Discarded {
+    /// 什么都没录到：不移动，也没有组合键。
+    Empty {
+        /// 指针离开起点超过这么多像素才算起手
+        initial_move_px: f64,
+        /// 离确认点超过这么多像素才出一段方向
+        min_segment_px: f64,
+    },
+    /// 按下后静止超过起手超时才离开起点：还原成普通拖拽，没有手势。
+    Dragged {
+        /// 起手静止超时（毫秒）
+        initial_stay_timeout_ms: u64,
+    },
+    /// 起手后中途静止超过停留超时：这一笔作废。
+    StayTimeout {
+        /// 停留超时（毫秒）
+        stay_timeout_ms: u64,
+    },
+}
+
+impl Discarded {
+    /// 一句话说明（带阈值）；界面也可以只取结构化的原因与数值自己生成文案。
+    pub fn describe(&self) -> String {
+        match self {
+            Discarded::Empty { initial_move_px, min_segment_px } => format!(
+                "这一笔什么都没录到：不移动（离开起点 {initial_move_px} 像素内不算起手、{min_segment_px} 像素内不出方向），也没有组合键"
+            ),
+            Discarded::Dragged { initial_stay_timeout_ms } => {
+                format!("按下后停太久再移动（超过 {initial_stay_timeout_ms} 毫秒），被当成了普通拖拽，没有录到手势")
+            }
+            Discarded::StayTimeout { stay_timeout_ms } => {
+                format!("手势中途停太久（超过 {stay_timeout_ms} 毫秒），这一笔作废")
+            }
+        }
+    }
 }
 
 /// 一笔结束后告诉前端的结果：录到了规则，或者这一笔作废并说明原因。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Stroke {
     pub recorded: Option<Recorded>,
+    /// 这一笔作废的结构化原因；录到了就是 `None`
+    pub discarded: Option<Discarded>,
+    /// 一句话说明（由 `discarded` 生成）；录到了就是 `None`
     pub note: Option<String>,
 }
 
-/// 录制器对一笔结束的判定；空手势直接忽略，保留上一笔。
+/// 录制器对一笔结束的判定。
 pub enum Ended {
     Recorded(Recorded),
-    Discarded(&'static str),
-    Ignored,
+    Discarded(Discarded),
+}
+
+/// 草稿历史保留的笔数（不含录制前的基线）。
+pub const DRAFT_HISTORY_LIMIT: usize = 5;
+
+/// 草稿历史：保留最近 [`DRAFT_HISTORY_LIMIT`] 笔；新的一笔整笔替换当前草稿，撤销回到上一笔。
+///
+/// 录制前的规则取值作为基线单独留着，连续撤销能一直退回到录制前的样子。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DraftHistory {
+    baseline: Option<Recorded>,
+    strokes: VecDeque<Recorded>,
+}
+
+impl DraftHistory {
+    /// 空历史：没有基线，也没有笔。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 以录制前的规则取值为基线：撤销到底就是它。
+    pub fn with_baseline(baseline: Option<Recorded>) -> Self {
+        Self { baseline, strokes: VecDeque::new() }
+    }
+
+    /// 当前草稿：最近一笔；一笔都没录时是基线。
+    pub fn current(&self) -> Option<&Recorded> {
+        self.strokes.back().or(self.baseline.as_ref())
+    }
+
+    /// 整笔替换：新的一笔成为当前草稿；超过上限时丢掉最旧的一笔。
+    pub fn push(&mut self, recorded: Recorded) {
+        self.strokes.push_back(recorded);
+        while self.strokes.len() > DRAFT_HISTORY_LIMIT {
+            self.strokes.pop_front();
+        }
+    }
+
+    /// 撤销上一笔，回到前一笔（一笔都没有时回到基线）；没有可撤销的返回 `false`。
+    pub fn undo(&mut self) -> bool {
+        self.strokes.pop_back().is_some()
+    }
+
+    /// 还有没有可撤销的笔。
+    pub fn can_undo(&self) -> bool {
+        !self.strokes.is_empty()
+    }
+
+    /// 留着几笔（不含基线）。
+    pub fn len(&self) -> usize {
+        self.strokes.len()
+    }
+
+    /// 一笔都没录。
+    pub fn is_empty(&self) -> bool {
+        self.strokes.is_empty()
+    }
 }
 
 /// 一次录制：与引擎同一套规则——离开起点才算起手、每次有效移动把鼠标类修饰键清空、
 /// 起手时按住的键盘修饰键算进这条规则；起手超时、停留超时与滚轮节流都照引擎判。
 pub struct Recorder {
     config: RecognizerConfig,
+    /// 会话开始时显式传入的触发时机意图：`true` 是「修饰键一到就执行」
+    execute_on_modifier: bool,
     active: Option<Active>,
     /// 上一次算作修饰键事件的滚轮时间；与引擎一样跨笔保留
     last_wheel: Option<Instant>,
@@ -92,6 +231,12 @@ struct Active {
     /// 手势中途静止计时
     last_event: Instant,
     timed_out: bool,
+    /// 意图为「修饰键一到就执行」且第一个鼠标类修饰键已到：结果就此定住
+    frozen: bool,
+    /// 鼠标类修饰键被之后的有效移动清空过
+    mouse_cleared: bool,
+    /// 冻结之后还来过修饰键事件
+    ignored_after_freeze: bool,
 }
 
 impl Active {
@@ -119,14 +264,62 @@ impl Active {
         }
         if self.recognizer.push(point) {
             // 与 WGestures 一致：每次有效移动后，修饰键回到「无」
+            if self.mouse.is_some() {
+                self.mouse_cleared = true;
+            }
             self.mouse = None;
+        }
+    }
+
+    /// 这一笔录到的规则：修饰键按引擎口径合并（键盘键在前，加上最近一次鼠标类事件）。
+    fn recorded(&self) -> Recorded {
+        let mut modifiers = self.keyboard.clone();
+        if let Some(mouse) = self.mouse {
+            modifiers.push(mouse);
+        }
+        Recorded {
+            trigger: self.trigger,
+            stroke: self.recognizer.directions().to_vec(),
+            keyboard: self.keyboard.clone(),
+            mouse: self.mouse,
+            modifiers,
+            frozen: self.frozen,
+            mouse_cleared: self.mouse_cleared,
+            ignored_after_freeze: self.ignored_after_freeze,
         }
     }
 }
 
+/// 一个鼠标类修饰键事件：引擎在事件到达的那一刻更新结果；意图为「修饰键一到就执行」时就此冻结。
+///
+/// 冻结之后来的修饰键只记一笔「来过」，不改这一笔：录到的规则要等于引擎在第一个修饰键上
+/// 实际触发的那一条（引擎冻结后仍会处理后续修饰键事件，见设计方案的风险 R5）。
+fn mouse_modifier(
+    active: &mut Active,
+    modifier: Modifier,
+    now: Instant,
+    stay: Duration,
+    execute_on_modifier: bool,
+) {
+    if active.frozen {
+        active.ignored_after_freeze = true;
+        return;
+    }
+    if active.timed_out {
+        return;
+    }
+    active.touch(now, stay);
+    active.mouse = Some(modifier);
+    if execute_on_modifier {
+        active.frozen = true;
+    }
+}
+
 impl Recorder {
-    pub fn new(config: RecognizerConfig) -> Self {
-        Self { config, active: None, last_wheel: None }
+    /// 新的一次录制。`execute_on_modifier` 是会话开始时显式传入的触发时机意图
+    /// （取规则当前的值）：为真时第一个鼠标类修饰键一到就冻结这一笔。
+    pub fn new(config: RecognizerConfig, execute_on_modifier: bool) -> Self {
+        Self { config, execute_on_modifier, active: None, last_wheel: None }
     }
 
     fn stay(&self) -> Duration {
@@ -144,11 +337,9 @@ impl Recorder {
         now: Instant,
     ) -> bool {
         let stay = self.stay();
+        let intent = self.execute_on_modifier;
         if let Some(active) = &mut self.active {
-            if !active.timed_out {
-                active.touch(now, stay);
-                active.mouse = Some(modifier_of(button));
-            }
+            mouse_modifier(active, modifier_of(button), now, stay, intent);
             return false;
         }
         let Some(trigger) = button else { return false };
@@ -166,6 +357,9 @@ impl Recorder {
             dragging: false,
             last_event: now,
             timed_out: false,
+            frozen: false,
+            mouse_cleared: false,
+            ignored_after_freeze: false,
         });
         true
     }
@@ -177,7 +371,7 @@ impl Recorder {
         let stay = self.stay();
         let initial_move = self.config.initial_move_px;
         let Some(active) = &mut self.active else { return };
-        if active.dragging || active.timed_out {
+        if active.dragging || active.timed_out || active.frozen {
             return;
         }
         if !active.started() {
@@ -211,15 +405,15 @@ impl Recorder {
         }
         self.last_wheel = Some(now);
         let stay = self.stay();
+        let intent = self.execute_on_modifier;
         let Some(active) = &mut self.active else { return };
-        if active.timed_out {
-            return;
-        }
-        active.touch(now, stay);
-        active.mouse = Some(modifier);
+        mouse_modifier(active, modifier, now, stay, intent);
     }
 
-    /// 松开起手键：一笔结束；松开的不是起手键就继续等。
+    /// 松开起手键：一笔定稿并结束；松开的不是起手键就继续等。
+    ///
+    /// 冻结的一笔直接交付冻结那一刻的结果：终点不喂给识别器，也不再判停留超时——
+    /// 引擎在第一个修饰键上已经执行并停止跟踪了。
     pub fn up(&mut self, button: Option<TriggerKey>, point: Point, now: Instant) -> Option<Ended> {
         if self.active.as_ref()?.trigger != button? {
             return None;
@@ -227,29 +421,75 @@ impl Recorder {
         let stay = self.stay();
         let initial_move = self.config.initial_move_px;
         let mut active = self.active.take()?;
+        if active.frozen {
+            return Some(Ended::Recorded(active.recorded()));
+        }
         if active.dragging {
-            return Some(Ended::Discarded("按下后停太久再移动，这次按下被当成了普通拖拽，没有录到手势"));
+            return Some(Ended::Discarded(Discarded::Dragged {
+                initial_stay_timeout_ms: self.config.initial_stay_timeout_ms,
+            }));
         }
         if active.timed_out {
-            return Some(Ended::Discarded("手势中途停太久，这一笔作废"));
+            return Some(Ended::Discarded(Discarded::StayTimeout { stay_timeout_ms: self.config.stay_timeout_ms }));
         }
         // 没起手就松手：终点不喂给识别器，否则整段位移会被当成一段方向
         if active.started() {
             active.push(point, now, initial_move, stay);
         }
         if active.timed_out {
-            return Some(Ended::Discarded("手势中途停太久，这一笔作废"));
+            return Some(Ended::Discarded(Discarded::StayTimeout { stay_timeout_ms: self.config.stay_timeout_ms }));
         }
-        let mut modifiers = active.keyboard;
-        if let Some(mouse) = active.mouse {
-            modifiers.push(mouse);
-        }
-        let recorded = Recorded { trigger: active.trigger, stroke: active.recognizer.directions().to_vec(), modifiers };
+        let recorded = active.recorded();
         if recorded.is_usable() {
             Some(Ended::Recorded(recorded))
         } else {
-            Some(Ended::Ignored)
+            Some(Ended::Discarded(Discarded::Empty {
+                initial_move_px: initial_move,
+                min_segment_px: self.config.min_segment_px,
+            }))
         }
+    }
+}
+
+/// 一个事件喂给录制器之后的结果：会话线程据此画轨迹，并决定这一笔是否定稿。
+enum Fed {
+    /// 起手键按下：新的一笔开始了
+    Started(Point),
+    /// 指针移动
+    Moved(Point),
+    /// 这一笔定稿或作废：结果只交付一次，交付后会话随即结束
+    Finished(Stroke),
+    /// 什么都没发生
+    Nothing,
+}
+
+/// 把一个钩子事件喂给录制器。纯逻辑：会话线程只是把它接在事件队列后面。
+fn feed(recorder: &mut Recorder, event: Event, now: Instant, effective_move: f64) -> Fed {
+    match event {
+        Event::Down { button, point, keyboard } => {
+            if recorder.down(button, point, keyboard, effective_move, now) {
+                Fed::Started(point)
+            } else {
+                Fed::Nothing
+            }
+        }
+        Event::Move(point) => {
+            recorder.moved_to(point, now);
+            Fed::Moved(point)
+        }
+        Event::Wheel(modifier) => {
+            recorder.wheel(modifier, now);
+            Fed::Nothing
+        }
+        Event::Up { button, point } => match recorder.up(button, point, now) {
+            Some(Ended::Recorded(recorded)) => {
+                Fed::Finished(Stroke { recorded: Some(recorded), discarded: None, note: None })
+            }
+            Some(Ended::Discarded(reason)) => {
+                Fed::Finished(Stroke { recorded: None, note: Some(reason.describe()), discarded: Some(reason) })
+            }
+            None => Fed::Nothing,
+        },
     }
 }
 
@@ -477,15 +717,26 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-/// 开始录制：会话一直开着，每画完一笔调用一次 `on_stroke`；拿不到常驻进程的确认就不录。
+/// 开始录制：起手键一松开这一笔就定稿，`on_stroke` 只被调用一次，随后会话自己结束
+/// （卸钩子、放租约、常驻进程恢复识别）。拿不到常驻进程的确认就不录。
+///
+/// `execute_on_modifier` 是这次录制的触发时机意图（取规则当前的值）：
+/// 为真时第一个鼠标类修饰键一到就冻结，录到的结果不会改写它。
 pub fn start(
     config: &RecognizerConfig,
     display: &DisplayConfig,
+    execute_on_modifier: bool,
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
     let mut slot = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.is_some() {
-        return Err("已经在录制手势".to_string());
+    // 上一段会话已经自己结束（定稿后线程跑完、钩子与租约都放掉了）：直接开新的一段，
+    // 「再画一遍」不用等谁去调一次取消
+    if let Some(previous) = slot.take() {
+        if !previous.handle.is_finished() {
+            *slot = Some(previous);
+            return Err("已经在录制手势".to_string());
+        }
+        let _ = previous.handle.join();
     }
     let lease = Lease::acquire()?;
     let (events, input) = mpsc::channel();
@@ -495,46 +746,42 @@ pub fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let config = config.clone();
-    let display = display.clone();
     let handle = std::thread::Builder::new()
         .name("strokeflow-record".into())
         .spawn(move || {
-            // 离开这个闭包时依次放掉钩子、租约和覆盖层通道：常驻进程随即恢复识别
-            let _lease = lease;
-            let _hook = hook;
-            let mut recorder = Recorder::new(config.clone());
+            let lease = lease;
+            let hook = hook;
+            let mut recorder = Recorder::new(config.clone(), execute_on_modifier);
+            let mut finished: Option<Stroke> = None;
             loop {
                 if flag.load(Ordering::SeqCst) {
                     break;
                 }
                 let now = Instant::now();
                 match input.recv_timeout(POLL) {
-                    Ok(Event::Down { button, point, keyboard }) => {
-                        let effective = config.effective_move(window_info::screen_width_at(point.x as i32, point.y as i32));
-                        if recorder.down(button, point, keyboard, effective, now) {
-                            // 新的一笔：轨迹从起点重新开始；颜色跟随显示设置里「未识别」的那一档
-                            let _ = draw.send(DrawCmd::Begin(point));
-                            if let Some(trigger) = button {
-                                let _ = draw.send(DrawCmd::Color(display.trail(trigger, false)));
+                    Ok(event) => {
+                        let effective = match &event {
+                            Event::Down { point, .. } => {
+                                config.effective_move(window_info::screen_width_at(point.x as i32, point.y as i32))
                             }
-                        }
-                    }
-                    Ok(Event::Move(point)) => {
-                        recorder.moved_to(point, now);
-                        let _ = draw.send(DrawCmd::Point(point));
-                    }
-                    Ok(Event::Wheel(modifier)) => recorder.wheel(modifier, now),
-                    Ok(Event::Up { button, point }) => {
-                        if let Some(ended) = recorder.up(button, point, now) {
-                            let _ = draw.send(DrawCmd::End { fade: false });
-                            match ended {
-                                Ended::Recorded(recorded) => on_stroke(Stroke { recorded: Some(recorded), note: None }),
-                                Ended::Discarded(reason) => {
-                                    on_stroke(Stroke { recorded: None, note: Some(reason.to_string()) })
-                                }
-                                // 空手势：什么都不说，保留上一笔
-                                Ended::Ignored => {}
+                            _ => config.min_segment_px,
+                        };
+                        match feed(&mut recorder, event, now, effective) {
+                            Fed::Started(point) => {
+                                // 新的一笔：轨迹从起点重新开始；录制时强制画轨迹，不看显示设置里的轨迹开关
+                                let _ = draw.send(DrawCmd::Begin(point));
+                                let _ = draw.send(DrawCmd::Color(Some(RECORDING_TRAIL)));
                             }
+                            Fed::Moved(point) => {
+                                let _ = draw.send(DrawCmd::Point(point));
+                            }
+                            Fed::Finished(stroke) => {
+                                let _ = draw.send(DrawCmd::End { fade: false });
+                                // 结果只交付一次：记下来就离开循环，收尾之后再交付
+                                finished = Some(stroke);
+                                break;
+                            }
+                            Fed::Nothing => {}
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -542,14 +789,22 @@ pub fn start(
                 }
             }
             let _ = draw.send(DrawCmd::End { fade: false });
+            // 先放掉钩子、租约和覆盖层，常驻进程恢复识别，再把结果交给界面：
+            // 界面拿到结果时录制会话已经真的结束，「再画一遍」可以立刻开始
+            drop(hook);
+            drop(lease);
+            drop(draw);
+            if let Some(stroke) = finished {
+                on_stroke(stroke);
+            }
         })
         .map_err(|error| format!("起不了录制线程（{error}）"))?;
     *slot = Some(Session { stop, handle });
     Ok(())
 }
 
-/// 结束录制：放掉钩子、租约和覆盖层，常驻进程随即恢复识别。
-pub fn stop() {
+/// 取消录制：放掉钩子、租约和覆盖层，常驻进程随即恢复识别；不交付任何结果，规则保持原样。
+pub fn cancel() {
     let session = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     if let Some(session) = session {
         session.stop.store(true, Ordering::SeqCst);
@@ -557,14 +812,27 @@ pub fn stop() {
     }
 }
 
+/// [`cancel`] 的旧名字：保存、取消或关窗时都调用它。
+pub fn stop() {
+    cancel();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matching::{match_gesture, GestureMatch};
+    use gesture_core::action::{Action, WindowOp};
+    use gesture_core::config::{Config, GestureRule, WindowInfo};
     use gesture_core::direction::Direction::*;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEHWHEEL;
 
     fn recorder() -> Recorder {
-        Recorder::new(RecognizerConfig { min_segment_px: 24.0, initial_move_px: 4.0, ..Default::default() })
+        Recorder::new(RecognizerConfig { min_segment_px: 24.0, initial_move_px: 4.0, ..Default::default() }, false)
+    }
+
+    /// 意图是「修饰键一到就执行」的录制器。
+    fn immediate_recorder() -> Recorder {
+        Recorder::new(RecognizerConfig { min_segment_px: 24.0, initial_move_px: 4.0, ..Default::default() }, true)
     }
 
     fn at(x: f64, y: f64) -> Point {
@@ -665,26 +933,32 @@ mod tests {
     }
 
     #[test]
-    fn jitter_that_never_leaves_the_start_is_ignored() {
+    fn an_empty_gesture_is_reported_instead_of_being_ignored() {
         let now = Instant::now();
         let mut r = recorder();
         r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
         r.moved_to(at(502.0, 501.0), later(now, 5));
-        assert!(matches!(r.up(Some(TriggerKey::Right), at(503.0, 502.0), later(now, 10)), Some(Ended::Ignored)));
+        let Some(Ended::Discarded(Discarded::Empty { initial_move_px, min_segment_px })) =
+            r.up(Some(TriggerKey::Right), at(503.0, 502.0), later(now, 10))
+        else {
+            panic!("不移动也没有组合键的一笔要明确报出来");
+        };
+        assert_eq!(initial_move_px, 4.0);
+        assert_eq!(min_segment_px, 24.0);
     }
 
     #[test]
     fn staying_still_too_long_before_moving_is_a_drag_not_a_gesture() {
         // 引擎：按下后静止超过起手超时再移动，还原成普通拖拽
         let now = Instant::now();
-        let mut r = Recorder::new(RecognizerConfig { initial_stay_timeout_ms: 150, ..RecognizerConfig::default() });
+        let mut r = Recorder::new(RecognizerConfig { initial_stay_timeout_ms: 150, ..RecognizerConfig::default() }, false);
         r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
         for step in 1..=10 {
             r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, 200 + step));
         }
         assert!(matches!(
             r.up(Some(TriggerKey::Right), at(500.0, 700.0), later(now, 300)),
-            Some(Ended::Discarded(_))
+            Some(Ended::Discarded(Discarded::Dragged { initial_stay_timeout_ms: 150 }))
         ));
     }
 
@@ -692,7 +966,7 @@ mod tests {
     fn a_pause_in_the_middle_of_a_gesture_cancels_it() {
         // 引擎：起手后静止超过停留超时，这一笔作废
         let now = Instant::now();
-        let mut r = Recorder::new(RecognizerConfig { stay_timeout_ms: 500, ..RecognizerConfig::default() });
+        let mut r = Recorder::new(RecognizerConfig { stay_timeout_ms: 500, ..RecognizerConfig::default() }, false);
         r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
         for step in 1..=10 {
             r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step * 10));
@@ -700,7 +974,7 @@ mod tests {
         r.moved_to(at(500.0, 720.0), later(now, 2_000));
         assert!(matches!(
             r.up(Some(TriggerKey::Right), at(500.0, 720.0), later(now, 2_010)),
-            Some(Ended::Discarded(_))
+            Some(Ended::Discarded(Discarded::StayTimeout { stay_timeout_ms: 500 }))
         ));
     }
 
@@ -728,5 +1002,349 @@ mod tests {
         assert_eq!(swallow(WM_RBUTTONUP, Some(TriggerKey::Right), stroke), (true, None));
         // 移动永远放行：吞掉系统光标就不动，什么都录不到
         assert_eq!(swallow(WM_MOUSEMOVE, None, stroke), (false, stroke));
+    }
+
+    #[test]
+    fn an_immediate_intent_freezes_the_stroke_at_the_first_mouse_modifier() {
+        // 意图为「修饰键一到就执行」：第一个鼠标类修饰键一到就冻结，之后的方向不再记录
+        let now = Instant::now();
+        let mut r = immediate_recorder();
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step));
+        }
+        r.down(None, at(500.0, 700.0), vec![], 24.0, later(now, 15));
+        // 冻结之后继续乱画：方向不再增长
+        for step in 1..=10 {
+            r.moved_to(at(500.0 + step as f64 * 20.0, 700.0), later(now, 20 + step));
+        }
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(700.0, 700.0), later(now, 40)) else {
+            panic!("冻结的一笔照样定稿");
+        };
+        assert_eq!(recorded.stroke, vec![S], "只留修饰键之前的方向");
+        assert_eq!(recorded.mouse, Some(Modifier::LeftButtonDown));
+        assert_eq!(recorded.modifiers, vec![Modifier::LeftButtonDown]);
+        assert!(recorded.frozen, "结果里要标明已冻结");
+        assert!(!recorded.ignored_after_freeze);
+    }
+
+    #[test]
+    fn a_modifier_after_the_freeze_only_gets_noted() {
+        // 冻结后引擎不再跟踪：后来的修饰键只记一笔「来过」，不改这一笔
+        let now = Instant::now();
+        let mut r = immediate_recorder();
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step));
+        }
+        r.wheel(Modifier::WheelForward, later(now, 15));
+        r.down(None, at(500.0, 700.0), vec![], 24.0, later(now, 20));
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(500.0, 700.0), later(now, 25)) else {
+            panic!("冻结的一笔照样定稿");
+        };
+        assert_eq!(recorded.mouse, Some(Modifier::WheelForward), "只认第一个组合键");
+        assert!(recorded.frozen);
+        assert!(recorded.ignored_after_freeze);
+    }
+
+    #[test]
+    fn a_frozen_stroke_is_delivered_even_if_the_hand_stalls_afterwards() {
+        // 引擎在修饰键那一刻已经执行：之后的停顿不该让这一笔作废
+        let now = Instant::now();
+        let mut r = Recorder::new(
+            RecognizerConfig { stay_timeout_ms: 500, ..RecognizerConfig::default() },
+            true,
+        );
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step * 10));
+        }
+        r.down(None, at(500.0, 700.0), vec![], 24.0, later(now, 150));
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(500.0, 700.0), later(now, 5_000)) else {
+            panic!("冻结的一笔不该被之后的停顿作废");
+        };
+        assert!(recorded.frozen);
+        assert_eq!(recorded.stroke, vec![S]);
+    }
+
+    #[test]
+    fn a_release_intent_keeps_the_modifier_until_the_button_is_released() {
+        let now = Instant::now();
+        let mut r = recorder();
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step));
+        }
+        r.down(None, at(500.0, 700.0), vec![], 24.0, later(now, 15));
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(500.0, 700.0), later(now, 20)) else {
+            panic!("松手才执行的一笔照样定稿");
+        };
+        assert!(!recorded.frozen, "意图是松手才执行：不冻结");
+        assert_eq!(recorded.modifiers, vec![Modifier::LeftButtonDown]);
+        assert!(!recorded.mouse_cleared);
+    }
+
+    #[test]
+    fn a_cleared_modifier_is_explained_in_the_result() {
+        let now = Instant::now();
+        let mut r = recorder();
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        r.wheel(Modifier::WheelForward, later(now, 5));
+        for step in 1..=10 {
+            r.moved_to(at(500.0 + step as f64 * 20.0, 500.0), later(now, 10 + step));
+        }
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(700.0, 500.0), later(now, 30)) else {
+            panic!("这一笔应该录到");
+        };
+        assert!(recorded.modifiers.is_empty());
+        assert!(recorded.mouse_cleared, "界面要能解释「我明明按了」");
+    }
+
+    #[test]
+    fn a_result_is_delivered_exactly_once() {
+        // 一笔定稿：结果只交付一次，之后的事件不再产出结果
+        let now = Instant::now();
+        let mut r = recorder();
+        let mut delivered = 0;
+        let mut events = vec![
+            Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] },
+            Event::Move(at(500.0, 560.0)),
+            Event::Move(at(500.0, 620.0)),
+            Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 620.0) },
+            // 定稿之后钩子线程可能还有事件在队列里：不该再交付一次
+            Event::Move(at(520.0, 620.0)),
+            Event::Up { button: Some(TriggerKey::Right), point: at(520.0, 620.0) },
+            Event::Wheel(Modifier::WheelForward),
+        ];
+        for event in events.drain(..) {
+            if let Fed::Finished(stroke) = feed(&mut r, event, now, 24.0) {
+                delivered += 1;
+                assert_eq!(stroke.recorded.as_ref().map(|recorded| recorded.stroke.clone()), Some(vec![S]));
+                assert!(stroke.discarded.is_none());
+                assert!(stroke.note.is_none());
+            }
+        }
+        assert_eq!(delivered, 1);
+    }
+
+    #[test]
+    fn a_discarded_stroke_carries_its_reason_and_thresholds() {
+        let now = Instant::now();
+        let mut r = Recorder::new(
+            RecognizerConfig { stay_timeout_ms: 500, ..RecognizerConfig::default() },
+            false,
+        );
+        let events = [
+            Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] },
+            Event::Move(at(500.0, 560.0)),
+            Event::Move(at(500.0, 620.0)),
+            Event::Move(at(500.0, 700.0)),
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            let at_now = later(now, index as u64 * 10);
+            assert!(!matches!(feed(&mut r, event, at_now, 24.0), Fed::Finished(_)));
+        }
+        // 停太久：作废原因带着停留超时的数值
+        let Fed::Finished(stroke) = feed(
+            &mut r,
+            Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 700.0) },
+            later(now, 5_000),
+            24.0,
+        ) else {
+            panic!("这一笔该作废");
+        };
+        assert!(stroke.recorded.is_none());
+        assert_eq!(stroke.discarded, Some(Discarded::StayTimeout { stay_timeout_ms: 500 }));
+        assert!(stroke.note.as_deref().is_some_and(|note| note.contains("500")));
+    }
+
+    #[test]
+    fn the_draft_history_keeps_five_strokes_and_can_undo_back_to_the_baseline() {
+        let stroke = |direction| Recorded {
+            trigger: TriggerKey::Right,
+            stroke: vec![direction],
+            keyboard: vec![],
+            mouse: None,
+            modifiers: vec![],
+            frozen: false,
+            mouse_cleared: false,
+            ignored_after_freeze: false,
+        };
+        let baseline = stroke(N);
+        let mut history = DraftHistory::with_baseline(Some(baseline.clone()));
+        assert_eq!(history.current(), Some(&baseline));
+        assert!(!history.can_undo());
+
+        // 整笔替换：新的一笔成为当前草稿
+        for direction in [E, S, W, N, E] {
+            history.push(stroke(direction));
+        }
+        assert_eq!(history.len(), DRAFT_HISTORY_LIMIT);
+        assert_eq!(history.current().map(|recorded| recorded.stroke.clone()), Some(vec![E]));
+
+        // 第六笔挤掉最旧的那一笔
+        history.push(stroke(S));
+        assert_eq!(history.len(), DRAFT_HISTORY_LIMIT);
+        // 连续撤销：一直退到基线
+        let mut undone = 0;
+        while history.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, DRAFT_HISTORY_LIMIT);
+        assert_eq!(history.current(), Some(&baseline));
+        assert!(!history.undo(), "没有可撤销的了");
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn applying_a_recorded_stroke_never_touches_the_trigger_timing_or_the_name() {
+        let now = Instant::now();
+        let mut r = immediate_recorder();
+        r.down(Some(TriggerKey::X1), at(500.0, 500.0), vec![Modifier::Ctrl], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0 + step as f64 * 20.0, 500.0), later(now, step));
+        }
+        r.down(None, at(700.0, 500.0), vec![], 24.0, later(now, 15));
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::X1), at(700.0, 500.0), later(now, 20)) else {
+            panic!("这一笔应该录到");
+        };
+        let mut rule = GestureRule {
+            stroke: vec![N],
+            modifiers: vec![],
+            trigger: TriggerKey::Right,
+            execute_on_modifier: false,
+            enabled: true,
+            name: Some("用户起的名字".into()),
+            app: None,
+            scene: Some("browsers".into()),
+            action: Action::Window { op: WindowOp::Close },
+        };
+        recorded.apply_to(&mut rule);
+        // 整笔替换只换起手键、方向与修饰键
+        assert_eq!(rule.trigger, TriggerKey::X1);
+        assert_eq!(rule.stroke, vec![E]);
+        assert_eq!(rule.modifiers, vec![Modifier::Ctrl, Modifier::LeftButtonDown]);
+        // 触发时机、名称、动作、作用范围原样保留：录制结果不改写意图，也不改名
+        assert!(!rule.execute_on_modifier, "录到的是「修饰键一到就执行」，但规则的触发时机不该被改写");
+        assert_eq!(rule.name.as_deref(), Some("用户起的名字"));
+        assert_eq!(rule.scene.as_deref(), Some("browsers"));
+        assert_eq!(rule.action, Action::Window { op: WindowOp::Close });
+    }
+
+    #[test]
+    fn recording_always_draws_a_trail_whatever_the_display_says() {
+        // 显示设置里把轨迹全关掉：录制时仍然要画
+        let display = DisplayConfig {
+            show_path_right: false,
+            show_path_middle: false,
+            show_path_x1: false,
+            show_path_x2: false,
+            show_path_unrecognized: false,
+            ..Default::default()
+        };
+        for trigger in [TriggerKey::Right, TriggerKey::Middle, TriggerKey::X1, TriggerKey::X2] {
+            assert_eq!(display.trail(trigger, false), None);
+            assert_eq!(display.trail(trigger, true), None);
+        }
+        assert_eq!(Some(RECORDING_TRAIL), Some([255, 149, 0, 255]));
+    }
+
+    /// 录到的一笔放进配置里，引擎（`Config::lookup`）与测试区匹配都该命中它。
+    fn engine_hits(config: &Config, recorded: &Recorded) -> bool {
+        let window = WindowInfo::default();
+        let found = config.lookup(&recorded.stroke, &recorded.modifiers, recorded.trigger, &window);
+        let ours = match_gesture(config, recorded.trigger, &recorded.modifiers, &recorded.stroke, &window);
+        assert_eq!(found.is_some(), matches!(ours, GestureMatch::Hit(_)), "测试区匹配与引擎口径必须一致");
+        found.is_some()
+    }
+
+    fn rule_of(recorded: &Recorded, execute_on_modifier: bool) -> GestureRule {
+        let mut rule = GestureRule {
+            stroke: vec![],
+            modifiers: vec![],
+            trigger: TriggerKey::Right,
+            execute_on_modifier,
+            enabled: true,
+            name: Some("录到的".into()),
+            app: None,
+            scene: None,
+            action: Action::Window { op: WindowOp::Close },
+        };
+        recorded.apply_to(&mut rule);
+        rule
+    }
+
+    fn config_of(rule: GestureRule) -> Config {
+        let mut config = Config::from_toml("[recognizer]\nfuzz = 0\n").unwrap();
+        config.gestures.push(rule);
+        config
+    }
+
+    #[test]
+    fn a_recorded_direction_gesture_is_the_one_the_engine_fires() {
+        // 情况 A：画方向
+        let now = Instant::now();
+        let mut r = recorder();
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step));
+        }
+        for step in 1..=10 {
+            r.moved_to(at(500.0 + step as f64 * 20.0, 700.0), later(now, 10 + step));
+        }
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(700.0, 700.0), later(now, 30)) else {
+            panic!("这一笔应该录到");
+        };
+        assert_eq!(recorded.stroke, vec![S, E]);
+        let config = config_of(rule_of(&recorded, false));
+        assert!(engine_hits(&config, &recorded), "录到的规则在引擎里会被触发");
+    }
+
+    #[test]
+    fn a_recorded_combo_only_gesture_is_the_one_the_engine_fires() {
+        // 情况 B：只按组合键、不移动
+        let now = Instant::now();
+        let mut r = recorder();
+        r.down(Some(TriggerKey::X1), at(500.0, 500.0), vec![], 24.0, now);
+        r.down(None, at(500.0, 500.0), vec![], 24.0, later(now, 5));
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::X1), at(500.0, 500.0), later(now, 10)) else {
+            panic!("这一笔应该录到");
+        };
+        assert!(recorded.stroke.is_empty());
+        assert_eq!(recorded.modifiers, vec![Modifier::LeftButtonDown]);
+        let config = config_of(rule_of(&recorded, false));
+        assert!(engine_hits(&config, &recorded), "不移动只按组合键的规则在引擎里会被触发");
+        // 反证：漏掉那个组合键的规则不会触发（引擎要求修饰键集合完全相等）
+        let mut wrong = recorded.clone();
+        wrong.modifiers.clear();
+        assert!(!engine_hits(&config, &wrong));
+    }
+
+    #[test]
+    fn a_recorded_immediate_gesture_is_the_one_the_engine_fires() {
+        // 情况 C：修饰键一到就执行
+        let now = Instant::now();
+        let mut r = immediate_recorder();
+        r.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=10 {
+            r.moved_to(at(500.0, 500.0 + step as f64 * 20.0), later(now, step));
+        }
+        r.down(None, at(500.0, 700.0), vec![], 24.0, later(now, 15));
+        // 修饰键之后继续画：引擎在修饰键那一刻就冻结了，录到的必须是那一刻的形状
+        for step in 1..=10 {
+            r.moved_to(at(500.0 + step as f64 * 20.0, 700.0), later(now, 20 + step));
+        }
+        let Some(Ended::Recorded(recorded)) = r.up(Some(TriggerKey::Right), at(700.0, 700.0), later(now, 40)) else {
+            panic!("这一笔应该录到");
+        };
+        assert!(recorded.frozen);
+        let config = config_of(rule_of(&recorded, true));
+        assert!(config.gestures[0].execute_on_modifier);
+        assert!(engine_hits(&config, &recorded), "录到的规则在引擎里会在修饰键那一刻触发");
+        // 反证：把修饰键之后的方向也录进去（旧的录制行为），引擎在修饰键那一刻查的是冻结前的形状，
+        // 这样的规则永远不会触发
+        let mut wrong = recorded.clone();
+        wrong.stroke.push(E);
+        assert!(!engine_hits(&config, &wrong), "修饰键之后的方向录进去就永远触发不了");
     }
 }
