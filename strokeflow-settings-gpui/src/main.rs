@@ -1,16 +1,19 @@
-//! strokeflow 设置界面的 GPUI 实现（阶段 1：骨架与主题）。
+//! strokeflow 设置界面的 GPUI 实现（阶段 2）。
 //!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! 阶段 1 范围：窗口 + 标题栏 + 七页侧栏导航与路由 + 状态栏 + 草稿改动标记与保存/放弃 +
-//! 手势列表基础交互（搜索、场景筛选、选中、改名、启用开关、新增/复制/删除）+ 关于/快速入门只读页。
-//! 选项/录制/测试/导入导出为明确标注的阶段 2/3 占位页。单实例互斥与 --settings 唤起沿用设置核心。
+//! 已接通：七页导航与主题、手势列表基础交互、选项页三组与一次性提权四态反馈、
+//! 关于页常驻进程操作、快速入门、测试页（只匹配不执行）、原生导入导出。
+//! 录制页仍为阶段 3 占位；单实例互斥与 --settings/--quick-start 唤起沿用设置核心。
+//! --self-test 的保存写入隔离到临时文件，不修改传入配置副本及它的既有备份。
 
 mod app;
 mod gestures;
 #[allow(dead_code)]
 mod model;
+mod test_panel;
 mod theme;
+mod transfer;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -171,7 +174,16 @@ fn main() -> ExitCode {
                 ..Default::default()
             },
             move |window, cx| {
-                let mounted = app::mount(config, config_override, config_path, start_page, initial_status, window, cx);
+                let mounted = app::mount(
+                    config,
+                    config_override,
+                    config_path,
+                    start_page,
+                    initial_status,
+                    self_test,
+                    window,
+                    cx,
+                );
                 if self_test {
                     let failures = mounted.shell.update(cx, |this, cx| this.run_self_test_actions(window, cx));
                     if failures.is_empty() {

@@ -63,15 +63,26 @@ pub fn apply_toggle(draft: &mut Draft, raw_index: usize, enabled: bool) -> bool 
     true
 }
 
-/// 详情面板的启用开关：只在当前筛选下选中有效时才改，按原始下标写回。
+/// 详情面板的启用开关（保留给按筛选校验的调用方）：只在当前筛选下选中有效时才改，按原始下标写回。
+#[allow(dead_code)]
 pub fn apply_toggle_selected(draft: &mut Draft, selected: Option<usize>, visible: &[usize], enabled: bool) -> Option<usize> {
     let raw = effective_selection(selected, visible)?;
     apply_toggle(draft, raw, enabled).then_some(raw)
 }
 
-/// 详情面板的名称编辑：没有有效选中或筛选无匹配时什么都不改，返回 None。
+/// 详情面板的名称编辑（保留给按筛选校验的调用方）。
+#[allow(dead_code)]
 pub fn apply_rename_selected(draft: &mut Draft, selected: Option<usize>, visible: &[usize], text: String) -> Option<usize> {
     let raw = effective_selection(selected, visible)?;
+    apply_rename_active(draft, Some(raw), text)
+}
+
+/// 正在编辑的那条规则改名：搜索词是按旧名称筛的，改名后该条可能不再命中，
+/// 但输入框还对着它——只要它是当前选中的规则就继续写回，不能把选中和输入清掉。
+///
+/// 筛选条件变化（换搜索词 / 换场景）时由界面清掉不可见的选中，所以这里不会误改到看不见的别的规则。
+pub fn apply_rename_active(draft: &mut Draft, selected: Option<usize>, text: String) -> Option<usize> {
+    let raw = selected?;
     let before = draft.config.gestures.get(raw)?.clone();
     draft.select(Some(raw));
     draft.set_name(text);
@@ -228,6 +239,58 @@ action = { type = "keys", sequence = ["ctrl", "+"] }
         assert_eq!(visible, vec![1, 2]);
         let second = display_rule_index(&visible, 1).unwrap();
         assert_eq!(second, 2);
+    }
+
+    #[test]
+    fn typing_a_name_that_stops_matching_the_search_keeps_editing_the_same_rule() {
+        let (mut draft, visible) = draft_with_query("关闭");
+        let raw = display_rule_index(&visible, 1).unwrap();
+        assert_eq!(raw, 2);
+        draft.select(Some(raw));
+        let other_before = draft.config.gestures[1].clone();
+
+        // 逐字改：新名称不再命中「关闭」，但选中还在（界面不清选中也不清输入框）
+        let selected = draft.selected();
+        assert_eq!(apply_rename_active(&mut draft, selected, "关".into()), Some(raw));
+        let visible_after = visible_rows(&draft, &SceneFilter::All);
+        assert!(!visible_after.contains(&raw));
+        assert_eq!(draft.selected(), Some(raw));
+        // 继续敲字：仍写回同一条，另一条同名的没动
+        let selected = draft.selected();
+        assert_eq!(apply_rename_active(&mut draft, selected, "关X".into()), Some(raw));
+        assert_eq!(draft.config.gestures[raw].name.as_deref(), Some("关X"));
+        assert_eq!(draft.config.gestures[1], other_before);
+        // 改回能命中的名字：选中的仍是同一条
+        let selected = draft.selected();
+        assert_eq!(apply_rename_active(&mut draft, selected, "关闭新窗口".into()), Some(raw));
+        assert!(visible_rows(&draft, &SceneFilter::All).contains(&raw));
+    }
+
+    #[test]
+    fn switching_search_or_scene_clears_hidden_selection_and_blocks_stale_edits() {
+        let (mut draft, visible) = draft_with_query("关闭");
+        let raw = display_rule_index(&visible, 1).unwrap();
+        draft.select(Some(raw));
+        // 换个搜索词：选中的原始下标不在新可见列表里，界面据 effective_selection 清掉选中
+        draft.set_query("放大".into());
+        let visible = visible_rows(&draft, &SceneFilter::All);
+        assert!(!visible.contains(&raw));
+        let cleared = effective_selection(draft.selected(), &visible);
+        assert_eq!(cleared, None);
+        if cleared.is_none() {
+            draft.select(None);
+        }
+        let before = draft.config.clone();
+        let selected = draft.selected();
+        assert!(apply_rename_active(&mut draft, selected, "不该改".into()).is_none());
+        assert_eq!(draft.config, before);
+
+        // 场景筛选同理：选中的场景规则在全局筛选下不可见，选中被清掉
+        draft.set_query(String::new());
+        let cmd = visible_rows(&draft, &SceneFilter::Scene("cmd".into()));
+        draft.select(cmd.first().copied());
+        let global = visible_rows(&draft, &SceneFilter::Global);
+        assert_eq!(effective_selection(draft.selected(), &global), None);
     }
 
     #[test]
