@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmGetDefaultIMEWnd, ImmGetOpenStatus, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
 
 struct OwnWindow {
     pid: u32,
@@ -18,10 +18,17 @@ unsafe extern "system" fn find_own_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = unsafe { &mut *(lparam.0 as *mut OwnWindow) };
     let mut pid = 0u32;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == state.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() && state.found.is_none() {
+    if pid == state.pid && state.found.is_none() {
         state.found = Some((hwnd, thread));
     }
     BOOL(1)
+}
+
+/// 本进程唯一顶层窗口的 HWND（隐藏中的也算）。只查询。
+pub fn own_window_hwnd() -> Option<HWND> {
+    let mut state = OwnWindow { pid: std::process::id(), found: None };
+    unsafe { let _ = EnumWindows(Some(find_own_window), LPARAM(&mut state as *mut _ as isize)); }
+    state.found.map(|(hwnd, _)| hwnd)
 }
 
 /// 打印 `probe_ime=...` 行。只查询，不设置。

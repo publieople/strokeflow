@@ -2,6 +2,7 @@
 //! 布局借鉴 Argus 的层级与密度（导航 / 搜索 / 密集数据行 / 详情卡片 / 状态条），代码全部自己写。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gesture_core::config::Config;
 use gpui::{
@@ -16,6 +17,13 @@ use gpui_component::{
 };
 
 use crate::row::{self, Row};
+
+/// 最近一帧渲染出来的可见行数：常驻验证用它说明首帧里是不是真有手势数据。
+static LAST_RENDERED_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn last_rendered_rows() -> usize {
+    LAST_RENDERED_ROWS.load(Ordering::Relaxed)
+}
 
 pub struct Probe {
     config: Config,
@@ -204,6 +212,7 @@ impl Render for Probe {
         let query = self.search.read(cx).value().to_string();
         let visible = row::filter(&self.rows, &query);
         let count = visible.len();
+        LAST_RENDERED_ROWS.store(count, Ordering::Relaxed);
         let selected = self.selected;
 
         div()

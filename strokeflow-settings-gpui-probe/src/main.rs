@@ -4,6 +4,7 @@
 //! 不注入输入、不抢焦点、不碰真实配置（保存按钮只写临时目录里的副本），不合并进 master。
 
 mod ime;
+mod resident;
 mod row;
 mod view;
 
@@ -19,6 +20,8 @@ const USAGE: &str = r#"用法：strokeflow-gpui-probe [选项]
   --measure       量首帧：把 first_frame_ms 打到标准错误后立刻退出
   --hold-ms N     N 毫秒后自动退出（脚本量内存、截图时用）
   --ime-check     聚焦文本框后只读查询一次本窗口的 IMM32 状态，打印后退出
+  --resident      常驻模式：GPU 就绪后不开窗，等本机回环 TCP 命令 open/close/hide/show/state/quit
+  --port-file P   常驻模式把监听端口写进文件 P（脚本据此连接）
   --config 路径   读另一个配置文件（默认读系统的真实配置，只读）
   --help          显示这段说明"#;
 
@@ -26,17 +29,24 @@ const USAGE: &str = r#"用法：strokeflow-gpui-probe [选项]
 struct Options {
     measure: bool,
     ime_check: bool,
+    resident: bool,
+    port_file: Option<PathBuf>,
     hold_ms: Option<u64>,
     config: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut options = Options { measure: false, ime_check: false, hold_ms: None, config: None };
+    let mut options = Options { measure: false, ime_check: false, resident: false, port_file: None, hold_ms: None, config: None };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--measure" => options.measure = true,
             "--ime-check" => options.ime_check = true,
+            "--resident" => options.resident = true,
+            "--port-file" => {
+                let path = iter.next().ok_or("--port-file 后面要跟一个路径")?;
+                options.port_file = Some(PathBuf::from(path));
+            }
             "--hold-ms" => {
                 let value = iter.next().ok_or("--hold-ms 后面要跟一个毫秒数")?;
                 options.hold_ms = Some(value.parse().map_err(|_| format!("--hold-ms 不是数字：{value}"))?);
@@ -98,6 +108,10 @@ fn main() -> ExitCode {
         Some(path) => format!("读自 {}", path.display()),
         None => "读自系统真实配置（只读）".to_string(),
     };
+
+    if options.resident {
+        return resident::run(config, status, options.port_file.clone(), started);
+    }
 
     application().run(move |cx: &mut App| {
         gpui_component::init(cx);
@@ -169,7 +183,7 @@ mod tests {
     #[test]
     fn default_stays_open_until_closed() {
         let options = parse_args(&[]).unwrap();
-        assert_eq!(options, Options { measure: false, ime_check: false, hold_ms: None, config: None });
+        assert_eq!(options, Options { measure: false, ime_check: false, resident: false, port_file: None, hold_ms: None, config: None });
     }
 
     #[test]
@@ -178,6 +192,13 @@ mod tests {
         assert!(options.measure);
         assert_eq!(options.hold_ms, Some(1500));
         assert_eq!(options.config, Some(PathBuf::from("C:/x.toml")));
+    }
+
+    #[test]
+    fn resident_and_port_file_are_parsed() {
+        let options = parse_args(&args(&["--resident", "--port-file", "C:/p.txt"])).unwrap();
+        assert!(options.resident);
+        assert_eq!(options.port_file, Some(PathBuf::from("C:/p.txt")));
     }
 
     #[test]
