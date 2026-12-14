@@ -6,3 +6,4 @@ pub mod config;
 pub mod defaults;
 pub mod direction;
 pub mod recognizer;
+pub mod screen_edges;

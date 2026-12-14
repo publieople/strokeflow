@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: cargo build
         run: cargo build --workspace --locked
@@ -28,7 +28,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: 标签版本与 Cargo.toml 对齐
         id: version
@@ -41,12 +41,25 @@ jobs:
       - name: GPUI 便携 zip
         shell: pwsh
         run: ./scripts/package-gpui.ps1 -Version ${{ steps.version.outputs.version }}
-      - name: 安装 Inno Setup
-        run: choco install innosetup --yes --no-progress
+      - name: 隔离下载 Inno Setup 6.7.4
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $exe = Join-Path $dir 'innosetup-6.7.4.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne 'A549929319F9120716677C685535CA4671E4B937B5FDC87E2585F32D8EB30E8C') {
+            throw "Inno Setup checksum mismatch: $hash"
+          }
+          Start-Process -FilePath $exe -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/PORTABLE=1',
+            ('/DIR=' + (Join-Path $dir 'app'))
+          ) -Wait
       - name: Windows 安装包
         shell: pwsh
         working-directory: installer
-        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=${{ steps.version.outputs.version }} strokeflow-gpui.iss'
+        run: '& "$env:RUNNER_TEMP\innosetup-6.7.4\app\ISCC.exe" /DMyAppVersion=${{ steps.version.outputs.version }} strokeflow-gpui.iss'
       - name: 产物校验与校验和
         shell: pwsh
         run: |

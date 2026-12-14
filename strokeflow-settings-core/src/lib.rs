@@ -19,6 +19,7 @@ use gesture_core::action::Action;
 use gesture_core::config::{matchers_overlap, modifier_mask, AppRule, Config, GestureRule};
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
+use gesture_core::screen_edges::ScreenSlot;
 use serde::Serialize;
 use strokeflow_win::{autostart, config_file, instance, keys, window_info};
 use windows::core::{PCWSTR, PWSTR};
@@ -177,6 +178,17 @@ pub fn validate_all(config: &Config) -> Vec<Issue> {
         }
     }
 
+    // 触发角与摩擦边：每个有动作的槽位用与手势动作相同的字段校验；空槽位表示什么也不做
+    for slot in ScreenSlot::ALL {
+        let Some(binding) = config.screen_action(slot) else { continue };
+        if binding.name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+            issues.push(Issue::general(format!("{}的名称不能为空；不需要名称就清空这一项", slot.label())));
+        }
+        if let Err(reason) = action_problem(&binding.action) {
+            issues.push(Issue::general(format!("{}的动作：{reason}", slot.label())));
+        }
+    }
+
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (index, rule) in config.gestures.iter().enumerate() {
         if let Err(issue) = check_action(index, rule) {
@@ -286,32 +298,36 @@ fn check_scope(app: &AppRule) -> Result<(), String> {
 }
 
 fn check_action(index: usize, rule: &GestureRule) -> Result<(), Issue> {
-    let bad = |message: String| Issue::rule(index, rule, message);
-    match &rule.action {
+    action_problem(&rule.action).map_err(|message| Issue::rule(index, rule, message))
+}
+
+/// 动作字段是否成立：手势规则与触发角/摩擦边共用同一套检查。
+fn action_problem(action: &Action) -> Result<(), String> {
+    match action {
         Action::Keys { sequence } => {
             let chords = sequence.chords();
             if chords.is_empty() || chords.iter().any(|chord| chord.is_empty()) {
-                return Err(bad("按键序列不能为空".into()));
+                return Err("按键序列不能为空".into());
             }
             for chord in chords {
                 if let Some(name) = chord.iter().find(|name| keys::virtual_key(name).is_none()) {
-                    return Err(bad(format!("认不出的键：{name}")));
+                    return Err(format!("认不出的键：{name}"));
                 }
             }
         }
         Action::Shell { command, .. } | Action::Launch { command } => {
             if command.trim().is_empty() {
-                return Err(bad("命令不能为空".into()));
+                return Err("命令不能为空".into());
             }
         }
         Action::WebSearch { template } => {
             if template.trim().is_empty() {
-                return Err(bad("搜索地址模板不能为空".into()));
+                return Err("搜索地址模板不能为空".into());
             }
         }
         Action::SendText { text } => {
             if text.trim().is_empty() {
-                return Err(bad("要发送的文本不能为空".into()));
+                return Err("要发送的文本不能为空".into());
             }
         }
         Action::Window { .. } | Action::Volume { .. } | Action::TaskSwitcher => {}
@@ -342,6 +358,10 @@ pub fn save(config: Config) -> Result<(Config, Option<String>), Issue> {
 /// 保存前把开机自启对齐到配置：提权自启要建或删计划任务，需要一次管理员授权。
 /// 失败或取消时保持原样（把这一项改回系统里实际的样子），返回要告诉用户的原因。
 pub fn apply_autostart(config: &mut Config) -> Option<String> {
+    // 隔离自动测试（临时 APPDATA）不得碰真实的启动项/计划任务
+    if std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some() {
+        return None;
+    }
     let exe = match resident_program_path() {
         Some(exe) => exe,
         None => return Some("取不到本程序路径，开机自启方式没有变更".to_string()),
@@ -936,6 +956,8 @@ pub enum Instance {
 static SHOW_EVENT: AtomicIsize = AtomicIsize::new(0);
 static QUICK_EVENT: AtomicIsize = AtomicIsize::new(0);
 static QUIT_EVENT: AtomicIsize = AtomicIsize::new(0);
+static QUIT_BLOCKED_EVENT: AtomicIsize = AtomicIsize::new(0);
+static QUIT_CANCELLED_EVENT: AtomicIsize = AtomicIsize::new(0);
 
 /// 唤醒常驻设置界面的命令：显示某页，或优雅退出（引擎退出/重启时释放窗口与通道）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,6 +981,8 @@ pub fn acquire() -> Instance {
         SHOW_EVENT.store(open_event(Page::Options), Ordering::Relaxed);
         QUICK_EVENT.store(open_event(Page::QuickStart), Ordering::Relaxed);
         QUIT_EVENT.store(open_event_kind("quit"), Ordering::Relaxed);
+        QUIT_BLOCKED_EVENT.store(open_event_kind("quit-blocked"), Ordering::Relaxed);
+        QUIT_CANCELLED_EVENT.store(open_event_kind("quit-cancelled"), Ordering::Relaxed);
         Instance::Primary(handle)
     }
 }
@@ -971,6 +995,24 @@ pub fn signal(page: Page) {
 /// 通知常驻设置界面优雅退出并释放窗口与通道。
 pub fn signal_quit() {
     signal_kind("quit");
+}
+
+fn signal_persistent(slot: &AtomicIsize) -> bool {
+    let raw = slot.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    unsafe { SetEvent(HANDLE(raw as *mut c_void)).is_ok() }
+}
+
+/// 设置界面收到退出请求但因未保存草稿暂缓退出时通知引擎（引擎会继续等待用户决定）。
+pub fn signal_quit_blocked() -> bool {
+    signal_persistent(&QUIT_BLOCKED_EVENT)
+}
+
+/// 用户在退出确认框里点了取消：通知正在等待的引擎继续运行。
+pub fn signal_quit_cancelled() -> bool {
+    signal_persistent(&QUIT_CANCELLED_EVENT)
 }
 
 fn signal_kind(kind: &str) {
@@ -1245,6 +1287,8 @@ action = { type = "task_switcher" }
             .collect();
         Config {
             scenes: vec![],
+            hot_corners: Default::default(),
+            rub_edges: Default::default(),
             recognizer: RecognizerConfig::default(),
             display: DisplayConfig::default(),
             general: GeneralConfig::default(),
@@ -1847,5 +1891,48 @@ action = {{ type = "window", op = "minimize" }}
         assert_eq!(config.gestures[2].modifiers, vec![Modifier::LeftButtonDown]);
         assert_eq!(config.gestures[3].trigger, TriggerKey::X1);
         assert_eq!(config.gestures[2].action, Action::Window { op: WindowOp::Close });
+    }
+
+    #[test]
+    fn screen_actions_use_the_same_validation_and_old_configs_stay_empty() {
+        use gesture_core::action::KeySequence;
+        use gesture_core::config::ScreenAction;
+        use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
+        let mut config = Config::from_toml("").unwrap();
+        assert!(config.hot_corners.is_empty());
+        assert!(config.rub_edges.is_empty());
+        assert!(validate(&config).is_ok());
+
+        config.set_screen_action(
+            ScreenSlot::Corner(ScreenCorner::LeftTop),
+            Some(ScreenAction { name: None, action: Action::Keys { sequence: KeySequence::Chord(vec!["notakey".into()]) } }),
+        );
+        let issues = validate_all(&config);
+        assert!(issues.iter().any(|issue| issue.message.contains("左上角") && issue.message.contains("认不出的键")), "{issues:?}");
+
+        config.set_screen_action(
+            ScreenSlot::Corner(ScreenCorner::LeftTop),
+            Some(ScreenAction { name: Some("  ".into()), action: Action::Window { op: WindowOp::Close } }),
+        );
+        assert!(validate_all(&config).iter().any(|issue| issue.message.contains("左上角") && issue.message.contains("名称不能为空")));
+
+        config.set_screen_action(
+            ScreenSlot::Edge(ScreenEdge::Right),
+            Some(ScreenAction {
+                name: Some("任务管理器".into()),
+                action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false },
+            }),
+        );
+        config.set_screen_action(ScreenSlot::Corner(ScreenCorner::LeftTop), None);
+        assert!(validate(&config).is_ok());
+        // 总开关关闭后动作仍在配置里，但查找不返回，可再次打开
+        let mut off = config.clone();
+        off.recognizer.enable_rub_edges = false;
+        assert!(off.rub_edge_action(ScreenEdge::Right).is_none());
+        assert!(config.rub_edge_action(ScreenEdge::Right).is_some());
+        // TOML 往返保留边角动作与开关
+        let text = config.to_toml();
+        let back = Config::from_toml(&text).unwrap();
+        assert_eq!(back, config);
     }
 }

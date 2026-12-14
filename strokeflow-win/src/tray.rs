@@ -3,7 +3,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::process::Command;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::Duration;
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
@@ -38,6 +39,10 @@ const ID_QUICK_START: usize = 3;
 const ID_EXIT: usize = 4;
 /// 设置界面要求提权：托盘线程自己弹 UAC 重新拉起，拉起成功才退出。
 const ELEVATE_MESSAGE: u32 = WM_APP + 3;
+/// 托盘「退出」/测试定时退出：先在后台和设置界面确认草稿，再决定是否真的退出。
+const EXIT_MESSAGE: u32 = WM_APP + 4;
+const EXIT_CONFIRMED_MESSAGE: u32 = WM_APP + 5;
+static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -141,6 +146,10 @@ pub fn set_hotkey(hotkey: Vec<String>) {
 
 /// 让托盘消息循环优雅退出（测试超时/外部收尾用）；在托盘线程上投递 WM_QUIT。
 pub fn request_exit() -> bool {
+    let window = TRAY_WINDOW.load(Ordering::Relaxed);
+    if window != 0 {
+        return unsafe { PostMessageW(Some(HWND(window as *mut c_void)), EXIT_MESSAGE, WPARAM(0), LPARAM(0)).is_ok() };
+    }
     let thread = TRAY_THREAD.load(Ordering::SeqCst);
     if thread == 0 {
         return false;
@@ -233,6 +242,30 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         refresh_tip(hwnd);
         return LRESULT(0);
     }
+    if msg == EXIT_MESSAGE {
+        // 在后台线程等设置界面释放单实例：没有草稿会立刻退出；有草稿会弹保存/放弃/取消；
+        // 用户取消时这里什么都不做，托盘图标与引擎继续运行。
+        if !EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            let raw = hwnd.0 as isize;
+            let _ = std::thread::Builder::new().name("strokeflow-exit-handshake".into()).spawn(move || {
+                let outcome = settings_ipc::request_settings_quit(Duration::from_millis(2500));
+                EXIT_IN_PROGRESS.store(false, Ordering::SeqCst);
+                match outcome {
+                    settings_ipc::SettingsQuitOutcome::Cancelled => {
+                        eprintln!("strokeflow: 退出已取消（设置界面里还有未保存的草稿）");
+                    }
+                    _ => unsafe {
+                        let _ = PostMessageW(Some(HWND(raw as *mut c_void)), EXIT_CONFIRMED_MESSAGE, WPARAM(0), LPARAM(0));
+                    },
+                }
+            });
+        }
+        return LRESULT(0);
+    }
+    if msg == EXIT_CONFIRMED_MESSAGE {
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
     if msg == ELEVATE_MESSAGE {
         // 拉起成功才退出：用户取消 UAC 时当前实例照常运行；结果回告给设置界面
         match crate::elevate::relaunch_as_admin_result() {
@@ -298,7 +331,9 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_SETTINGS => open_settings(false),
         ID_QUICK_START => open_settings(true),
-        ID_EXIT => PostQuitMessage(0),
+        ID_EXIT => {
+            let _ = request_exit();
+        }
         _ => {}
     }
 }

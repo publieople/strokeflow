@@ -3,6 +3,7 @@
 use crate::action::Action;
 use crate::direction::Direction;
 use crate::recognizer::diff;
+use crate::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 
 /// 一次连续滚动只算一个修饰键事件：两次滚轮事件间隔小于它就只认第一下（WGestures 用 100 毫秒）。
 /// 常驻进程的钩子与设置界面的录制器共用这个值，录出来的规则才和实际识别的一致。
@@ -20,8 +21,124 @@ pub struct Config {
     pub general: GeneralConfig,
     #[serde(default)]
     pub scenes: Vec<Scene>,
+    #[serde(default, skip_serializing_if = "ScreenCorners::is_empty")]
+    pub hot_corners: ScreenCorners,
+    #[serde(default, skip_serializing_if = "ScreenEdges::is_empty")]
+    pub rub_edges: ScreenEdges,
     #[serde(default)]
     pub gestures: Vec<GestureRule>,
+}
+
+/// 触发角/摩擦边槽位上的动作，字段与手势规则的动作一致，另带一个可选的显示名。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub action: Action,
+}
+
+/// 四个触发角各自的动作；缺省项表示什么也不做。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ScreenCorners {
+    pub left_bottom: Option<ScreenAction>,
+    pub left_top: Option<ScreenAction>,
+    pub right_top: Option<ScreenAction>,
+    pub right_bottom: Option<ScreenAction>,
+}
+
+/// 四条摩擦边各自的动作；缺省项表示什么也不做。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ScreenEdges {
+    pub left: Option<ScreenAction>,
+    pub top: Option<ScreenAction>,
+    pub right: Option<ScreenAction>,
+    pub bottom: Option<ScreenAction>,
+}
+
+impl ScreenCorners {
+    pub fn is_empty(&self) -> bool {
+        self.left_bottom.is_none()
+            && self.left_top.is_none()
+            && self.right_top.is_none()
+            && self.right_bottom.is_none()
+    }
+
+    pub fn get(&self, corner: ScreenCorner) -> Option<&ScreenAction> {
+        match corner {
+            ScreenCorner::LeftBottom => self.left_bottom.as_ref(),
+            ScreenCorner::LeftTop => self.left_top.as_ref(),
+            ScreenCorner::RightTop => self.right_top.as_ref(),
+            ScreenCorner::RightBottom => self.right_bottom.as_ref(),
+        }
+    }
+
+    pub fn set(&mut self, corner: ScreenCorner, action: Option<ScreenAction>) {
+        match corner {
+            ScreenCorner::LeftBottom => self.left_bottom = action,
+            ScreenCorner::LeftTop => self.left_top = action,
+            ScreenCorner::RightTop => self.right_top = action,
+            ScreenCorner::RightBottom => self.right_bottom = action,
+        }
+    }
+}
+
+impl ScreenEdges {
+    pub fn is_empty(&self) -> bool {
+        self.left.is_none() && self.top.is_none() && self.right.is_none() && self.bottom.is_none()
+    }
+
+    pub fn get(&self, edge: ScreenEdge) -> Option<&ScreenAction> {
+        match edge {
+            ScreenEdge::Left => self.left.as_ref(),
+            ScreenEdge::Top => self.top.as_ref(),
+            ScreenEdge::Right => self.right.as_ref(),
+            ScreenEdge::Bottom => self.bottom.as_ref(),
+        }
+    }
+
+    pub fn set(&mut self, edge: ScreenEdge, action: Option<ScreenAction>) {
+        match edge {
+            ScreenEdge::Left => self.left = action,
+            ScreenEdge::Top => self.top = action,
+            ScreenEdge::Right => self.right = action,
+            ScreenEdge::Bottom => self.bottom = action,
+        }
+    }
+}
+
+impl Config {
+    /// 某个触发角/摩擦边槽位上的动作（不受全局启用开关影响；开关在调用处判断）。
+    pub fn screen_action(&self, slot: ScreenSlot) -> Option<&ScreenAction> {
+        match slot {
+            ScreenSlot::Corner(corner) => self.hot_corners.get(corner),
+            ScreenSlot::Edge(edge) => self.rub_edges.get(edge),
+        }
+    }
+
+    pub fn set_screen_action(&mut self, slot: ScreenSlot, action: Option<ScreenAction>) {
+        match slot {
+            ScreenSlot::Corner(corner) => self.hot_corners.set(corner, action),
+            ScreenSlot::Edge(edge) => self.rub_edges.set(edge, action),
+        }
+    }
+
+    /// 当前窗口/上下文下该触发角应执行的动作；总开关关闭或槽位为空时返回 None。
+    pub fn hot_corner_action(&self, corner: ScreenCorner) -> Option<&ScreenAction> {
+        if !self.recognizer.enable_hot_corners {
+            return None;
+        }
+        self.hot_corners.get(corner)
+    }
+
+    /// 当前窗口/上下文下该摩擦边应执行的动作；总开关关闭或槽位为空时返回 None。
+    pub fn rub_edge_action(&self, edge: ScreenEdge) -> Option<&ScreenAction> {
+        if !self.recognizer.enable_rub_edges {
+            return None;
+        }
+        self.rub_edges.get(edge)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -49,6 +166,10 @@ pub struct RecognizerConfig {
     pub disable_in_fullscreen: bool,
     /// 启用 Windows 键触发（等价于右键）。对应 WGestures 的 EnableWindowsKeyGesturing。
     pub enable_windows_key: bool,
+    /// 启用触发角（屏幕四角）。对应 WGestures 的 GestureParserEnableHotCorners，默认开。
+    pub enable_hot_corners: bool,
+    /// 启用摩擦边（屏幕四边来回摩擦）。对应 WGestures 的 GestureParserEnableRubEdges，默认开。
+    pub enable_rub_edges: bool,
 }
 
 impl Default for RecognizerConfig {
@@ -62,6 +183,8 @@ impl Default for RecognizerConfig {
             allow_diagonal: true,
             disable_in_fullscreen: false,
             enable_windows_key: false,
+            enable_hot_corners: true,
+            enable_rub_edges: true,
         }
     }
 }
@@ -630,6 +753,8 @@ action = { type = "shell", command = "echo hi" }
             cfg,
             Config {
                 scenes: vec![],
+                hot_corners: ScreenCorners::default(),
+                rub_edges: ScreenEdges::default(),
                 recognizer: RecognizerConfig::default(),
                 display: DisplayConfig::default(),
                 general: GeneralConfig::default(),

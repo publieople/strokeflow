@@ -1,13 +1,14 @@
 //! GPUI 设置界面：骨架与主题 + 阶段 2（选项、关于、快速入门、测试、导入导出与提权反馈）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gesture_core::action::WindowOp;
-use gesture_core::config::{Config, GestureRule, Modifier, NamePosition, TriggerKey};
+use gesture_core::config::{Config, GestureRule, Modifier, NamePosition, ScreenAction, TriggerKey};
+use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gpui::{
     Animation, AnimationExt as _, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
     IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy, SharedString, Styled as _, Subscription,
@@ -41,6 +42,7 @@ const ICON_TEST: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const ICON_TRANSFER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M11 4l1 0 0 10 4 0-6 6-6-6 4 0zM19 4l1 0 0 10 3 0-5 5-5-5 3 0z" transform="translate(1 0)"/></svg>"##;
 const ICON_ABOUT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 8h2v7h-2zm0-3h2v2h-2z"/></svg>"##;
 const ICON_QUICKSTART: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M12 2l2.7 7.1L22 12l-7.3 2.9L12 22l-2.7-7.1L2 12l7.3-2.9z"/></svg>"##;
+const ICON_CORNERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M3 3h7v3H6v4H3zm11 0h7v7h-3V6h-4zM3 14h3v4h4v3H3zm15 4v-4h3v7h-7v-3z"/></svg>"##;
 
 fn page_icon(page: Page) -> &'static [u8] {
     match page {
@@ -51,6 +53,7 @@ fn page_icon(page: Page) -> &'static [u8] {
         Page::Transfer => ICON_TRANSFER,
         Page::About => ICON_ABOUT,
         Page::QuickStart => ICON_QUICKSTART,
+        Page::ScreenEdges => ICON_CORNERS,
     }
 }
 
@@ -75,6 +78,7 @@ const OPTION_FIELDS: [TextField; 11] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Gestures,
+    ScreenEdges,
     Options,
     Record,
     Test,
@@ -84,8 +88,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Gestures,
+        Page::ScreenEdges,
         Page::Options,
         Page::Record,
         Page::Test,
@@ -97,6 +102,7 @@ impl Page {
     pub fn label(self) -> &'static str {
         match self {
             Page::Gestures => "手势",
+            Page::ScreenEdges => "触发角与摩擦边",
             Page::Options => "选项",
             Page::Record => "录制",
             Page::Test => "测试",
@@ -109,6 +115,7 @@ impl Page {
     pub fn id(self) -> &'static str {
         match self {
             Page::Gestures => "gestures",
+            Page::ScreenEdges => "screen-edges",
             Page::Options => "options",
             Page::Record => "record",
             Page::Test => "test",
@@ -124,6 +131,34 @@ impl Page {
 
     fn index(self) -> usize {
         Page::ALL.iter().position(|page| *page == self).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseFollowup {
+    HideOrDestroy,
+    Quit,
+    Restart,
+    Elevate,
+}
+
+impl CloseFollowup {
+    fn verb(self) -> &'static str {
+        match self {
+            CloseFollowup::HideOrDestroy => "关闭",
+            CloseFollowup::Quit => "退出",
+            CloseFollowup::Restart => "重启",
+            CloseFollowup::Elevate => "提权重启",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            CloseFollowup::HideOrDestroy => "有未保存的改动",
+            CloseFollowup::Quit => "有未保存的改动，确定退出？",
+            CloseFollowup::Restart => "有未保存的改动，确定重启？",
+            CloseFollowup::Elevate => "有未保存的改动，确定提权重启？",
+        }
     }
 }
 
@@ -584,6 +619,17 @@ pub struct AppShell {
     record_new_rule: bool,
     pending_close: bool,
     confirm_restore: bool,
+    confirm_screen_restore: bool,
+    close_followup: CloseFollowup,
+    overwrite_followup: Option<CloseFollowup>,
+    disk_baseline: Option<Vec<u8>>,
+    external_conflict: Option<String>,
+    confirm_overwrite_external: bool,
+    screen_slot: Option<ScreenSlot>,
+    screen_name_input: Entity<InputState>,
+    screen_action_input: Entity<InputState>,
+    screen_action: Option<ActionDraft>,
+    screen_pending: BTreeMap<ScreenSlot, (ActionDraft, String)>,
     reload_error: Option<String>,
     resident: bool,
     window_width: f32,
@@ -605,11 +651,19 @@ pub struct AppShell {
 
 impl AppShell {
     fn is_dirty(&self) -> bool {
-        self.draft.is_dirty() || self.opacity_error.is_some()
+        self.draft.is_dirty() || self.opacity_error.is_some() || !self.screen_pending.is_empty()
     }
 
     fn blocked_reason(&self) -> Option<String> {
-        self.opacity_error.clone().or_else(|| self.draft.blocked())
+        self.opacity_error
+            .clone()
+            .or_else(|| self.draft.blocked())
+            .or_else(|| {
+                self.screen_pending
+                    .iter()
+                    .next()
+                    .map(|(slot, (_, message))| format!("{}的动作：{message}", slot.label()))
+            })
     }
 
     fn copy_mode(&self) -> bool {
@@ -1194,6 +1248,153 @@ impl AppShell {
         });
     }
 
+    fn disk_config_path(&self) -> Option<PathBuf> {
+        if self.self_test {
+            return None;
+        }
+        model::config_path(self.config_override.as_deref()).ok()
+    }
+
+    /// 外部配置文件变化检测：干净草稿自动重新加载；有未保存草稿时只标记冲突，绝不静默覆盖。
+    pub fn refresh_disk_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.disk_config_path() else { return };
+        let current = std::fs::read(&path).ok();
+        if current == self.disk_baseline {
+            if self.external_conflict.take().is_some() {
+                self.set_status("配置文件已恢复一致", StatusKind::Info);
+                eprintln!("disk_conflict_cleared");
+                cx.notify();
+            }
+            return;
+        }
+        if self.is_dirty() || self.record_locked() {
+            let message = "配置文件已被其他程序或进程修改；当前未保存的草稿不会自动覆盖磁盘。请选择「重新载入磁盘版本」（放弃草稿）或「用草稿覆盖保存…」。".to_string();
+            if self.external_conflict.as_deref() != Some(message.as_str()) {
+                self.external_conflict = Some(message);
+                self.set_status("检测到配置文件被外部修改：当前草稿有未保存改动，已阻止静默覆盖", StatusKind::Warn);
+                eprintln!("disk_conflict_set dirty=1 path={}", path.display());
+                self.schedule_test_conflict_response(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let parsed = current
+            .as_deref()
+            .ok_or_else(|| "配置文件已被删除或无法读取".to_string())
+            .and_then(|bytes| std::str::from_utf8(bytes).map_err(|error| format!("不是有效文本：{error}")))
+            .and_then(|text| Config::from_toml(text).map_err(|error| format!("配置解析失败：{error}")));
+        match parsed {
+            Ok(config) => {
+                self.draft.mark_saved(config);
+                self.dirty_rules.clear();
+                self.opacity_error = None;
+                self.screen_pending.clear();
+                self.reload_screen_editor(window, cx);
+                self.disk_baseline = current;
+                self.external_conflict = None;
+                self.confirm_overwrite_external = false;
+                self.overwrite_followup = None;
+                self.note_draft_changed();
+                self.sync_inputs(window, cx);
+                self.clear_selection_if_hidden(window, cx);
+                self.set_status("检测到外部配置更新，已重新加载（当前没有未保存草稿）", StatusKind::Info);
+                eprintln!("disk_reloaded clean=1");
+                cx.notify();
+            }
+            Err(reason) => {
+                let message = format!("配置文件已被外部修改，但无法载入：{reason}。当前仍显示上一份配置。");
+                if self.external_conflict.as_deref() != Some(message.as_str()) {
+                    self.external_conflict = Some(message);
+                    self.set_status("配置文件被外部修改但无法载入；未自动覆盖当前界面", StatusKind::Error);
+                    eprintln!("disk_load_error clean=1");
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 冲突时显式放弃草稿并载入磁盘版本。
+    fn reload_from_disk_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.record_locked() {
+            self.set_status("录制中：先点「保存录制」或「取消录制」再重新载入", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.disk_config_path() else { return };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.set_status(format!("重新载入失败：读不到 {}（{error}）", path.display()), StatusKind::Error);
+                cx.notify();
+                return;
+            }
+        };
+        let parsed = std::str::from_utf8(&bytes)
+            .map_err(|error| format!("不是有效文本：{error}"))
+            .and_then(|text| Config::from_toml(text).map_err(|error| format!("配置解析失败：{error}")));
+        match parsed {
+            Ok(config) => {
+                self.draft.mark_saved(config);
+                self.dirty_rules.clear();
+                self.opacity_error = None;
+                self.screen_pending.clear();
+                self.reload_screen_editor(window, cx);
+                self.disk_baseline = Some(bytes);
+                self.external_conflict = None;
+                self.confirm_overwrite_external = false;
+                self.overwrite_followup = None;
+                self.pending_close = false;
+                self.close_followup = CloseFollowup::HideOrDestroy;
+                self.note_draft_changed();
+                self.sync_inputs(window, cx);
+                self.clear_selection_if_hidden(window, cx);
+                self.set_status("已重新载入磁盘配置，未保存的草稿已放弃", StatusKind::Info);
+                eprintln!("disk_reloaded manual=1");
+                cx.notify();
+            }
+            Err(reason) => {
+                self.set_status(format!("重新载入失败：{reason}"), StatusKind::Error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn request_overwrite_from_banner(&mut self, cx: &mut Context<Self>) {
+        self.overwrite_followup = None;
+        self.confirm_overwrite_external = true;
+        self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消", StatusKind::Warn);
+        cx.notify();
+    }
+
+    fn confirm_overwrite_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_overwrite_external = false;
+        let followup = self.overwrite_followup.take();
+        if self.record_locked() {
+            self.set_status("录制中：先点「保存录制」或「取消录制」再保存配置", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.blocked_reason() {
+            self.set_status(format!("先改好这一项再保存：{reason}"), StatusKind::Error);
+            cx.notify();
+            return;
+        }
+        self.save_now(window, cx);
+        if self.status_kind != StatusKind::Error && !self.is_dirty() {
+            if let Some(followup) = followup {
+                self.finish_close_followup(followup, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_overwrite_action(&mut self, cx: &mut Context<Self>) {
+        self.confirm_overwrite_external = false;
+        self.overwrite_followup = None;
+        self.set_status("已取消覆盖保存：磁盘配置未被改动，可从顶部提示重新载入", StatusKind::Info);
+        cx.notify();
+    }
+
     fn apply_saved(
         &mut self,
         config: Config,
@@ -1205,6 +1406,14 @@ impl AppShell {
         self.draft.mark_saved(config);
         self.dirty_rules.clear();
         self.opacity_error = None;
+        self.screen_pending.clear();
+        self.reload_screen_editor(window, cx);
+        self.external_conflict = None;
+        self.confirm_overwrite_external = false;
+        self.overwrite_followup = None;
+        if !self.self_test {
+            self.disk_baseline = self.disk_config_path().and_then(|path| std::fs::read(path).ok());
+        }
         self.note_draft_changed();
         self.sync_inputs(window, cx);
         match note {
@@ -1256,6 +1465,18 @@ impl AppShell {
             cx.notify();
             return;
         }
+        if self.external_conflict.is_some() {
+            self.overwrite_followup = None;
+            self.confirm_overwrite_external = true;
+            self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消后从顶部重新载入", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        self.save_now(window, cx);
+    }
+
+    /// 真正写盘的路径；调用方已检查过录制/阻塞/外部冲突或已获得显式覆盖确认。
+    fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let destination = match resolve_save_path(
             self.config_override.as_deref(),
             self.self_test,
@@ -1290,11 +1511,14 @@ impl AppShell {
         }
         self.draft.revert();
         self.opacity_error = None;
+        self.screen_pending.clear();
         self.dirty_rules.clear();
+        self.reload_screen_editor(window, cx);
         self.note_draft_changed();
         self.sync_inputs(window, cx);
         self.clear_selection_if_hidden(window, cx);
         self.set_status("已放弃未保存的改动", StatusKind::Info);
+        self.refresh_disk_state(window, cx);
         cx.notify();
     }
 
@@ -1439,6 +1663,124 @@ impl AppShell {
                 StatusKind::Warn,
             );
         }
+        cx.notify();
+    }
+
+    // ── 触发角与摩擦边编辑 ───────────────────────────────────────
+
+    fn sync_screen_action_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .screen_action
+            .as_ref()
+            .and_then(|action| action_field(action.kind()).map(|field| action.text(field).to_string()))
+            .unwrap_or_default();
+        self.screen_action_input.update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
+    /// 从草稿配置（或该槽位尚未解决的非法草稿）重新装填右侧的动作编辑区。
+    fn reload_screen_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.screen_slot else { return };
+        let pending = self.screen_pending.get(&slot).map(|(action, _)| action.clone());
+        let binding = self.draft.config.screen_action(slot).cloned();
+        let action = pending.or_else(|| binding.as_ref().map(|binding| ActionDraft::from_action(&binding.action)));
+        let name = binding.and_then(|binding| binding.name).unwrap_or_default();
+        self.screen_action = action;
+        self.screen_name_input.update(cx, |state, cx| state.set_value(name, window, cx));
+        self.sync_screen_action_input(window, cx);
+    }
+
+    fn select_screen_slot(&mut self, slot: ScreenSlot, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen_slot = Some(slot);
+        self.reload_screen_editor(window, cx);
+        cx.notify();
+    }
+
+    fn apply_screen_action_draft(&mut self, action: ActionDraft, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.screen_slot else { return };
+        match action.to_action() {
+            Ok(converted) => {
+                let name = self
+                    .draft
+                    .config
+                    .screen_action(slot)
+                    .and_then(|binding| binding.name.clone())
+                    .filter(|name| !name.trim().is_empty());
+                self.draft.set_screen_action(slot, Some(ScreenAction { name, action: converted }));
+                self.screen_pending.remove(&slot);
+            }
+            Err(message) => {
+                self.screen_pending.insert(slot, (action.clone(), message));
+            }
+        }
+        self.screen_action = Some(action);
+        self.sync_screen_action_input(window, cx);
+        self.note_draft_changed();
+        if let Some((_, message)) = self.screen_pending.get(&slot) {
+            self.set_status(format!("{}的动作：{message}", slot.label()), StatusKind::Error);
+        } else if self.is_dirty() {
+            self.set_status("有未保存的改动", StatusKind::Info);
+        }
+        cx.notify();
+    }
+
+    fn set_screen_action_kind(&mut self, kind: ActionKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_screen_action_draft(ActionDraft::blank(kind), window, cx);
+    }
+
+    fn clear_screen_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.screen_slot else { return };
+        self.draft.set_screen_action(slot, None);
+        self.screen_pending.remove(&slot);
+        self.screen_action = None;
+        self.screen_name_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.sync_screen_action_input(window, cx);
+        self.note_draft_changed();
+        if self.is_dirty() {
+            self.set_status("有未保存的改动", StatusKind::Info);
+        }
+        cx.notify();
+    }
+
+    fn on_screen_name_change(&mut self, cx: &mut Context<Self>) {
+        let Some(slot) = self.screen_slot else { return };
+        let text = self.screen_name_input.read(cx).value().to_string();
+        let name = if text.trim().is_empty() { None } else { Some(text) };
+        let Some(binding) = self.draft.config.screen_action(slot).cloned() else { return };
+        if binding.name != name {
+            self.draft.set_screen_action(slot, Some(ScreenAction { name, action: binding.action }));
+            self.note_draft_changed();
+            if self.is_dirty() {
+                self.set_status("有未保存的改动", StatusKind::Info);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_screen_action_text_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.screen_action.clone() else { return };
+        let Some(field) = action_field(action.kind()) else { return };
+        let value = self.screen_action_input.read(cx).value().to_string();
+        let updated = action.with_text(field, value);
+        self.apply_screen_action_draft(updated, window, cx);
+    }
+
+    fn set_screen_window_op(&mut self, op: WindowOp, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_screen_action_draft(ActionDraft::Window { op }, window, cx);
+    }
+
+    fn toggle_screen_action_flag(&mut self, flag: ActionFlag, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.screen_action.clone() else { return };
+        let updated = action.with_flag(flag, on);
+        self.apply_screen_action_draft(updated, window, cx);
+    }
+
+    fn restore_screen_defaults_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_screen_restore = false;
+        self.screen_pending.clear();
+        self.draft.restore_default_screen_actions();
+        self.note_draft_changed();
+        self.reload_screen_editor(window, cx);
+        self.set_status("已恢复默认触发角与摩擦边（8 个默认动作，总开关开启），尚未保存；可点「放弃修改」还原", StatusKind::Info);
         cx.notify();
     }
 
@@ -1736,8 +2078,10 @@ impl AppShell {
             self.cancel_recording(cx);
         }
         if self.is_dirty() {
+            self.close_followup = CloseFollowup::HideOrDestroy;
             self.pending_close = true;
             self.set_status("有未保存的改动：保存并关闭、放弃并关闭，或取消", StatusKind::Warn);
+            self.schedule_test_dialog_response(cx);
             cx.notify();
             return false;
         }
@@ -1751,23 +2095,137 @@ impl AppShell {
         true
     }
 
-    /// 关闭动作的收尾：常驻模式隐藏同一窗口并保留进程；测试/副本模式正常销毁退出。
-    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.resident {
-            let hwnd = settings::own_window_hwnd_value();
-            let hidden = settings::hide_own_window();
-            eprintln!("resident_window_hidden hwnd={hwnd} ok={hidden}");
+    /// 引擎要求退出/重启时调用：没有未保存草稿直接允许退出；有草稿则显示窗口并弹出保存/放弃/取消，
+    /// 同时通知引擎“退出被暂缓”，用户取消时由 cancel_close 通知引擎继续运行。
+    pub fn request_engine_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.record_locked() {
+            self.cancel_recording(cx);
+        }
+        if self.is_dirty() {
+            self.close_followup = CloseFollowup::Quit;
+            self.pending_close = true;
+            self.set_status("有未保存的改动：保存并退出、放弃并退出，或取消", StatusKind::Warn);
+            self.schedule_test_dialog_response(cx);
             cx.notify();
-        } else {
-            window.remove_window();
+            return false;
+        }
+        true
+    }
+
+    fn schedule_test_dialog_response(&mut self, cx: &mut Context<Self>) {
+        let Ok(response) = std::env::var("STROKEFLOW_TEST_DRAFT_RESPONSE") else { return };
+        if response.is_empty() {
+            return;
+        }
+        let entity = cx.entity();
+        cx.spawn(async move |_weak, async_cx| {
+            async_cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = async_cx.update(|cx| {
+                if let Some(handle) = cx.windows().first().copied() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        entity.update(cx, |this, cx| match response.as_str() {
+                            "save" => this.save_and_close(window, cx),
+                            "discard" => this.discard_and_close(window, cx),
+                            "cancel" => this.cancel_close(cx),
+                            _ => {}
+                        });
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_test_conflict_response(&mut self, cx: &mut Context<Self>) {
+        let Ok(response) = std::env::var("STROKEFLOW_TEST_CONFLICT_RESPONSE") else { return };
+        if response.is_empty() {
+            return;
+        }
+        let entity = cx.entity();
+        cx.spawn(async move |_weak, async_cx| {
+            async_cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = async_cx.update(|cx| {
+                if let Some(handle) = cx.windows().first().copied() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        entity.update(cx, |this, cx| match response.as_str() {
+                            "reload" => this.reload_from_disk_action(window, cx),
+                            "overwrite" => this.confirm_overwrite_action(window, cx),
+                            "cancel" => this.cancel_overwrite_action(cx),
+                            _ => {}
+                        });
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        let followup = std::mem::replace(&mut self.close_followup, CloseFollowup::HideOrDestroy);
+        self.pending_close = false;
+        if followup == CloseFollowup::Quit {
+            settings::signal_quit_cancelled();
+        }
+        self.set_status(format!("已取消{}", followup.verb()), StatusKind::Info);
+        cx.notify();
+    }
+
+    /// 关闭动作的收尾：按发起方决定隐藏窗口、退出常驻、重启或提权重启。
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let followup = std::mem::replace(&mut self.close_followup, CloseFollowup::HideOrDestroy);
+        self.finish_close_followup(followup, window, cx);
+    }
+
+    fn finish_close_followup(&mut self, followup: CloseFollowup, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close = false;
+        match followup {
+            CloseFollowup::HideOrDestroy => {
+                if self.resident {
+                    let hwnd = settings::own_window_hwnd_value();
+                    let hidden = settings::hide_own_window();
+                    eprintln!("resident_window_hidden hwnd={hwnd} ok={hidden}");
+                    cx.notify();
+                } else {
+                    window.remove_window();
+                }
+            }
+            CloseFollowup::Quit => {
+                eprintln!("settings_quit_after_draft hwnd={}", settings::own_window_hwnd_value());
+                cx.quit();
+            }
+            CloseFollowup::Restart => {
+                self.start_restart(window, cx);
+            }
+            CloseFollowup::Elevate => {
+                self.start_elevate(cx);
+            }
         }
     }
 
     fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let followup = self.close_followup;
+        if self.record_locked() {
+            self.set_status("录制中：先点「保存录制」或「取消录制」再保存配置", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.blocked_reason() {
+            self.set_status(format!("先改好这一项再保存：{reason}"), StatusKind::Error);
+            cx.notify();
+            return;
+        }
+        if self.external_conflict.is_some() {
+            self.pending_close = false;
+            self.overwrite_followup = Some(followup);
+            self.confirm_overwrite_external = true;
+            self.set_status("配置文件已被修改：确认用当前草稿覆盖，或取消后再处理", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
         self.pending_close = false;
-        self.save(window, cx);
+        self.save_now(window, cx);
         if !self.is_dirty() && self.status_kind != StatusKind::Error {
-            self.finish_close(window, cx);
+            self.finish_close_followup(followup, window, cx);
         }
     }
 
@@ -1776,20 +2234,49 @@ impl AppShell {
         self.draft.revert();
         self.dirty_rules.clear();
         self.opacity_error = None;
+        self.screen_pending.clear();
+        self.reload_screen_editor(window, cx);
         self.finish_close(window, cx);
         cx.notify();
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let modal_open = self.confirm_restore
+            || self.confirm_screen_restore
+            || self.confirm_overwrite_external
+            || self.pending_close;
+        if modal_open {
+            let escape = key.eq_ignore_ascii_case("escape");
+            let confirm = key.eq_ignore_ascii_case("enter");
+            if escape {
+                if self.confirm_restore {
+                    self.confirm_restore = false;
+                    self.set_status("已取消恢复默认", StatusKind::Info);
+                } else if self.confirm_screen_restore {
+                    self.confirm_screen_restore = false;
+                    self.set_status("已取消恢复默认", StatusKind::Info);
+                } else if self.confirm_overwrite_external {
+                    self.cancel_overwrite_action(cx);
+                } else if self.pending_close {
+                    self.cancel_close(cx);
+                }
+            } else if confirm {
+                if self.confirm_restore {
+                    self.restore_default_action(window, cx);
+                } else if self.confirm_screen_restore {
+                    self.restore_screen_defaults_action(window, cx);
+                } else if self.confirm_overwrite_external {
+                    self.confirm_overwrite_action(window, cx);
+                } else if self.pending_close {
+                    self.save_and_close(window, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if key.eq_ignore_ascii_case("escape") {
-            if self.confirm_restore {
-                self.confirm_restore = false;
-                self.set_status("已取消恢复默认", StatusKind::Info);
-            } else if self.pending_close {
-                self.pending_close = false;
-                self.set_status("已取消关闭", StatusKind::Info);
-            } else if self.inline_rename.is_some() {
+            if self.inline_rename.is_some() {
                 self.cancel_inline_rename(window, cx);
             } else if self.record_locked() {
                 self.cancel_recording(cx);
@@ -1957,6 +2444,21 @@ impl AppShell {
         can_start_elevation(&self.elevation, self.elevating_since.is_some(), self.copy_mode())
     }
 
+    fn request_elevate(&mut self, cx: &mut Context<Self>) {
+        if !self.can_elevate() {
+            return;
+        }
+        if self.is_dirty() {
+            self.close_followup = CloseFollowup::Elevate;
+            self.pending_close = true;
+            self.set_status("有未保存的改动：先保存或放弃，再提权重启", StatusKind::Warn);
+            self.schedule_test_dialog_response(cx);
+            cx.notify();
+            return;
+        }
+        self.start_elevate(cx);
+    }
+
     fn start_elevate(&mut self, cx: &mut Context<Self>) {
         if !self.can_elevate() {
             return;
@@ -2072,6 +2574,21 @@ impl AppShell {
     }
 
     fn restart_resident(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_mode() || self.restarting {
+            return;
+        }
+        if self.is_dirty() {
+            self.close_followup = CloseFollowup::Restart;
+            self.pending_close = true;
+            self.set_status("有未保存的改动：先保存或放弃，再重启 strokeflow", StatusKind::Warn);
+            self.schedule_test_dialog_response(cx);
+            cx.notify();
+            return;
+        }
+        self.start_restart(window, cx);
+    }
+
+    fn start_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.copy_mode() || self.restarting {
             return;
         }
@@ -2494,7 +3011,16 @@ impl AppShell {
         }
         self.page = page;
         self.narrow_detail = false;
-        self.set_status(format!("{} 页", page.label()), StatusKind::Info);
+        let label = page.label();
+        if let Some(reason) = self.blocked_reason() {
+            self.set_status(format!("{label} 页 · 有还没改好的内容：{reason}"), StatusKind::Error);
+        } else if self.external_conflict.is_some() {
+            self.set_status(format!("{label} 页 · 配置文件与草稿有冲突，请先处理顶部提示"), StatusKind::Warn);
+        } else if self.is_dirty() {
+            self.set_status(format!("{label} 页 · 有未保存的改动"), StatusKind::Info);
+        } else {
+            self.set_status(format!("{label} 页"), StatusKind::Info);
+        }
         cx.notify();
     }
 
@@ -3475,6 +4001,90 @@ impl AppShell {
         for path in [&import_target, &import_incoming, &import_after_export] {
             let _ = std::fs::remove_file(path);
             let _ = std::fs::remove_file(settings::backup_path(path));
+        }
+
+        // 触发角与摩擦边：默认动作恢复、非法动作草稿保留、切页后的错误提示与放弃还原
+        {
+            let before_screen = self.draft.config.clone();
+            self.draft.restore_default_screen_actions();
+            let defaults = settings::default_config();
+            if self.draft.config.hot_corners != defaults.hot_corners || self.draft.config.rub_edges != defaults.rub_edges {
+                failures.push("恢复默认触发角/摩擦边没有写入草稿".to_string());
+            }
+            self.discard(window, cx);
+            if self.draft.config != before_screen {
+                failures.push("放弃修改没有还原触发角/摩擦边草稿".to_string());
+            }
+
+            let slot = ScreenSlot::Corner(ScreenCorner::LeftTop);
+            self.select_page(Page::ScreenEdges, cx);
+            self.select_screen_slot(slot, window, cx);
+            self.set_screen_action_kind(ActionKind::Keys, window, cx);
+            self.screen_action_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.on_screen_action_text_change(window, cx);
+            if !self.screen_pending.contains_key(&slot) || !self.is_dirty() || self.blocked_reason().is_none() {
+                failures.push("触发角非法按键序列没有保留为草稿并阻断保存".to_string());
+            }
+            self.select_page(Page::Options, cx);
+            if !self.screen_pending.contains_key(&slot) || !self.status.contains("还没改好") {
+                failures.push("切换页面后触发角错误草稿或提示丢失".to_string());
+            }
+            self.select_page(Page::ScreenEdges, cx);
+            self.select_screen_slot(slot, window, cx);
+            self.set_screen_action_kind(ActionKind::Keys, window, cx);
+            if self.screen_pending.contains_key(&slot) {
+                failures.push("修正触发角动作后错误草稿没有清掉".to_string());
+            }
+            self.discard(window, cx);
+            if self.draft.config != before_screen || self.is_dirty() {
+                failures.push("放弃后触发角草稿与保存态不一致".to_string());
+            }
+            // 有未保存草稿时引擎退出请求必须先弹确认、不能直接允许退出；取消后保持原样
+            let mut dirty = Draft::new(self.draft.config.clone());
+            dirty.set_screen_action(slot, Some(ScreenAction {
+                name: Some("自检".into()),
+                action: gesture_core::action::Action::Window { op: WindowOp::Close },
+            }));
+            let saved_draft = std::mem::replace(&mut self.draft, dirty);
+            if self.request_engine_quit(cx) {
+                failures.push("有未保存草稿时引擎退出请求没有先拦下".to_string());
+            } else if !self.pending_close || self.close_followup != CloseFollowup::Quit {
+                failures.push("引擎退出草稿确认框状态没有建立".to_string());
+            }
+            self.cancel_close(cx);
+            if self.pending_close || self.close_followup != CloseFollowup::HideOrDestroy {
+                failures.push("取消退出后确认框状态没有清理".to_string());
+            }
+            // 关窗/设置重启/提权三条路径：有草稿时都先弹确认，不能直接执行
+            let saved_override = self.config_override.take();
+            let saved_self_test = self.self_test;
+            self.self_test = false;
+            let closed = self.close_requested(cx);
+            if closed || !self.pending_close || self.close_followup != CloseFollowup::HideOrDestroy {
+                failures.push("有草稿时关窗没有被拦截".to_string());
+            } else {
+                self.cancel_close(cx);
+            }
+            self.restart_resident(window, cx);
+            if !self.pending_close || self.close_followup != CloseFollowup::Restart || self.restarting {
+                failures.push("有草稿时设置重启没有被拦截".to_string());
+            } else {
+                self.cancel_close(cx);
+            }
+            self.elevation = Some(settings::Elevation { state: settings::State::Normal, detail: String::new() });
+            self.request_elevate(cx);
+            if !self.pending_close || self.close_followup != CloseFollowup::Elevate || self.elevating_since.is_some() {
+                failures.push("有草稿时提权重启没有被拦截".to_string());
+            } else {
+                self.cancel_close(cx);
+            }
+            self.elevation = None;
+            self.self_test = saved_self_test;
+            self.config_override = saved_override;
+            self.draft = saved_draft;
+            self.screen_pending.clear();
+            self.draft.refresh();
+            self.select_page(Page::Gestures, cx);
         }
 
         // 收尾：确认传入副本和既有备份始终没被碰过，清掉自测自己的临时文件
@@ -4635,6 +5245,318 @@ impl AppShell {
         )
     }
 
+    // ── 渲染：触发角与摩擦边页 ──────────────────────────────────
+
+    fn screen_edges_page(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut content = div().flex().flex_col().gap_3().pb_4();
+        if self.copy_mode() {
+            content = content.child(
+                div().mx_5().mt_3().child(self.notice_box(
+                    "使用配置副本试用：保存只写副本，不会改动真实配置、常驻进程或系统自启。",
+                    theme.warning,
+                    cx,
+                )),
+            );
+        }
+        if let Some(problem) = &self.draft.problems.general {
+            if problem.contains("角") || problem.contains("边缘") {
+                content = content.child(
+                    div().mx_5().mt_3().child(self.notice_box(format!("配置校验：{problem}"), theme.danger, cx)),
+                );
+            }
+        }
+
+        let view_hot = view.clone();
+        let hot_switch = self.switch_control(
+            "screen-enable-hot".into(),
+            self.draft.config.recognizer.enable_hot_corners,
+            false,
+            move |checked, _window, cx| {
+                view_hot.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableHotCorners, checked, cx));
+            },
+        );
+        let view_rub = view.clone();
+        let rub_switch = self.switch_control(
+            "screen-enable-rub".into(),
+            self.draft.config.recognizer.enable_rub_edges,
+            false,
+            move |checked, _window, cx| {
+                view_rub.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableRubEdges, checked, cx));
+            },
+        );
+        let intro = self
+            .page_card(cx)
+            .child(self.card_heading(
+                "触发角与摩擦边",
+                "按 WGestures 的行为还原：默认动作来自其出厂库，可按槽位改成任意动作或「什么也不做」。",
+                cx,
+            ))
+            .child(self.setting_row(
+                "启用触发角",
+                hot_switch,
+                Some("指针进入屏幕角落 2px 内触发；离开该角落 40px 后可再次触发。每个显示器的四个角都生效，按指针所在显示器计算。"),
+                None,
+                cx,
+            ))
+            .child(self.setting_row(
+                "启用摩擦边",
+                rub_switch,
+                Some("指针贴着屏幕边缘内侧（16 个逻辑像素 × 该屏有效 DPI）来回移动，单次换向位移 ≥80px、间隔 600ms 内累计 4 次触发；触发后离开边缘 50px 或 1.5s 内无新计数才复位。"),
+                None,
+                cx,
+            ))
+            .child(self.hint_line(
+                "鼠标按键按下时不触发；暂停或勾选「全屏时自动禁用手势」时也不会触发。禁用手势的应用名单只影响手势识别，与触发角/摩擦边无关。",
+                cx,
+            ));
+        content = content.child(intro);
+
+        let mut corners = self
+            .page_card(cx)
+            .child(self.card_heading("触发角", "默认：左下角开始、左上角切换任务、右上角任务视图、右下角显示桌面。点一行编辑。", cx));
+        for corner in ScreenCorner::ALL {
+            corners = corners.child(self.screen_slot_row(view, ScreenSlot::Corner(corner), cx));
+        }
+        content = content.child(corners);
+
+        let mut edges = self
+            .page_card(cx)
+            .child(self.card_heading("摩擦边", "默认：左边缘控制面板、上边缘锁屏、右边缘任务管理器、下边缘立即关机。点一行编辑。", cx));
+        for edge in ScreenEdge::ALL {
+            edges = edges.child(self.screen_slot_row(view, ScreenSlot::Edge(edge), cx));
+        }
+        content = content.child(edges);
+
+        if let Some(slot) = self.screen_slot {
+            content = content.child(self.screen_editor_card(view, slot, cx));
+        }
+
+        let view_restore = view.clone();
+        let restore = Button::new("screen-restore-defaults")
+            .small()
+            .label("恢复默认触发角与摩擦边")
+            .on_click(move |_, _window, cx| {
+                view_restore.update(cx, |this, cx| {
+                    this.confirm_screen_restore = true;
+                    this.set_status("恢复默认触发角与摩擦边：确认后只写入草稿，可放弃修改还原", StatusKind::Warn);
+                    cx.notify();
+                });
+            });
+        content = content.child(
+            self.page_card(cx).child(self.setting_row(
+                "恢复默认",
+                restore,
+                Some("把 8 个槽位与两个总开关恢复为出厂默认，不改动手势、场景、选项和显示；确认后只进草稿，保存前可「放弃修改」还原。"),
+                None,
+                cx,
+            )),
+        );
+
+        div().flex_1().h_full().flex().flex_col().child(
+            div().id("screen-edges-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content),
+        )
+    }
+
+    fn screen_slot_row(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let selected = self.screen_slot == Some(slot);
+        let pending = self.screen_pending.get(&slot).map(|(_, message)| message.clone());
+        let binding = self.draft.config.screen_action(slot);
+        let summary = if pending.is_some() {
+            "动作草稿有错误，点这里改好".to_string()
+        } else if let Some(binding) = binding {
+            let description = model::action_text(&binding.action);
+            match binding.name.as_deref().filter(|name| !name.trim().is_empty()) {
+                Some(name) => format!("{name} · {description}"),
+                None => description,
+            }
+        } else {
+            "什么也不做".to_string()
+        };
+        let view_click = view.clone();
+        div()
+            .id(format!("screen-slot-{}", slot.key()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .bg(if selected { theme.list_active } else { gpui::transparent_black() })
+            .border_1()
+            .border_color(if selected { theme.primary } else { gpui::transparent_black() })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().text_sm().font_semibold().child(slot.label()))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if pending.is_some() { theme.danger } else { theme.muted_foreground })
+                            .whitespace_normal()
+                            .child(summary),
+                    ),
+            )
+            .child(
+                Button::new(format!("screen-slot-edit-{}", slot.key()))
+                    .xsmall()
+                    .label(if selected { "正在编辑" } else { "编辑" })
+                    .on_click(move |_, window, cx| {
+                        view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
+                    }),
+            )
+    }
+
+    fn screen_editor_card(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> Div {
+        let theme = cx.theme();
+        let heading = format!("编辑：{}", slot.label());
+        let description = match slot {
+            ScreenSlot::Corner(_) => "指针进入屏幕角落 2px 内触发一次，离开该角落 40px 后可再次触发；不执行时选「什么也不做」。",
+            ScreenSlot::Edge(_) => "贴着该屏幕边来回摩擦，换向位移 ≥80px、600ms 内累计 4 次触发；不执行时选「什么也不做」。",
+        };
+        let mut card = self.page_card(cx).child(self.card_heading(&heading, description, cx));
+        let current_kind = self.screen_action.as_ref().map(|action| action.kind());
+        let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
+        let view_none = view.clone();
+        let none_button = Button::new("screen-action-kind-none").xsmall().label("什么也不做");
+        let none_button = if current_kind.is_none() { none_button.primary() } else { none_button.ghost() };
+        kind_row = kind_row.child(none_button.on_click(move |_, window, cx| {
+            view_none.update(cx, |this, cx| this.clear_screen_action(window, cx));
+        }));
+        for (index, kind) in ActionKind::ALL.iter().enumerate() {
+            let kind = *kind;
+            let view_kind = view.clone();
+            let button = Button::new(format!("screen-action-kind-{index}")).xsmall().label(kind.label());
+            let button = if current_kind == Some(kind) { button.primary() } else { button.ghost() };
+            kind_row = kind_row.child(button.on_click(move |_, window, cx| {
+                view_kind.update(cx, |this, cx| this.set_screen_action_kind(kind, window, cx));
+            }));
+        }
+        card = card.child(div().text_sm().child("动作类型")).child(kind_row);
+
+        if let Some(action) = &self.screen_action {
+            let name_control = self.text_input_control(&self.screen_name_input);
+            card = card.child(self.setting_row(
+                "名称",
+                name_control,
+                Some("可选；留空时只显示动作摘要。"),
+                None,
+                cx,
+            ));
+            let kind = action.kind();
+            if let Some(field) = action_field(kind) {
+                let label = match kind {
+                    ActionKind::Keys => "按键序列",
+                    ActionKind::SendText => "要发送的文本",
+                    ActionKind::Shell | ActionKind::Launch => "命令",
+                    ActionKind::WebSearch => "搜索地址模板",
+                    ActionKind::Volume => "每次滚动的步进",
+                    _ => "内容",
+                };
+                let hint = match kind {
+                    ActionKind::Keys => "单段组合键用 + 连接（如 ctrl+c），多段用 → 或逗号隔开。",
+                    ActionKind::SendText => "文字里的 {sleep 毫秒} 是延时。",
+                    ActionKind::Shell => "交给系统 shell 执行的命令行。",
+                    ActionKind::Launch => "要启动的程序或文件。",
+                    ActionKind::WebSearch => "{query} 会替换成输入内容。",
+                    ActionKind::Volume => "填 0 或正整数。",
+                    _ => "",
+                };
+                card = card
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(format!("{}（{}）", label, field.label())))
+                    .child(Input::new(&self.screen_action_input).cleanable(true).w_full());
+                if !hint.is_empty() {
+                    card = card.child(self.hint_line(hint, cx));
+                }
+            }
+            match action {
+                ActionDraft::Shell { show_window, auto_set_working_dir, .. } => {
+                    let view_show = view.clone();
+                    let view_workdir = view.clone();
+                    let show_flag = *show_window;
+                    let workdir_flag = *auto_set_working_dir;
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_sm().child("显示命令行窗口"))
+                                    .child(
+                                        Switch::new("screen-shell-show")
+                                            .checked(show_flag)
+                                            .on_change(move |checked, window, cx| {
+                                                let checked = *checked;
+                                                view_show.update(cx, |this, cx| {
+                                                    this.toggle_screen_action_flag(ActionFlag::ShowWindow, checked, window, cx)
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_sm().child("自动把工作目录切到窗口所在目录"))
+                                    .child(
+                                        Switch::new("screen-shell-workdir")
+                                            .checked(workdir_flag)
+                                            .on_change(move |checked, window, cx| {
+                                                let checked = *checked;
+                                                view_workdir.update(cx, |this, cx| {
+                                                    this.toggle_screen_action_flag(ActionFlag::AutoSetWorkingDir, checked, window, cx)
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+                ActionDraft::Window { op } => {
+                    let current = *op;
+                    let mut ops_row = div().flex().flex_wrap().items_center().gap_1();
+                    for (index, op) in model::ALL_WINDOW_OPS.iter().enumerate() {
+                        let op = *op;
+                        let view_op = view.clone();
+                        let button = Button::new(format!("screen-window-op-{index}")).xsmall().label(model::window_op_text(op));
+                        let button = if current == op { button.primary() } else { button.ghost() };
+                        ops_row = ops_row.child(button.on_click(move |_, window, cx| {
+                            view_op.update(cx, |this, cx| this.set_screen_window_op(op, window, cx));
+                        }));
+                    }
+                    card = card.child(ops_row);
+                }
+                ActionDraft::TaskSwitcher => {
+                    card = card.child(self.hint_line("任务切换（Alt+Tab），没有额外字段。", cx));
+                }
+                _ => {}
+            }
+            if let Some((_, message)) = self.screen_pending.get(&slot) {
+                card = card.child(self.notice_box(format!("动作草稿错误：{message}"), theme.danger, cx));
+            }
+            if let Some(binding) = self.draft.config.screen_action(slot) {
+                card = card.child(self.hint_line(
+                    &format!("当前生效草稿：{}。改动只进草稿，底栏「保存」写入配置文件并生效。", model::action_text(&binding.action)),
+                    cx,
+                ));
+            }
+        } else {
+            card = card.child(self.hint_line("当前为什么也不做。选一个动作类型即可添加动作。", cx));
+        }
+        card
+    }
+
     // ── 渲染：选项页 ────────────────────────────────────────────
 
     fn options_page(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
@@ -4684,7 +5606,7 @@ impl AppShell {
             .label(if waiting { "正在等待 UAC 授权…" } else { "以管理员身份运行" })
             .disabled(!can_elevate)
             .on_click(move |_, _window, cx| {
-                view_elevate.update(cx, |this, cx| this.start_elevate(cx));
+                view_elevate.update(cx, |this, cx| this.request_elevate(cx));
             });
         let view_refresh = view.clone();
         let refresh_button = Button::new("opt-refresh-elevation")
@@ -5024,7 +5946,7 @@ impl AppShell {
         let lines = [
             "strokeflow 是全局鼠标手势工具：按住起手鼠标键（默认右键）在屏幕上划出方向，松开即执行对应动作；常驻在托盘。",
             "第一次使用：托盘右键四项——暂停 / 继续（括号内是当前快捷键）、设置、快速入门、退出；左键双击托盘图标打开设置，单击不弹菜单。",
-            "托盘右键四项与左键双击经本地 IPC 热开本设置窗口（同目录 strokeflow-gpui.exe）：关闭窗口只隐藏不退出；常驻程序退出/重启会关闭设置窗口并在下次启动重新预热。点「快速入门」直接定位到本页。鼠标触发角与摩擦边（WGestures 特性）本版尚未实现。手势页「恢复默认」可恢复 66 条默认手势，确认后只写草稿仍可放弃。",
+            "托盘右键四项与左键双击经本地 IPC 热开本设置窗口（同目录 strokeflow-gpui.exe）：关闭窗口只隐藏不退出；常驻程序退出/重启会关闭设置窗口并在下次启动重新预热。点「快速入门」直接定位到本页。触发角（四角 2px 内触发、离开 40px 复位）与摩擦边（贴边来回摩擦 4 次）已实现，默认动作与 WGestures 出厂库一致；在「触发角与摩擦边」页可逐项改动作/关闭，或点「恢复默认触发角与摩擦边」。手势页「恢复默认」可恢复 66 条默认手势，确认后只写草稿仍可放弃。",
             "改配置的流程：改动先落在草稿里；底栏「保存」写盘，保存到正式配置后常驻进程会自动重新加载生效，「放弃修改」回到上次保存的内容。使用配置副本试用时保存只写副本，不会改动真实配置、常驻进程或系统自启。所有错误都内联显示，不弹窗报错。",
             "录制：在手势页点「新增」「重录这条」，或在录制页点「录制这条」「新建并录制」，点击即进入录制；按住实际鼠标键画、松开只预览，可直接连续画、最后一笔为准、不设超时；点「保存录制」才结束并把最后一笔写入草稿（仍由底栏「保存」写盘）；「取消录制」、关窗、或设置窗口有焦点时按 Esc 作废。录制中不能切页、换规则或增删规则。",
             "场景：同一场景可以挂多个程序/进程，单独启停，打开程序所在文件夹，或复制程序配置成带规则的新场景；复制出的新场景要先修改匹配条件或停用其中一个，否则保存会被冲突检查拦下。场景改动同样进草稿、由底栏保存落盘。跨场景命中同一窗口且起手键、修饰键、方向都相同时，保存会被现有校验拦下并提示（运行期并列不触发）。",
@@ -5044,37 +5966,6 @@ impl AppShell {
                         .child(list),
                 ),
             ),
-        )
-    }
-
-    #[allow(dead_code)]
-    fn placeholder_page(&self, phase: &str, items: &[&str], cx: &App) -> impl IntoElement {
-        let theme = cx.theme();
-        let mut list = div().flex().flex_col().gap_1();
-        for item in items {
-            list = list.child(div().text_sm().text_color(theme.muted_foreground).child(format!("· {item}")));
-        }
-        div().flex_1().overflow_hidden().child(
-            self.page_card(cx)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_base().font_semibold().child(self.page.label()))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(theme.radius)
-                                .border_1()
-                                .border_color(theme.warning)
-                                .text_size(px(12.))
-                                .text_color(theme.warning)
-                                .child(format!("{phase} 尚未实现（本页只占位，没有可操作控件）")),
-                        ),
-                )
-                .child(list),
         )
     }
 
@@ -5696,10 +6587,9 @@ impl AppShell {
             )
     }
 
-    fn close_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
+    fn screen_restore_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
-        let view_save = view.clone();
-        let view_discard = view.clone();
+        let view_confirm = view.clone();
         let view_cancel = view.clone();
         div()
             .absolute()
@@ -5712,7 +6602,7 @@ impl AppShell {
             .bg(rgba(0x00000099))
             .child(
                 div()
-                    .w(px(440.))
+                    .w(px(480.))
                     .p_5()
                     .rounded(theme.radius_lg)
                     .border_1()
@@ -5721,29 +6611,127 @@ impl AppShell {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(div().text_lg().font_semibold().child("有未保存的改动"))
+                    .child(div().text_lg().font_semibold().child("恢复默认触发角与摩擦边"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "关闭窗口前先把改动写入配置文件，或者放弃这些改动。录制中的窗口关闭会直接作废本次录制。",
+                        "把四个触发角与四条摩擦边恢复为默认动作，并重新打开两个总开关；不会改动手势、场景、选项和显示。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
                     ))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Button::new("close-save").small().primary().label("保存并关闭").on_click(move |_, window, cx| {
+                            .child(Button::new("screen-restore-confirm").small().primary().label("确认恢复").on_click(
+                                move |_, window, cx| {
+                                    view_confirm.update(cx, |this, cx| this.restore_screen_defaults_action(window, cx));
+                                },
+                            ))
+                            .child(Button::new("screen-restore-cancel").small().ghost().label("取消").on_click(
+                                move |_, _window, cx| {
+                                    view_cancel.update(cx, |this, cx| {
+                                        this.confirm_screen_restore = false;
+                                        this.set_status("已取消恢复默认", StatusKind::Info);
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    fn close_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
+        let theme = cx.theme();
+        let view_save = view.clone();
+        let view_discard = view.clone();
+        let view_cancel = view.clone();
+        let followup = self.close_followup;
+        let description = match followup {
+            CloseFollowup::HideOrDestroy => "关闭窗口前先把改动写入配置文件，或者放弃这些改动。录制中的窗口关闭会直接作废本次录制；关闭设置窗口只隐藏不退出。",
+            CloseFollowup::Quit => "常驻程序正在退出，隐藏的设置窗口里还有未保存的改动。先保存后退出，或者放弃这些改动再退出。",
+            CloseFollowup::Restart => "重启常驻进程前先处理隐藏设置窗口里的未保存改动：保存后重启，或放弃后重启。",
+            CloseFollowup::Elevate => "提权重启常驻进程前先处理隐藏设置窗口里的未保存改动：保存后继续，或放弃后继续。",
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .child(
+                div()
+                    .w(px(480.))
+                    .p_5()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_lg().font_semibold().child(followup.title()))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(description))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Button::new("close-save").small().primary().label(format!("保存并{}", followup.verb())).on_click(move |_, window, cx| {
                                 view_save.update(cx, |this, cx| this.save_and_close(window, cx));
                             }))
-                            .child(Button::new("close-discard").small().label("放弃并关闭").on_click(move |_, window, cx| {
+                            .child(Button::new("close-discard").small().label(format!("放弃并{}", followup.verb())).on_click(move |_, window, cx| {
                                 view_discard.update(cx, |this, cx| this.discard_and_close(window, cx));
                             }))
                             .child(Button::new("close-cancel").small().ghost().label("取消").on_click(move |_, _window, cx| {
-                                view_cancel.update(cx, |this, cx| {
-                                    this.pending_close = false;
-                                    this.set_status("已取消关闭", StatusKind::Info);
-                                    cx.notify();
-                                });
+                                view_cancel.update(cx, |this, cx| this.cancel_close(cx));
                             })),
-                    ),
+                    )
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("键盘：Enter 保存并继续，Esc 取消")),
+            )
+    }
+
+    fn overwrite_external_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
+        let theme = cx.theme();
+        let view_confirm = view.clone();
+        let view_cancel = view.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .child(
+                div()
+                    .w(px(500.))
+                    .p_5()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_lg().font_semibold().child("配置文件已被修改"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "磁盘上的配置文件在本次草稿编辑之后被其他程序或进程修改。覆盖保存会先把磁盘上的当前文件备份到 config.toml.bak，再写入当前草稿；取消则不改动磁盘，可从顶部提示重新载入磁盘版本。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Button::new("overwrite-confirm").small().primary().label("覆盖保存").on_click(move |_, window, cx| {
+                                view_confirm.update(cx, |this, cx| this.confirm_overwrite_action(window, cx));
+                            }))
+                            .child(Button::new("overwrite-cancel").small().ghost().label("取消").on_click(move |_, _window, cx| {
+                                view_cancel.update(cx, |this, cx| this.cancel_overwrite_action(cx));
+                            })),
+                    )
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("键盘：Enter 覆盖保存，Esc 取消")),
             )
     }
 
@@ -5861,6 +6849,7 @@ impl Render for AppShell {
                     .child(body)
                     .into_any_element()
             }
+            Page::ScreenEdges => self.screen_edges_page(&view, cx).into_any_element(),
             Page::Options => self.options_page(&view, cx).into_any_element(),
             Page::About => self.about_page(&view, cx).into_any_element(),
             Page::QuickStart => self.quick_start_page(cx).into_any_element(),
@@ -5918,6 +6907,35 @@ impl Render for AppShell {
                     .child(format!("配置热重载失败：{error}（已保留上一份生效配置；修复并保存后自动恢复）")),
             );
         }
+        if let Some(conflict) = self.external_conflict.clone() {
+            let view_reload = view.clone();
+            let view_overwrite = view.clone();
+            page_column = page_column.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.muted)
+                    .border_t_1()
+                    .border_color(theme.warning)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().text_color(theme.warning).child(conflict))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(Button::new("conflict-reload").small().label("重新载入磁盘版本（放弃草稿）").on_click(move |_, window, cx| {
+                                view_reload.update(cx, |this, cx| this.reload_from_disk_action(window, cx));
+                            }))
+                            .child(Button::new("conflict-overwrite").small().label("用草稿覆盖保存…").on_click(move |_, _window, cx| {
+                                view_overwrite.update(cx, |this, cx| this.request_overwrite_from_banner(cx));
+                            })),
+                    ),
+            );
+        }
         page_column = page_column.child(main);
         let root = div()
             .relative()
@@ -5929,6 +6947,10 @@ impl Render for AppShell {
             .child(page_column);
         if self.confirm_restore {
             root.child(self.restore_default_dialog(&view, cx))
+        } else if self.confirm_screen_restore {
+            root.child(self.screen_restore_dialog(&view, cx))
+        } else if self.confirm_overwrite_external {
+            root.child(self.overwrite_external_dialog(&view, cx))
         } else if self.pending_close {
             root.child(self.close_dialog(&view, cx))
         } else {
@@ -6002,7 +7024,11 @@ impl AppShell {
                         .text_color(if active { theme.sidebar_primary_foreground } else { theme.sidebar_foreground }),
                 )
                 .when(!compact, |this| this.child(page.label()))
-                .on_click(move |_, _window, cx| view.update(cx, |this, cx| this.select_page(page, cx)));
+                .on_click(move |_, window, cx| view.update(cx, |this, cx| {
+                    this.select_page(page, cx);
+                    let focus = this.focus_handle.clone();
+                    window.focus(&focus, cx);
+                }));
             column = column.child(item);
         }
         column
@@ -6087,6 +7113,8 @@ pub fn mount(
     let import_input = make_input(window, cx, "要导入的 .toml 文件", String::new());
     let export_input = make_input(window, cx, "目标文件路径", String::new());
     let action_input = make_input(window, cx, "按键序列，例如 ctrl+c 或 ctrl+tab → enter", String::new());
+    let screen_name_input = make_input(window, cx, "动作名称（可选）", String::new());
+    let screen_action_input = make_input(window, cx, "动作内容", String::new());
     let scope_path = make_input(window, cx, "可执行文件完整路径（可选）", String::new());
     let scope_process = make_input(window, cx, "进程名（可选）", String::new());
     let scope_title = make_input(window, cx, "窗口标题（可选）", String::new());
@@ -6102,6 +7130,11 @@ pub fn mount(
     let initial_reload_error = model::config_path(config_override.as_deref())
         .ok()
         .and_then(|path| settings::read_reload_error_for_path(&path));
+    let disk_baseline = if self_test {
+        None
+    } else {
+        model::config_path(config_override.as_deref()).ok().and_then(|path| std::fs::read(path).ok())
+    };
     let shell = cx.new(|cx| AppShell {
         page: start_page,
         draft,
@@ -6151,6 +7184,17 @@ pub fn mount(
         record_new_rule: false,
         pending_close: false,
         confirm_restore: false,
+        confirm_screen_restore: false,
+        close_followup: CloseFollowup::HideOrDestroy,
+        overwrite_followup: None,
+        disk_baseline,
+        external_conflict: None,
+        confirm_overwrite_external: false,
+        screen_slot: None,
+        screen_name_input: screen_name_input.clone(),
+        screen_action_input: screen_action_input.clone(),
+        screen_action: None,
+        screen_pending: BTreeMap::new(),
         reload_error: initial_reload_error,
         resident,
         window_width: 1200.0,
@@ -6232,6 +7276,16 @@ pub fn mount(
                 this.on_action_input_change(cx);
             }
         }));
+        subscriptions.push(cx.subscribe_in(&screen_name_input, window, |this, _entity, event, _window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_screen_name_change(cx);
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&screen_action_input, window, |this, _entity, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_screen_action_text_change(window, cx);
+            }
+        }));
         for (field, input) in [
             (ScopeField::Path, scope_path.clone()),
             (ScopeField::Process, scope_process.clone()),
@@ -6251,6 +7305,17 @@ pub fn mount(
             }));
         }
         this._subscriptions = subscriptions;
+        if std::env::var_os("STROKEFLOW_TEST_DIRTY_DRAFT").is_some() {
+            this.draft.set_screen_action(
+                ScreenSlot::Corner(ScreenCorner::LeftTop),
+                Some(ScreenAction {
+                    name: Some("未保存测试".into()),
+                    action: gesture_core::action::Action::Window { op: WindowOp::Minimize },
+                }),
+            );
+            this.note_draft_changed();
+            this.set_status("测试：已制造未保存草稿", StatusKind::Warn);
+        }
         this.refresh_elevation(window, cx);
         this.sync_rule_editor_inputs(window, cx);
         this.sync_scene_inputs(window, cx);
@@ -6283,13 +7348,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seven_pages_have_unique_ids_and_labels() {
-        assert_eq!(Page::ALL.len(), 7);
+    fn eight_pages_have_unique_ids_and_labels() {
+        assert_eq!(Page::ALL.len(), 8);
         for page in Page::ALL {
             assert_eq!(Page::from_id(page.id()), Some(page));
             assert!(!page.label().is_empty());
         }
         assert_eq!(Page::from_id(" GESTURES "), Some(Page::Gestures));
+        assert_eq!(Page::from_id("screen-edges"), Some(Page::ScreenEdges));
         assert_eq!(Page::from_id("nope"), None);
     }
 

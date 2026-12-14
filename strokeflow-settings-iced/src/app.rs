@@ -1819,6 +1819,8 @@ mod tests {
             display: Default::default(),
             general: Default::default(),
             scenes: Vec::new(),
+            hot_corners: Default::default(),
+            rub_edges: Default::default(),
             gestures: vec![model::new_rule()],
         };
         config.gestures[0].name = Some("示例".to_string());

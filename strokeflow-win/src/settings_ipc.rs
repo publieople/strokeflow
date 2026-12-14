@@ -11,7 +11,7 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Threading::{
     CreateEventW, OpenMutexW, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
@@ -73,6 +73,88 @@ pub fn signal_settings_show(quick_start: bool) -> bool {
     signal_event(if quick_start { "quick-start" } else { "show" })
 }
 
+/// 设置界面因未保存草稿暂缓退出（GPUI 调用）。
+pub fn signal_settings_quit_blocked() -> bool {
+    signal_event("quit-blocked")
+}
+
+/// 通知已运行的设置界面退出；设置界面若因草稿弹出确认框会立刻回 blocked，用户取消会回 cancelled。
+pub fn signal_settings_quit_cancelled() -> bool {
+    signal_event("quit-cancelled")
+}
+
+/// 引擎请求设置界面退出时的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsQuitOutcome {
+    /// 没有设置实例，或设置窗口已经退出。
+    Exited,
+    /// 用户在未保存草稿确认框里取消：引擎必须继续运行。
+    Cancelled,
+    /// 超时没有得到退出或被草稿拦下的信号：调用方按原逻辑兜底退出。
+    TimedOut,
+}
+
+/// 引擎侧退出握手：发退出事件；无草稿时设置窗口直接退出（很快），
+/// 有草稿时设置窗口发 blocked 并保持打开，引擎等到设置窗口真正退出（返回 Exited）
+/// 或用户取消（返回 Cancelled）。等待期间引擎保持存活，tray 图标不消失。
+pub fn request_settings_quit(initial_timeout: std::time::Duration) -> SettingsQuitOutcome {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    if !settings_instance_running() {
+        return SettingsQuitOutcome::Exited;
+    }
+    let blocked_name = settings_event_wide_name("quit-blocked");
+    let cancelled_name = settings_event_wide_name("quit-cancelled");
+    let blocked = unsafe { CreateEventW(None, false, false, PCWSTR(blocked_name.as_ptr())).ok() };
+    let cancelled = unsafe { CreateEventW(None, false, false, PCWSTR(cancelled_name.as_ptr())).ok() };
+    if let Some(handle) = blocked {
+        let _ = unsafe { windows::Win32::System::Threading::ResetEvent(handle) };
+    }
+    if let Some(handle) = cancelled {
+        let _ = unsafe { windows::Win32::System::Threading::ResetEvent(handle) };
+    }
+    let finish = |outcome| {
+        if let Some(handle) = blocked {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+        if let Some(handle) = cancelled {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+        outcome
+    };
+    if !signal_settings_quit() {
+        return finish(if wait_settings_exit(initial_timeout) {
+            SettingsQuitOutcome::Exited
+        } else {
+            SettingsQuitOutcome::TimedOut
+        });
+    }
+    let started = Instant::now();
+    let mut blocked_seen = false;
+    loop {
+        if !settings_instance_running() {
+            return finish(SettingsQuitOutcome::Exited);
+        }
+        if let Some(handle) = cancelled {
+            if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+                return finish(SettingsQuitOutcome::Cancelled);
+            }
+        }
+        if !blocked_seen {
+            if let Some(handle) = blocked {
+                if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+                    blocked_seen = true;
+                    eprintln!("strokeflow: 设置界面有未保存草稿，等待用户决定（保存/放弃/取消）");
+                }
+            }
+            if !blocked_seen && started.elapsed() >= initial_timeout {
+                return finish(SettingsQuitOutcome::TimedOut);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// 通知已运行的设置界面优雅退出并释放窗口/通道；没有实例时返回 false。
 pub fn signal_settings_quit() -> bool {
     signal_event("quit")
@@ -97,7 +179,8 @@ fn process_alive(pid: u32) -> bool {
         return false;
     }
     unsafe {
-        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+        // WaitForSingleObject 需要 SYNCHRONIZE 权限；只给 QUERY_LIMITED 会一直 WAIT_FAILED，误判存活
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) {
             Ok(handle) => {
                 let alive = WaitForSingleObject(handle, 0) != windows::Win32::Foundation::WAIT_OBJECT_0;
                 let _ = CloseHandle(handle);
@@ -118,11 +201,15 @@ pub fn start_settings_prewarm() {
         return;
     }
     let _ = std::thread::Builder::new().name("strokeflow-prewarm".into()).spawn(move || {
-        if settings_instance_running() && !wait_settings_exit(Duration::from_secs(3)) {
-            return;
-        }
-        if settings_instance_running() {
-            return;
+        // 已有设置实例时不要抢着起第二个：等它退出（重启/提权交接，可能正显示未保存草稿确认框），
+        // 最多等 60 秒；超过仍在使用旧实例就跳过，避免空转。
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while settings_instance_running() {
+            if Instant::now() >= deadline {
+                eprintln!("strokeflow: 已有设置界面在运行，跳过预热");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         let mut command = std::process::Command::new(&gpui);
         command.arg("--resident");

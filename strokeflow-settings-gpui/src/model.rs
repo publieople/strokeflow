@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gesture_core::action::{Action, KeySequence, WindowOp};
-use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, Scene, TriggerKey};
+use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, Scene, ScreenAction, TriggerKey};
 use gesture_core::direction::Direction;
+use gesture_core::screen_edges::ScreenSlot;
 use strokeflow_settings_core::{self as settings, Issue, Pick};
 
 /// 全部起手键，界面按这个顺序给出选项。
@@ -888,6 +889,8 @@ pub enum SwitchField {
     DisableInFullscreen,
     AllowDiagonal,
     EnableWindowsKey,
+    EnableHotCorners,
+    EnableRubEdges,
     ShowPathRight,
     ShowPathMiddle,
     ShowPathX1,
@@ -905,6 +908,8 @@ impl SwitchField {
             SwitchField::DisableInFullscreen => config.recognizer.disable_in_fullscreen,
             SwitchField::AllowDiagonal => config.recognizer.allow_diagonal,
             SwitchField::EnableWindowsKey => config.recognizer.enable_windows_key,
+            SwitchField::EnableHotCorners => config.recognizer.enable_hot_corners,
+            SwitchField::EnableRubEdges => config.recognizer.enable_rub_edges,
             SwitchField::ShowPathRight => config.display.show_path_right,
             SwitchField::ShowPathMiddle => config.display.show_path_middle,
             SwitchField::ShowPathX1 => config.display.show_path_x1,
@@ -922,6 +927,8 @@ impl SwitchField {
             SwitchField::DisableInFullscreen => config.recognizer.disable_in_fullscreen = value,
             SwitchField::AllowDiagonal => config.recognizer.allow_diagonal = value,
             SwitchField::EnableWindowsKey => config.recognizer.enable_windows_key = value,
+            SwitchField::EnableHotCorners => config.recognizer.enable_hot_corners = value,
+            SwitchField::EnableRubEdges => config.recognizer.enable_rub_edges = value,
             SwitchField::ShowPathRight => config.display.show_path_right = value,
             SwitchField::ShowPathMiddle => config.display.show_path_middle = value,
             SwitchField::ShowPathX1 => config.display.show_path_x1 = value,
@@ -1549,6 +1556,22 @@ impl Draft {
         self.config.scenes = defaults.scenes;
         self.pending_actions.clear();
         self.editor = None;
+        self.refresh();
+    }
+
+    /// 改某个触发角/摩擦边槽位的动作；None 表示「什么也不做」。
+    pub fn set_screen_action(&mut self, slot: ScreenSlot, binding: Option<ScreenAction>) {
+        self.config.set_screen_action(slot, binding);
+        self.refresh();
+    }
+
+    /// 恢复默认触发角与摩擦边（8 个默认动作 + 两个总开关），只改草稿，保留手势/场景/选项/显示；保存前可放弃。
+    pub fn restore_default_screen_actions(&mut self) {
+        let defaults = settings::default_config();
+        self.config.hot_corners = defaults.hot_corners;
+        self.config.rub_edges = defaults.rub_edges;
+        self.config.recognizer.enable_hot_corners = defaults.recognizer.enable_hot_corners;
+        self.config.recognizer.enable_rub_edges = defaults.recognizer.enable_rub_edges;
         self.refresh();
     }
 
@@ -2214,5 +2237,45 @@ action = { type = "window", op = "close" }
         assert_eq!(index, 1);
         assert_ne!(draft.config.scenes[index].id, id);
         assert!(draft.is_dirty());
+    }
+
+    #[test]
+    fn old_configs_keep_screen_actions_empty_and_restore_only_touches_the_draft() {
+        use gesture_core::screen_edges::{ScreenCorner, ScreenEdge};
+        let old = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = ["E"]
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let mut draft = Draft::new(old.clone());
+        // 旧配置缺段：不自动写入默认边角动作，总开关按 WGestures 默认是开着的
+        assert!(draft.config.hot_corners.is_empty());
+        assert!(draft.config.rub_edges.is_empty());
+        assert!(draft.config.recognizer.enable_hot_corners);
+        assert!(draft.config.recognizer.enable_rub_edges);
+        assert!(!draft.is_dirty());
+
+        // 编辑一个槽位进草稿；放弃后回到旧配置的空状态
+        let binding = ScreenAction {
+            name: Some("测试".into()),
+            action: Action::Window { op: WindowOp::Maximize },
+        };
+        draft.set_screen_action(ScreenSlot::Corner(ScreenCorner::LeftTop), Some(binding.clone()));
+        assert_eq!(draft.config.hot_corner_action(ScreenCorner::LeftTop), Some(&binding));
+        assert!(draft.is_dirty());
+        draft.revert();
+        assert!(draft.config.hot_corners.is_empty());
+
+        // 恢复默认：8 个默认动作 + 两个开关，只进草稿；手势保留
+        draft.restore_default_screen_actions();
+        assert_eq!(draft.config.hot_corners.get(ScreenCorner::LeftTop).and_then(|b| b.name.clone()).as_deref(), Some("切换任务"));
+        assert_eq!(draft.config.rub_edges.get(ScreenEdge::Bottom).and_then(|b| b.name.clone()).as_deref(), Some("立即关机"));
+        assert_eq!(draft.config.gestures.len(), 1);
+        assert!(draft.is_dirty());
+        draft.mark_saved(draft.config.clone());
+        assert!(!draft.is_dirty());
     }
 }

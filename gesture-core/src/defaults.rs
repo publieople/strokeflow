@@ -9,9 +9,9 @@ pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置，改完保�
 # 动作类型：keys（按键序列）、send_text（发送文本）、shell（命令行）、window（窗口操作）、
 #           launch（启动应用）、web_search（网页搜索）、volume（音量）、task_switcher（任务切换）。
 #
-# 这份默认库按 WGestures 开源版出厂默认手势库的行为重写：
+# 这份默认库按 WGestures 开源版出厂默认库的行为重写：
 # 全局 52 条，另有三个应用专属（cmd.exe 6 条、dllhost.exe「图片查看」6 条、explorer.exe「文件管理器」2 条）。
-# WGestures 出厂还有 8 处触发角与摩擦边的默认动作，strokeflow 还没有触发角与摩擦边，这里不写。
+# WGestures 出厂的 8 处触发角与摩擦边默认动作也在这里：四个触发角与四条摩擦边各一条。
 
 [recognizer]
 
@@ -19,6 +19,26 @@ pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置，改完保�
 min_segment_px = 24.0
 # 模糊匹配允许的方向差异数。默认 0：否则随手画的两段笔画也会命中「关闭」
 fuzz = 0
+# 触发角与摩擦边总开关；对应 WGestures 的 GestureParserEnableHotCorners / GestureParserEnableRubEdges
+enable_hot_corners = true
+enable_rub_edges = true
+
+# ── 触发角（角落 2px 内触发，离开 40px 后可再次触发；什么也不做就删掉该行）──
+[hot_corners]
+# 顺序与 WGestures 的 HotCornerCommands 前四项一致：左下、左上、右上、右下
+left_bottom = { name = "开始", action = { type = "keys", sequence = ["win"] } }
+left_top = { name = "切换任务", action = { type = "keys", sequence = ["alt", "tab"] } }
+right_top = { name = "任务视图", action = { type = "keys", sequence = ["win", "tab"] } }
+right_bottom = { name = "显示桌面", action = { type = "keys", sequence = ["win", "d"] } }
+
+# ── 摩擦边（贴着屏幕边来回摩擦，4 次触发；什么也不做就删掉该行）──
+[rub_edges]
+# 顺序与 WGestures 的 HotCornerCommands 后四项一致：左、上、右、下
+left = { name = "控制面板", action = { type = "shell", command = "control" } }
+top = { name = "锁屏", action = { type = "shell", command = "rundll32.exe user32.dll,LockWorkStation" } }
+right = { name = "任务管理器", action = { type = "shell", command = "taskmgr" } }
+# WGestures 原文是 shutdown -s -t 0；这里的 show_window 表示执行完保留命令行窗口，默认不保留
+bottom = { name = "立即关机", action = { type = "shell", command = "shutdown -s -t 0" } }
 
 # ── 全局 ──────────────────────────────────────────────
 
@@ -466,6 +486,91 @@ mod tests {
         assert_eq!(scoped_to(&config, "C:\\Windows\\System32\\cmd.exe"), 6);
         assert_eq!(scoped_to(&config, "C:\\Windows\\System32\\dllhost.exe"), 6);
         assert_eq!(scoped_to(&config, "C:\\Windows\\explorer.exe"), 2);
+    }
+
+    #[test]
+    fn the_factory_screen_corners_and_rub_edges_match_wgestures() {
+        use crate::config::ScreenAction;
+        use crate::screen_edges::{ScreenCorner, ScreenEdge};
+        let config = default_config();
+        assert!(config.recognizer.enable_hot_corners);
+        assert!(config.recognizer.enable_rub_edges);
+        let corner = |corner: ScreenCorner| {
+            config.hot_corner_action(corner).cloned().expect("默认触发角必须有动作")
+        };
+        let edge = |edge: ScreenEdge| {
+            config.rub_edge_action(edge).cloned().expect("默认摩擦边必须有动作")
+        };
+        // HotCornerCommands 顺序：LeftBottom, LeftTop, RightTop, RightBottom, Left, Top, Right, Bottom
+        assert_eq!(
+            corner(ScreenCorner::LeftBottom),
+            ScreenAction {
+                name: Some("开始".into()),
+                action: Action::Keys { sequence: KeySequence::Chord(vec!["win".into()]) }
+            }
+        );
+        assert_eq!(
+            corner(ScreenCorner::LeftTop),
+            ScreenAction {
+                name: Some("切换任务".into()),
+                action: Action::Keys { sequence: KeySequence::Chord(vec!["alt".into(), "tab".into()]) }
+            }
+        );
+        assert_eq!(
+            corner(ScreenCorner::RightTop),
+            ScreenAction {
+                name: Some("任务视图".into()),
+                action: Action::Keys { sequence: KeySequence::Chord(vec!["win".into(), "tab".into()]) }
+            }
+        );
+        assert_eq!(
+            corner(ScreenCorner::RightBottom),
+            ScreenAction {
+                name: Some("显示桌面".into()),
+                action: Action::Keys { sequence: KeySequence::Chord(vec!["win".into(), "d".into()]) }
+            }
+        );
+        assert_eq!(
+            edge(ScreenEdge::Left),
+            ScreenAction {
+                name: Some("控制面板".into()),
+                action: Action::Shell { command: "control".into(), show_window: false, auto_set_working_dir: false }
+            }
+        );
+        assert_eq!(
+            edge(ScreenEdge::Top),
+            ScreenAction {
+                name: Some("锁屏".into()),
+                action: Action::Shell {
+                    command: "rundll32.exe user32.dll,LockWorkStation".into(),
+                    show_window: false,
+                    auto_set_working_dir: false,
+                }
+            }
+        );
+        assert_eq!(
+            edge(ScreenEdge::Right),
+            ScreenAction {
+                name: Some("任务管理器".into()),
+                action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false }
+            }
+        );
+        assert_eq!(
+            edge(ScreenEdge::Bottom),
+            ScreenAction {
+                name: Some("立即关机".into()),
+                action: Action::Shell { command: "shutdown -s -t 0".into(), show_window: false, auto_set_working_dir: false }
+            }
+        );
+        // 默认库能完整往返写出再读回
+        let text = config.to_toml();
+        assert_eq!(Config::from_toml(&text).unwrap(), config);
+        // 关闭总开关后不返回动作
+        let mut off = config.clone();
+        off.recognizer.enable_hot_corners = false;
+        off.recognizer.enable_rub_edges = false;
+        assert!(off.hot_corner_action(ScreenCorner::LeftTop).is_none());
+        assert!(off.rub_edge_action(ScreenEdge::Bottom).is_none());
     }
 
     #[test]

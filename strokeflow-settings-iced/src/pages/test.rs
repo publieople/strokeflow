@@ -252,6 +252,8 @@ mod tests {
             display: Default::default(),
             general: Default::default(),
             scenes: Vec::new(),
+            hot_corners: Default::default(),
+            rub_edges: Default::default(),
             gestures: vec![GestureRule {
                 stroke: vec![Direction::E],
                 modifiers: Vec::new(),

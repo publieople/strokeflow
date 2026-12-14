@@ -314,14 +314,23 @@ fn main() -> ExitCode {
         })
         .detach();
 
-        // 热重载失败提示：每秒检查引擎写下的错误伴随文件，变化时刷新界面（无变化不重绘）
+        // 热重载失败提示 + 外部配置变化/冲突检测：每 800ms 检查一次，变化时才更新界面
         cx.spawn(async move |async_cx| {
             loop {
                 async_cx.background_executor().timer(Duration::from_millis(800)).await;
                 let shell = slot_for_reload.borrow().clone();
                 if let Some(shell) = shell {
                     let _ = async_cx.update(|cx| {
-                        shell.update(cx, |this, cx| this.refresh_reload_error(cx));
+                        if let Some(handle) = cx.windows().first().copied() {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                shell.update(cx, |this, cx| {
+                                    this.refresh_reload_error(cx);
+                                    this.refresh_disk_state(window, cx);
+                                });
+                            });
+                        } else {
+                            shell.update(cx, |this, cx| this.refresh_reload_error(cx));
+                        }
                     });
                 }
             }
@@ -340,15 +349,41 @@ fn main() -> ExitCode {
                         match event {
                             app::WakeEvent::Quit => {
                                 let hwnd = strokeflow_settings_core::own_window_hwnd_value();
-                                eprintln!("settings_quit hwnd={hwnd}");
-                                async_cx.update(|cx| cx.quit());
-                                return;
+                                let shell = slot_for_wake.borrow().clone();
+                                let can_quit = match &shell {
+                                    Some(shell) => {
+                                        async_cx.update(|cx| shell.update(cx, |this, cx| this.request_engine_quit(cx)))
+                                    }
+                                    None => true,
+                                };
+                                if can_quit {
+                                    eprintln!("settings_quit hwnd={hwnd}");
+                                    async_cx.update(|cx| cx.quit());
+                                    return;
+                                }
+                                // 有未保存草稿：显示窗口和确认框；通知引擎暂缓退出，等用户保存/放弃/取消
+                                let revealed = strokeflow_settings_core::reveal_own_window(activate_on_wake);
+                                async_cx.update(|cx| {
+                                    if let Some(handle) = cx.windows().first().copied() {
+                                        let _ = handle.update(cx, |_, window, _cx| {
+                                            if activate_on_wake {
+                                                window.activate_window();
+                                            }
+                                            window.refresh();
+                                        });
+                                    }
+                                });
+                                let blocked = strokeflow_settings_core::signal_quit_blocked();
+                                eprintln!(
+                                    "settings_quit_deferred hwnd={hwnd} revealed={revealed} blocked_signal={blocked}"
+                                );
                             }
                             app::WakeEvent::Show(page) => {
                                 let t0 = Instant::now();
                                 let page_id = page.id();
                                 let hwnd = strokeflow_settings_core::own_window_hwnd_value();
                                 let shell = slot_for_wake.borrow().clone();
+                                let shell_disk = slot_for_wake.borrow().clone();
                                 let activate = activate_on_wake;
                                 async_cx.update(|cx| {
                                     if let Some(shell) = shell {
@@ -356,6 +391,11 @@ fn main() -> ExitCode {
                                     }
                                     let revealed = strokeflow_settings_core::reveal_own_window(activate);
                                     if let Some(handle) = cx.windows().first().copied() {
+                                        let _ = handle.update(cx, |_, window, cx| {
+                                            if let Some(shell) = shell_disk {
+                                                shell.update(cx, |this, cx| this.refresh_disk_state(window, cx));
+                                            }
+                                        });
                                         let _ = handle.update(cx, |_, window, _cx| {
                                             if activate {
                                                 window.activate_window();

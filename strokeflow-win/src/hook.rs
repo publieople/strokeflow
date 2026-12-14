@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 
 use gesture_core::config::{app_disabled, modifier_mask, Config, Modifier, TriggerKey, WHEEL_MODIFIER_INTERVAL_MS};
 use gesture_core::recognizer::Point;
+use gesture_core::screen_edges::{HotCornerTracker, RubEdgeTracker, ScreenCorner, ScreenEdge};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
@@ -51,6 +52,10 @@ pub enum InputEvent {
     Modifier { modifier: Modifier },
     Move { point: Point },
     Up { point: Point },
+    /// 触发角命中（屏幕四角之一）
+    HotCorner { corner: ScreenCorner, window: isize, point: Point },
+    /// 摩擦边命中（屏幕四边之一）
+    RubEdge { edge: ScreenEdge, window: isize, point: Point },
     /// 起手前静止超时：这次按下还原成普通拖拽
     BeginDrag { trigger: TriggerKey },
 }
@@ -133,6 +138,10 @@ struct State {
     last_point: Point,
     last_modifier: Option<Instant>,
     last_wheel_modifier: Option<Instant>,
+    /// 触发角与摩擦边状态；按鼠标移动推进，触发时把事件送给引擎
+    hot_corners: HotCornerTracker,
+    rub_edges: RubEdgeTracker,
+    screen_started: Instant,
 }
 
 impl State {
@@ -153,6 +162,9 @@ impl State {
             last_point: Point { x: 0.0, y: 0.0 },
             last_modifier: None,
             last_wheel_modifier: None,
+            hot_corners: HotCornerTracker::new(),
+            rub_edges: RubEdgeTracker::new(),
+            screen_started: Instant::now(),
         };
         state.apply(config);
         state
@@ -423,8 +435,13 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
         }
         WM_MOUSEMOVE => {
             if state.capture.is_none() {
-                // Windows 键触发：按下 Win 后的移动等价于右键起手
-                if !state.virtual_gesturing || !start_capture(state, TriggerKey::Right, point, info.pt, true) {
+                if state.virtual_gesturing {
+                    // Windows 键触发：按下 Win 后的移动等价于右键起手；进入手势后不再做边角检测
+                    if !start_capture(state, TriggerKey::Right, point, info.pt, true) {
+                        return false;
+                    }
+                } else {
+                    detect_screen_edges(state, point, info.pt);
                     return false;
                 }
             }
@@ -454,6 +471,37 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
             false
         }
         _ => false,
+    }
+}
+
+/// 触发角与摩擦边检测：只在没有手势捕获时调用。
+/// 与 WGestures 的行为一致：触发角在按住鼠标键时也会推进“已触发/复位”状态但不会执行；
+/// 摩擦边在左/右键按下时不更新；真正发送动作前都要求左/右/中键都未按下，并遵守全屏禁用。
+unsafe fn detect_screen_edges(state: &mut State, point: Point, raw: POINT) {
+    let px = point.x.round() as i32;
+    let py = point.y.round() as i32;
+    let Some((screen, dpi_scale)) = window_info::monitor_at(px, py) else { return };
+    let left = is_down(VK_LBUTTON);
+    let right = is_down(VK_RBUTTON);
+    let middle = is_down(VK_MBUTTON);
+    let blocked = left || right || middle;
+
+    if let Some(corner) = state.hot_corners.on_move((px, py), &screen) {
+        // 只在真正命中时查全屏与目标窗口，避免每次鼠标移动都做窗口查询
+        if !blocked && !(state.disable_in_fullscreen && window_info::is_fullscreen()) {
+            let window = target_window(raw);
+            let _ = state.events.send(InputEvent::HotCorner { corner, window, point });
+        }
+    }
+    if left || right {
+        return;
+    }
+    let now_ms = state.screen_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if let Some(edge) = state.rub_edges.on_move(now_ms, (px, py), &screen, dpi_scale) {
+        if !blocked && !(state.disable_in_fullscreen && window_info::is_fullscreen()) {
+            let window = target_window(raw);
+            let _ = state.events.send(InputEvent::RubEdge { edge, window, point });
+        }
     }
 }
 

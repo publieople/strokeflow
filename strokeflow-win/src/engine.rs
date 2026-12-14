@@ -108,6 +108,20 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                     Outcome::PassThroughClick => executor::replay_click(trigger),
                 }
             }
+            InputEvent::HotCorner { corner, window, point } => {
+                let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                if let Some(binding) = config.hot_corner_action(corner) {
+                    let target = HWND(window as *mut c_void);
+                    executor::run(&binding.action, target, point, point);
+                }
+            }
+            InputEvent::RubEdge { edge, window, point } => {
+                let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                if let Some(binding) = config.rub_edge_action(edge) {
+                    let target = HWND(window as *mut c_void);
+                    executor::run(&binding.action, target, point, point);
+                }
+            }
             InputEvent::BeginDrag { trigger } => {
                 // 起手前静止超时：这次按下还原成普通拖拽
                 current = None;

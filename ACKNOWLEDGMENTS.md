@@ -8,7 +8,7 @@ strokeflow 以 Apache-2.0 发布（见 [LICENSE](LICENSE)）。
 
 | 项目 | 许可证 | 参考了什么 |
 | --- | --- | --- |
-| [yingDev/WGestures](https://github.com/yingDev/WGestures) | GPL-2.0 | 手势识别的行为与交互；另外做过一次性的配置转换，把 WGestures 配置转成 strokeflow 配置（转换产物不入库，软件里没有导入 WGestures 配置的功能） |
+| [yingDev/WGestures](https://github.com/yingDev/WGestures) | GPL-2.0 | 手势识别、触发角与摩擦边的行为与默认动作；另外做过一次性的配置转换，把 WGestures 配置转成 strokeflow 配置（转换产物不入库，软件里没有导入 WGestures 配置的功能） |
 | [Ray-lea/Argus](https://github.com/Ray-lea/Argus) | AGPL-3.0 | 窗口拾取交互 |
 | [jimmgreen/pulse](https://github.com/jimmgreen/pulse) | Apache-2.0 | 无边框标题栏的做法 |
 
