@@ -1,0 +1,25 @@
+[package]
+name = "strokeflow-settings-gpui-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "strokeflow 设置界面的 GPUI 探针：只用来实测启动、内存、输入法与组件库绑定，不合并、不发布"
+autobins = false
+
+# 探针是独立 workspace：主 workspace 的成员与 Cargo.lock 一行不动，
+# 探针的依赖解析、编译与测试都在这里自己完成。
+[workspace]
+
+[[bin]]
+name = "strokeflow-gpui-probe"
+path = "src/main.rs"
+
+[dependencies]
+gesture-core = { path = "../gesture-core" }
+strokeflow-settings-core = { path = "../strokeflow-settings-core" }
+gpui = "=0.3.0"
+gpui-platform = { version = "=0.3.0", package = "gpui_platform" }
+gpui-component = "=1.0.0"
+
+# --ime-check 只读查询自己窗口的 IMM32 上下文；版本与主工作区一致
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_Ime"] }

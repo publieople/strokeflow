@@ -1,0 +1,7 @@
+# 探针锁定的 Rust 版本：gpui 0.3.0 用了 DropGuard / trim_prefix_suffix，
+# 这两个在 1.99.1 里还没稳定，1.100.1（最新 stable）才能编译。
+# 只影响这个目录，不改本机默认工具链，主工作区的 Iced 线仍是 1.99.1。
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt"]
