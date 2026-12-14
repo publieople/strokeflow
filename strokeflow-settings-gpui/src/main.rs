@@ -44,10 +44,20 @@ struct Options {
     no_focus: bool,
     hold_ms: Option<u64>,
     self_test: bool,
+    select_row: Option<usize>,
+    scene_manager: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut options = Options { page: app::Page::Gestures, config: None, no_focus: false, hold_ms: None, self_test: false };
+    let mut options = Options {
+        page: app::Page::Gestures,
+        config: None,
+        no_focus: false,
+        hold_ms: None,
+        self_test: false,
+        select_row: None,
+        scene_manager: false,
+    };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -70,6 +80,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 let value = iter.next().ok_or("--hold-ms 后面要跟一个毫秒数")?;
                 options.hold_ms = Some(value.parse().map_err(|_| format!("--hold-ms 不是数字：{value}"))?);
             }
+            "--select" => {
+                let value = iter.next().ok_or("--select 后面要跟一个行号（从 0 起）")?;
+                options.select_row = Some(value.parse().map_err(|_| format!("--select 不是数字：{value}"))?);
+            }
+            "--scene-manager" => options.scene_manager = true,
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("不认识的参数：{other}")),
         }
@@ -153,6 +168,8 @@ fn main() -> ExitCode {
     let action_failures_window = action_failures.clone();
     let action_failures_task = action_failures.clone();
     let start_page = options.page;
+    let initial_select = options.select_row;
+    let open_scene_manager = options.scene_manager;
     let no_focus = options.no_focus || options.self_test;
     let hold_ms = options.hold_ms;
     let self_test = options.self_test;
@@ -182,6 +199,9 @@ fn main() -> ExitCode {
                     start_page,
                     initial_status,
                     self_test,
+                    started,
+                    initial_select,
+                    open_scene_manager,
                     window,
                     cx,
                 );

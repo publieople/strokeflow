@@ -17,8 +17,11 @@ use windows::Win32::System::Threading::{
 
 use crate::wide;
 
-/// 开发模式下设置界面的可执行文件名；必须和常驻进程放在同一个目录。
-const SETTINGS_EXE: &str = "strokeflow-settings.exe";
+/// 同目录优先打开的设置界面：GPUI 版；没有它时才回退旧设置程序。
+const SETTINGS_EXE: &str = "strokeflow-gpui.exe";
+const LEGACY_SETTINGS_EXE: &str = "strokeflow-settings.exe";
+/// 常驻进程告诉设置界面自己是谁的环境变量（与设置核心一致）。
+pub const SETTINGS_RESIDENT_ENV: &str = "STROKEFLOW_RESIDENT_EXE";
 
 /// FNV-1a 64 位哈希：把路径或目录变成内核对象名、存根文件名的一部分。
 pub fn fnv1a(text: &str) -> u64 {
@@ -182,10 +185,26 @@ pub enum UiTarget {
 
 static UI_TARGET: OnceLock<UiTarget> = OnceLock::new();
 
-/// 设置界面怎么打开；默认是同目录的独立设置程序。
+fn pick_settings_exe(dir: &Path) -> PathBuf {
+    let gpui = dir.join(SETTINGS_EXE);
+    if gpui.exists() {
+        return gpui;
+    }
+    let legacy = dir.join(LEGACY_SETTINGS_EXE);
+    if legacy.exists() {
+        return legacy;
+    }
+    gpui
+}
+
+/// 设置界面怎么打开；默认是同目录的独立设置程序（优先 GPUI，避免回退旧界面）。
 pub fn ui_target() -> UiTarget {
     UI_TARGET.get().cloned().unwrap_or_else(|| {
-        UiTarget::Sibling(std::env::current_exe().map(|exe| exe.with_file_name(SETTINGS_EXE)).unwrap_or_default())
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+        UiTarget::Sibling(pick_settings_exe(&dir))
     })
 }
 
@@ -203,6 +222,20 @@ mod tests {
         assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn settings_target_prefers_gpui_and_only_falls_back_when_missing() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-instance-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 一个都没有时仍指向 GPUI 名（报错也说明缺的是新版设置程序）
+        assert_eq!(pick_settings_exe(&dir), dir.join("strokeflow-gpui.exe"));
+        std::fs::write(dir.join("strokeflow-settings.exe"), "old").unwrap();
+        assert_eq!(pick_settings_exe(&dir), dir.join("strokeflow-settings.exe"));
+        std::fs::write(dir.join("strokeflow-gpui.exe"), "new").unwrap();
+        assert_eq!(pick_settings_exe(&dir), dir.join("strokeflow-gpui.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

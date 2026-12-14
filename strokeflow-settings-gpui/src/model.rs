@@ -248,17 +248,106 @@ pub fn load(override_path: Option<&Path>) -> Result<Config, String> {
 
 // ── 搜索过滤 ──────────────────────────────────────────────────────
 
-/// 搜索框匹配：名称、起手键、作用范围里有一处包含关键字就算命中；动作与方向不参与。
+fn direction_words(direction: gesture_core::direction::Direction) -> &'static str {
+    use gesture_core::direction::Direction;
+    match direction {
+        Direction::N => "上 north n",
+        Direction::NE => "右上 northeast ne",
+        Direction::E => "右 east e",
+        Direction::SE => "右下 southeast se",
+        Direction::S => "下 south s",
+        Direction::SW => "左下 southwest sw",
+        Direction::W => "左 west w",
+        Direction::NW => "左上 northwest nw",
+    }
+}
+
+fn trigger_words(trigger: TriggerKey) -> &'static str {
+    match trigger {
+        TriggerKey::Right => "右键 right",
+        TriggerKey::Middle => "中键 middle",
+        TriggerKey::X1 => "侧键1 x1 侧键一",
+        TriggerKey::X2 => "侧键2 x2 侧键二",
+    }
+}
+
+fn modifier_words(modifier: Modifier) -> &'static str {
+    match modifier {
+        Modifier::Ctrl => "ctrl control 控制",
+        Modifier::Alt => "alt 换挡",
+        Modifier::Shift => "shift 上档",
+        Modifier::Meta => "win meta windows 徽标",
+        Modifier::WheelForward => "滚轮前 wheel_forward wheelup",
+        Modifier::WheelBackward => "滚轮后 wheel_backward wheeldown",
+        Modifier::LeftButtonDown => "左键按下 left_button_down",
+        Modifier::MiddleButtonDown => "中键按下 middle_button_down",
+        Modifier::RightButtonDown => "右键按下 right_button_down",
+        Modifier::X1 => "侧键1 x1",
+        Modifier::X2 => "侧键2 x2",
+    }
+}
+
+/// 搜索框匹配：名称、方向与汉字、起手键、修饰键、场景与动作都参与。
 pub fn rule_matches(rule: &GestureRule, config: &Config, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return true;
     }
-    let name = rule.name.clone().unwrap_or_default().to_lowercase();
-    let trigger = trigger_text(rule.trigger).to_lowercase();
-    let trigger_id = trigger_id(rule.trigger).to_string();
-    let scope = scope_text(rule, config).to_lowercase();
-    [name, trigger, trigger_id, scope].iter().any(|field| field.contains(&query))
+    let mut haystack = String::new();
+    let push = |haystack: &mut String, part: &str| {
+        if !part.is_empty() {
+            haystack.push(' ');
+            haystack.push_str(part);
+        }
+    };
+    push(&mut haystack, &rule.name.clone().unwrap_or_default().to_lowercase());
+    push(&mut haystack, trigger_text(rule.trigger));
+    push(&mut haystack, trigger_id(rule.trigger));
+    push(&mut haystack, trigger_words(rule.trigger));
+    push(&mut haystack, &scope_text(rule, config).to_lowercase());
+    if let Some(id) = &rule.scene {
+        push(&mut haystack, &id.to_lowercase());
+        if let Some(scene) = config.scenes.iter().find(|scene| &scene.id == id) {
+            push(&mut haystack, &scene.name.to_lowercase());
+        }
+    }
+    for modifier in &rule.modifiers {
+        push(&mut haystack, &modifier_text(*modifier).to_lowercase());
+        push(&mut haystack, modifier_words(*modifier));
+    }
+    if rule.stroke.is_empty() {
+        push(&mut haystack, "只按修饰键 不移动 no stroke");
+    }
+    for direction in &rule.stroke {
+        push(&mut haystack, direction_words(*direction));
+        let arrow = match direction {
+            gesture_core::direction::Direction::N => "↑",
+            gesture_core::direction::Direction::NE => "↗",
+            gesture_core::direction::Direction::E => "→",
+            gesture_core::direction::Direction::SE => "↘",
+            gesture_core::direction::Direction::S => "↓",
+            gesture_core::direction::Direction::SW => "↙",
+            gesture_core::direction::Direction::W => "←",
+            gesture_core::direction::Direction::NW => "↖",
+        };
+        push(&mut haystack, arrow);
+    }
+    push(&mut haystack, &action_text(&rule.action).to_lowercase());
+    push(&mut haystack, &action_kind_label(&rule.action).to_lowercase());
+    haystack.contains(&query)
+}
+
+fn action_kind_label(action: &Action) -> &'static str {
+    match action {
+        Action::Keys { .. } => "按键序列 keys",
+        Action::SendText { .. } => "发送文本 send_text",
+        Action::Shell { .. } => "命令行 shell",
+        Action::Window { .. } => "窗口操作 window",
+        Action::Launch { .. } => "启动应用 launch",
+        Action::WebSearch { .. } => "网页搜索 web_search",
+        Action::Volume { .. } => "音量 volume",
+        Action::TaskSwitcher => "任务切换 task_switcher",
+    }
 }
 
 /// 命中的规则下标，按配置里的顺序返回。
@@ -282,12 +371,32 @@ pub struct Problems {
 }
 
 impl Problems {
-    /// 拿 core 的校验结果映射成按位置摆放的问题。
+    /// 拿 core 的校验结果映射成按位置摆放的问题；同一条规则的多个问题合并显示。
     pub fn of(config: &Config) -> Self {
-        match settings::validate(config) {
-            Ok(()) => Self::default(),
-            Err(issue) => Self::from_issue(issue),
+        let mut problems = Self::default();
+        for issue in settings::validate_all(config) {
+            match issue.rule {
+                Some(index) => {
+                    problems
+                        .rules
+                        .entry(index)
+                        .and_modify(|existing| {
+                            existing.push('；');
+                            existing.push_str(&issue.message);
+                        })
+                        .or_insert(issue.message);
+                }
+                None => {
+                    if let Some(existing) = problems.general.as_mut() {
+                        existing.push('；');
+                        existing.push_str(&issue.message);
+                    } else {
+                        problems.general = Some(issue.message);
+                    }
+                }
+            }
         }
+        problems
     }
 
     pub fn from_issue(issue: Issue) -> Self {
@@ -319,6 +428,10 @@ pub enum ActionKind {
     WebSearch,
     Volume,
     TaskSwitcher,
+}
+
+impl ScopeKind {
+    pub const ALL: [ScopeKind; 3] = [ScopeKind::Global, ScopeKind::App, ScopeKind::Scene];
 }
 
 impl ActionKind {
@@ -572,7 +685,7 @@ impl ScopeKind {
         match self {
             ScopeKind::Global => "全局",
             ScopeKind::App => "指定应用",
-            ScopeKind::Scene => "场景（保持不变）",
+            ScopeKind::Scene => "场景",
         }
     }
 }
@@ -1153,7 +1266,7 @@ impl Draft {
         });
     }
 
-    /// 换作用范围的种类；切到「场景」只在规则本来就有场景时可用。
+    /// 换作用范围的种类；切到「场景」时优先保留原场景，全局规则挂到第一个场景。
     pub fn set_scope_kind(&mut self, kind: ScopeKind) {
         let Some(editor) = self.editor.as_ref() else { return };
         let scope = match kind {
@@ -1162,18 +1275,112 @@ impl Draft {
                 ScopeDraft::App { .. } => editor.scope.clone(),
                 other => other.with_field(ScopeField::Path, String::new()),
             },
-            ScopeKind::Scene => match self.config.gestures.get(editor.index).and_then(|rule| rule.scene.clone()) {
-                Some(id) => ScopeDraft::Scene { id },
-                None => return,
-            },
+            ScopeKind::Scene => {
+                let existing = self.config.gestures.get(editor.index).and_then(|rule| rule.scene.clone());
+                let id = existing.or_else(|| self.config.scenes.first().map(|scene| scene.id.clone()));
+                match id {
+                    Some(id) => ScopeDraft::Scene { id },
+                    None => return,
+                }
+            }
         };
         self.set_scope(scope);
+    }
+
+    pub fn set_scope_scene(&mut self, scene_id: String) {
+        if !self.config.scenes.iter().any(|scene| scene.id == scene_id) {
+            return;
+        }
+        self.set_scope(ScopeDraft::Scene { id: scene_id });
     }
 
     pub fn set_scope_field(&mut self, field: ScopeField, value: String) {
         let Some(editor) = self.editor.as_ref() else { return };
         let scope = editor.scope.with_field(field, value);
         self.set_scope(scope);
+    }
+
+    // ── 场景管理 ──────────────────────────────────────────────────
+
+    pub fn set_scene_enabled(&mut self, scene_index: usize, enabled: bool) {
+        if let Some(scene) = self.config.scenes.get_mut(scene_index) {
+            scene.enabled = enabled;
+        }
+        self.refresh();
+    }
+
+    /// 给场景加一条空匹配；返回新匹配下标。
+    pub fn add_scene_match(&mut self, scene_index: usize) -> Option<usize> {
+        let scene = self.config.scenes.get_mut(scene_index)?;
+        scene.matches.push(AppRule::default());
+        let index = scene.matches.len() - 1;
+        self.refresh();
+        Some(index)
+    }
+
+    pub fn remove_scene_match(&mut self, scene_index: usize, match_index: usize) -> bool {
+        let Some(scene) = self.config.scenes.get_mut(scene_index) else {
+            return false;
+        };
+        if match_index >= scene.matches.len() {
+            return false;
+        }
+        scene.matches.remove(match_index);
+        self.refresh();
+        true
+    }
+
+    pub fn set_scene_match_field(&mut self, scene_index: usize, match_index: usize, field: ScopeField, value: String) {
+        let Some(app) = self
+            .config
+            .scenes
+            .get_mut(scene_index)
+            .and_then(|scene| scene.matches.get_mut(match_index))
+        else {
+            return;
+        };
+        let value = optional(&value);
+        match field {
+            ScopeField::Path => app.path = value,
+            ScopeField::Process => app.process = value,
+            ScopeField::AppId => app.app_id = value,
+            ScopeField::Title => app.title = value,
+        }
+        self.refresh();
+    }
+
+    /// 复制场景的匹配列表与其下手势规则为一个新场景，返回新场景下标。
+    pub fn copy_scene(&mut self, scene_index: usize) -> Option<usize> {
+        let source = self.config.scenes.get(scene_index)?.clone();
+        let mut id = format!("{}-copy", source.id);
+        let mut suffix = 2;
+        while self.config.scenes.iter().any(|scene| scene.id == id) {
+            id = format!("{}-copy{}", source.id, suffix);
+            suffix += 1;
+        }
+        let base_name = if source.name.trim().is_empty() { source.id.clone() } else { source.name.clone() };
+        let copied = gesture_core::config::Scene {
+            id: id.clone(),
+            name: format!("{base_name} 副本"),
+            enabled: source.enabled,
+            matches: source.matches.clone(),
+        };
+        let rules: Vec<GestureRule> = self
+            .config
+            .gestures
+            .iter()
+            .filter(|rule| rule.scene.as_deref() == Some(source.id.as_str()))
+            .cloned()
+            .map(|mut rule| {
+                rule.scene = Some(id.clone());
+                rule
+            })
+            .collect();
+        self.config.scenes.push(copied);
+        let new_index = self.config.scenes.len() - 1;
+        self.config.gestures.extend(rules);
+        self.refresh();
+        Some(new_index)
     }
 
     /// 改动作表单：能写成动作就写回配置，写不成就把原因留在面板里，配置不动。
@@ -1330,7 +1537,7 @@ action = { type = "volume", delta = 2 }
     }
 
     #[test]
-    fn search_matches_name_trigger_and_scope_only() {
+    fn search_covers_name_trigger_modifiers_scene_directions_and_action() {
         let config = config();
         assert_eq!(visible_indices(&config, ""), vec![0, 1, 2]);
         assert_eq!(visible_indices(&config, "  "), vec![0, 1, 2]);
@@ -1338,10 +1545,61 @@ action = { type = "volume", delta = 2 }
         assert_eq!(visible_indices(&config, "中键"), vec![1]);
         assert_eq!(visible_indices(&config, "right"), vec![0, 2]);
         assert_eq!(visible_indices(&config, "浏览器"), vec![1]);
+        assert_eq!(visible_indices(&config, "browser"), vec![1]);
         assert_eq!(visible_indices(&config, "other.exe"), vec![2]);
-        // 方向与动作不参与搜索
-        assert!(visible_indices(&config, "→").is_empty());
-        assert!(visible_indices(&config, "音量").is_empty());
+        // 方向（箭头、汉字、字母）、修饰键、只按修饰键与动作都参与搜索
+        assert!(visible_indices(&config, "→").contains(&0));
+        assert!(visible_indices(&config, "右").contains(&0));
+        assert!(visible_indices(&config, "north").contains(&2));
+        assert!(visible_indices(&config, "滚轮前").contains(&1));
+        assert!(visible_indices(&config, "wheel_forward").contains(&1));
+        assert!(visible_indices(&config, "只按修饰键").contains(&1));
+        assert!(visible_indices(&config, "音量").contains(&2));
+        assert!(visible_indices(&config, "关闭").contains(&0));
+        assert!(visible_indices(&config, "搜索框里没有的东西").is_empty());
+    }
+
+    #[test]
+    fn scene_management_keeps_multiple_matches_and_copies_rules() {
+        let mut draft = draft();
+        assert!(draft.config.scenes[0].matches.len() == 1);
+        draft.set_scene_enabled(0, false);
+        assert!(!draft.config.scenes[0].enabled);
+        draft.set_scene_enabled(0, true);
+
+        let match_index = draft.add_scene_match(0).unwrap();
+        assert_eq!(draft.config.scenes[0].matches.len(), 2);
+        draft.set_scene_match_field(0, match_index, ScopeField::Process, "My Game.exe".to_string());
+        assert_eq!(draft.config.scenes[0].matches[1].process.as_deref(), Some("My Game.exe"));
+        draft.set_scene_match_field(0, match_index, ScopeField::Path, "C:\\Games\\My Game.exe".to_string());
+        assert_eq!(draft.config.scenes[0].matches[1].path.as_deref(), Some("C:\\Games\\My Game.exe"));
+        assert!(draft.is_dirty());
+
+        let new_scene = draft.copy_scene(0).unwrap();
+        assert_eq!(draft.config.scenes.len(), 2);
+        assert!(draft.config.scenes[new_scene].name.ends_with("副本"));
+        assert_ne!(draft.config.scenes[new_scene].id, draft.config.scenes[0].id);
+        assert_eq!(draft.config.scenes[new_scene].matches, draft.config.scenes[0].matches);
+        // 原场景下的规则被复制到新场景
+        let copied_scene = draft.config.scenes[new_scene].id.clone();
+        assert!(draft.config.gestures.iter().any(|rule| rule.scene.as_deref() == Some(copied_scene.as_str())));
+        // 删除匹配
+        assert!(draft.remove_scene_match(0, match_index));
+        assert_eq!(draft.config.scenes[0].matches.len(), 1);
+        assert!(!draft.remove_scene_match(0, 99));
+    }
+
+    #[test]
+    fn assigning_a_scene_scope_uses_an_existing_scene() {
+        let mut draft = draft();
+        draft.select(Some(0));
+        draft.set_scope_kind(ScopeKind::Scene);
+        assert_eq!(draft.config.gestures[0].scene.as_deref(), Some("browser"));
+        assert_eq!(draft.config.gestures[0].app, None);
+        draft.set_scope_scene("no-such".to_string());
+        assert_eq!(draft.config.gestures[0].scene.as_deref(), Some("browser"));
+        draft.set_scope_kind(ScopeKind::Global);
+        assert_eq!(draft.config.gestures[0].scene, None);
     }
 
     #[test]

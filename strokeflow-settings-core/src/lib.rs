@@ -39,6 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProce
 
 /// 开发模式下常驻进程的可执行文件名；设置界面只重启与自己同目录的那一个。
 const RESIDENT_EXE: &str = "strokeflow-win.exe";
+/// 打包后的常驻进程文件名（与 strokeflow-gpui.exe 同目录）。
+const PACKAGED_RESIDENT_EXE: &str = "strokeflow.exe";
 
 /// 常驻程序在哪：单文件程序把这个环境变量指向自己，设置界面就知道该找谁。
 pub const RESIDENT_EXE_ENV: &str = "STROKEFLOW_RESIDENT_EXE";
@@ -92,6 +94,24 @@ pub fn load() -> Result<Config, String> {
     // 旧配置里的按应用规则搬进场景；只在内存里，保存时才落盘
     config.migrate_legacy_apps();
     Ok(config)
+}
+
+/// 系统「辅助功能 → 视觉效果 → 动画效果」是否开启；读取只需要只读查询，不改系统设置。
+pub fn system_animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    !ok || enabled != 0
 }
 
 /// 保存前的校验：数值范围、键名、命令、作用范围，以及会让两条规则同时失效的重复。
@@ -302,9 +322,9 @@ pub fn save(config: Config) -> Result<(Config, Option<String>), Issue> {
 /// 保存前把开机自启对齐到配置：提权自启要建或删计划任务，需要一次管理员授权。
 /// 失败或取消时保持原样（把这一项改回系统里实际的样子），返回要告诉用户的原因。
 pub fn apply_autostart(config: &mut Config) -> Option<String> {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe.with_file_name(RESIDENT_EXE),
-        Err(error) => return Some(format!("取不到本程序路径（{error}），开机自启方式没有变更")),
+    let exe = match resident_program_path() {
+        Some(exe) => exe,
+        None => return Some("取不到本程序路径，开机自启方式没有变更".to_string()),
     };
     let want = config.general.auto_start && config.general.auto_start_elevated;
     let have = autostart::installed(&exe);
@@ -624,15 +644,32 @@ pub enum ResidentState {
 
 /// 常驻程序可能是哪些：单文件程序是自己，开发模式还有同目录的 strokeflow-win.exe。
 /// 按顺序找，第一个带得出进程号的就算数。
+fn resident_program_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(RESIDENT_EXE_ENV).filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let current = std::env::current_exe().ok()?;
+    let dev = current.with_file_name(RESIDENT_EXE);
+    if dev.exists() {
+        return Some(dev);
+    }
+    let packaged = current.with_file_name(PACKAGED_RESIDENT_EXE);
+    if packaged.exists() && !same_path(&packaged, &current) {
+        return Some(packaged);
+    }
+    Some(dev)
+}
+
 fn resident_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os(RESIDENT_EXE_ENV) {
+    if let Some(path) = std::env::var_os(RESIDENT_EXE_ENV).filter(|path| !path.is_empty()) {
         candidates.push(PathBuf::from(path));
     }
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name(RESIDENT_EXE);
-        if !candidates.iter().any(|path| same_path(path, &sibling)) {
-            candidates.push(sibling);
+        for sibling in [exe.with_file_name(RESIDENT_EXE), exe.with_file_name(PACKAGED_RESIDENT_EXE)] {
+            if !candidates.iter().any(|path| same_path(path, &sibling)) {
+                candidates.push(sibling);
+            }
         }
     }
     candidates

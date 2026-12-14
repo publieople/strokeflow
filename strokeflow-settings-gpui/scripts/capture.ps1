@@ -8,7 +8,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Out,
     [string]$Exe,
     [string]$Config,
-    [int]$HoldMs = 6000
+    [int]$HoldMs = 6000,
+    [int]$SelectRow = -1,
+    [switch]$SceneManager
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,7 +45,10 @@ Add-Type -AssemblyName System.Drawing
 
 $stderrFile = Join-Path ([System.IO.Path]::GetTempPath()) ("strokeflow-gpui-shot-" + $Page + ".err")
 Remove-Item $stderrFile -ErrorAction SilentlyContinue
-$proc = Start-Process -FilePath $Exe -ArgumentList @('--config', $Config, '--page', $Page, '--no-focus', '--hold-ms', "$HoldMs") -PassThru -RedirectStandardError $stderrFile
+$appArgs = @('--config', $Config, '--page', $Page, '--no-focus', '--hold-ms', "$HoldMs")
+if ($SelectRow -ge 0) { $appArgs += @('--select', "$SelectRow") }
+if ($SceneManager) { $appArgs += '--scene-manager' }
+$proc = Start-Process -FilePath $Exe -ArgumentList $appArgs -PassThru -RedirectStandardError $stderrFile
 
 $deadline = (Get-Date).AddSeconds(25)
 $hwnd = [IntPtr]::Zero

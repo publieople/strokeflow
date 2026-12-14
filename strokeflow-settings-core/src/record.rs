@@ -65,6 +65,10 @@ pub const RECORDING_TRAIL: Rgba = [255, 149, 0, 255];
 pub enum SessionPolicy {
     OneShot,
     Continuous,
+    /// GPUI 新录制流程：连续画、最后一笔为准、直到点「保存录制」或取消；轨迹固定用未识别轨迹颜色。
+    Recording,
+    /// GPUI 测试页试画：一笔定稿，轨迹按识别结果取色并遵循「画未识别轨迹」开关。
+    Trial,
 }
 
 impl SessionPolicy {
@@ -75,7 +79,8 @@ impl SessionPolicy {
     pub fn trail_color(self, display: &DisplayConfig, trigger: TriggerKey) -> Option<Rgba> {
         match self {
             SessionPolicy::OneShot => Some(RECORDING_TRAIL),
-            SessionPolicy::Continuous => display.trail(trigger, false),
+            SessionPolicy::Continuous | SessionPolicy::Trial => display.trail(trigger, false),
+            SessionPolicy::Recording => Some(display.path_color_unrecognized),
         }
     }
 }
@@ -769,11 +774,11 @@ impl SessionDriver {
     fn on_stroke(&mut self) -> bool {
         self.delivered += 1;
         match self.policy {
-            SessionPolicy::OneShot => {
+            SessionPolicy::OneShot | SessionPolicy::Trial => {
                 self.open = false;
                 true
             }
-            SessionPolicy::Continuous => false,
+            SessionPolicy::Continuous | SessionPolicy::Recording => false,
         }
     }
 }
@@ -790,6 +795,26 @@ pub fn start(
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
     start_with(SessionPolicy::OneShot, config, display, execute_on_modifier, on_stroke)
+}
+
+/// GPUI 新录制流程：连续会话（松开只交付预览，最后一笔为准），轨迹固定为未识别颜色。
+pub fn start_recording_preview(
+    config: &RecognizerConfig,
+    display: &DisplayConfig,
+    execute_on_modifier: bool,
+    on_stroke: impl Fn(Stroke) + Send + 'static,
+) -> Result<(), String> {
+    start_with(SessionPolicy::Recording, config, display, execute_on_modifier, on_stroke)
+}
+
+/// 测试页试画一笔：按识别结果取色并遵循显示设置，一笔定稿后会话结束。
+pub fn start_trial(
+    config: &RecognizerConfig,
+    display: &DisplayConfig,
+    execute_on_modifier: bool,
+    on_stroke: impl Fn(Stroke) + Send + 'static,
+) -> Result<(), String> {
+    start_with(SessionPolicy::Trial, config, display, execute_on_modifier, on_stroke)
 }
 
 /// 开始连续录制：会话一直开着，每画完一笔就交付一次，直到 [`cancel`] 为止。
@@ -1438,6 +1463,21 @@ mod tests {
         let mut wrong = recorded.clone();
         wrong.stroke.push(E);
         assert!(!engine_hits(&config, &wrong), "修饰键之后的方向录进去就永远触发不了");
+    }
+
+    #[test]
+    fn the_gpui_recording_policy_is_continuous_and_always_uses_the_unrecognized_colour() {
+        let mut driver = SessionDriver::new(SessionPolicy::Recording);
+        assert!(!driver.on_stroke());
+        assert!(driver.open);
+        let mut off = DisplayConfig::default();
+        off.path_color_unrecognized = [1, 2, 3, 255];
+        off.show_path_unrecognized = false;
+        assert_eq!(SessionPolicy::Recording.trail_color(&off, TriggerKey::Right), Some([1, 2, 3, 255]));
+        assert_eq!(SessionPolicy::Trial.trail_color(&off, TriggerKey::Right), None);
+        let mut trial = SessionDriver::new(SessionPolicy::Trial);
+        assert!(trial.on_stroke());
+        assert!(!trial.open);
     }
 
     #[test]

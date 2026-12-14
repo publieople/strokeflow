@@ -38,6 +38,8 @@ jobs:
       - name: 打包脚本语法检查
         shell: pwsh
         run: |
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile('scripts/package-portable.ps1', [ref]$null, [ref]$errors)
-          if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+          foreach ($script in @('scripts/package-portable.ps1', 'scripts/package-gpui.ps1', 'strokeflow-settings-gpui/scripts/capture.ps1')) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors)
+            if ($errors) { $errors | ForEach-Object { Write-Error ($script + ': ' + $_.Message) }; exit 1 }
+          }

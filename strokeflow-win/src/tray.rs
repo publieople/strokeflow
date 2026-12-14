@@ -310,6 +310,10 @@ fn open_settings(quick_start: bool) {
             if quick_start {
                 command.arg("--quick-start");
             }
+            // 告诉设置界面常驻进程的真实路径：打包后常驻进程可能不叫 strokeflow-win.exe
+            if let Ok(exe) = std::env::current_exe() {
+                command.env(instance::SETTINGS_RESIDENT_ENV, exe);
+            }
             let _ = command.spawn();
         }
     }

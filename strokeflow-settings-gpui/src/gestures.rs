@@ -42,6 +42,7 @@ pub fn visible_rows(draft: &Draft, filter: &SceneFilter) -> Vec<usize> {
 }
 
 /// 列表第 position 个可见行对应的原始规则下标（不是 position 本身）。
+#[allow(dead_code)]
 pub fn display_rule_index(visible: &[usize], position: usize) -> Option<usize> {
     visible.get(position).copied()
 }
