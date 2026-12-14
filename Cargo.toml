@@ -1,4 +1,4 @@
 [workspace]
-members = ["gesture-core", "strokeflow-win", "strokeflow-settings-core", "strokeflow-settings", "strokeflow-settings-iced"]
+members = ["gesture-core", "strokeflow-win", "strokeflow-settings-core", "strokeflow-settings", "strokeflow-settings-iced", "strokeflow-settings-gpui"]
 resolver = "2"
 

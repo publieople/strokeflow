@@ -1,0 +1,6 @@
+# gpui 0.3.0 用了 Rust 1.100.1 才稳定的 std API（DropGuard / trim_prefix_suffix），
+# 整个 workspace 跟着锁到最新 stable。探针目录自带同名文件，也是 1.100.1。
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt"]
