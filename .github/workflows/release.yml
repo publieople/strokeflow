@@ -18,6 +18,8 @@ jobs:
       - name: cargo build
         run: cargo build --workspace --locked
       - name: cargo test
+        env:
+          STROKEFLOW_TEST_ISOLATED: '1'
         run: cargo test --workspace --locked
 
   publish:
