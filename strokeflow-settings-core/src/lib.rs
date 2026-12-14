@@ -201,8 +201,8 @@ pub fn validate_all(config: &Config) -> Vec<Issue> {
                 issues.push(Issue::rule(index, rule, format!("作用范围{reason}{hint}")));
             }
         }
-        // 关掉的规则不占位，两条相同的规则里有一条开着就能触发
-        if rule.enabled {
+        // 关掉的规则不占位；规则所在的场景被停用同样不生效，不参与重复与跨场景冲突校验
+        if rule_effectively_enabled(config, rule) {
             let scope = match (&rule.scene, &rule.app) {
                 (Some(id), _) => id.clone(),
                 (None, Some(app)) => format!("{app:?}"),
@@ -222,7 +222,7 @@ pub fn validate_all(config: &Config) -> Vec<Issue> {
     // 跨场景重叠：两条规则起手键、修饰键、方向都相同，两个场景里又有同一条匹配 → 保存后两条都不触发
     let mut shapes: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
     for (index, rule) in config.gestures.iter().enumerate() {
-        if let (true, Some(id)) = (rule.enabled, rule.scene.as_deref()) {
+        if let Some(id) = rule.scene.as_deref().filter(|_| rule_effectively_enabled(config, rule)) {
             shapes
                 .entry(format!("{:?}|{}|{:?}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke))
                 .or_default()
@@ -246,6 +246,17 @@ pub fn validate_all(config: &Config) -> Vec<Issue> {
         }
     }
     issues
+}
+
+/// 规则是否真的会参与匹配：规则本身启用，且挂了场景时该场景存在并启用。
+fn rule_effectively_enabled(config: &Config, rule: &GestureRule) -> bool {
+    if !rule.enabled {
+        return false;
+    }
+    match &rule.scene {
+        Some(id) => config.scenes.iter().any(|scene| &scene.id == id && scene.enabled),
+        None => true,
+    }
 }
 
 /// 作用范围里写的字段：至少要有一项，且不能有空白串。
@@ -1518,6 +1529,98 @@ action = { type = "window", op = "close" }
         let issue = validate(&config).unwrap_err();
         assert_eq!(issue.rule, Some(1));
         assert!(issue.message.contains("改掉其中一个场景的匹配或手势"), "{}", issue.message);
+    }
+
+    #[test]
+    fn a_disabled_overlapping_copy_is_allowed_and_reenabling_blocks_save() {
+        let mut config = Config::from_toml(
+            r#"
+[[scenes]]
+id = "one"
+match = [{ process = "one.exe" }]
+
+[[scenes]]
+id = "one-copy"
+match = [{ process = "one.exe" }]
+
+[[gestures]]
+scene = "one"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "one-copy"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        let window = WindowInfo { process: Some("one.exe".into()), ..Default::default() };
+        // 两个场景都启用且匹配重叠：保存被拦、运行期并列不触发
+        assert!(validate(&config).is_err());
+        assert!(config.lookup(&[E], &[], TriggerKey::Right, &window).is_none());
+        assert!(matches!(
+            crate::matching::match_gesture(&config, TriggerKey::Right, &[], &[E], &window),
+            crate::matching::GestureMatch::Ambiguous
+        ));
+
+        // 停用重叠副本：按有效启用状态校验应放行，运行期只触发原规则
+        config.scenes[1].enabled = false;
+        validate(&config).unwrap();
+        let hit = config.lookup(&[E], &[], TriggerKey::Right, &window).expect("停用副本后原规则应触发");
+        assert_eq!(hit.scene.as_deref(), Some("one"));
+        let dir = temp_dir("disabled-copy");
+        let path = dir.join("config.toml");
+        save_to(&path, &config).unwrap();
+        let mut saved = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        validate(&saved).unwrap();
+        assert_eq!(saved.lookup(&[E], &[], TriggerKey::Right, &window).and_then(|rule| rule.scene.clone()).as_deref(), Some("one"));
+
+        // 重新启用时实际冲突要被拦下，运行期仍是并列不触发
+        saved.scenes[1].enabled = true;
+        let issue = validate(&saved).unwrap_err();
+        assert!(issue.message.contains("可能命中同一个窗口"), "{}", issue.message);
+        assert!(saved.lookup(&[E], &[], TriggerKey::Right, &window).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_app_scope_survives_migration_save_and_reload_without_widening() {
+        let mut config = Config::from_toml(
+            r#"
+[[scenes]]
+id = "one"
+name = "one.exe"
+match = [{ process = "one.exe" }, { process = "two.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "one.exe" }
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        config.migrate_legacy_apps();
+        assert!(config.gestures[0].app.is_none(), "迁移后应落成单匹配场景，不再保留混合写法");
+        assert_ne!(config.gestures[0].scene.as_deref(), Some("one"), "不能并进含两个程序的旧场景");
+        let dir = temp_dir("app-scope-reload");
+        let path = dir.join("config.toml");
+        save_to(&path, &config).unwrap();
+        let mut reopened = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        reopened.migrate_legacy_apps();
+        validate(&reopened).unwrap();
+        let one = WindowInfo { process: Some("one.exe".into()), ..Default::default() };
+        let two = WindowInfo { process: Some("two.exe".into()), ..Default::default() };
+        assert!(reopened.lookup(&[E], &[], TriggerKey::Right, &one).is_some());
+        assert!(reopened.lookup(&[E], &[], TriggerKey::Right, &two).is_none(), "保存再读后 two.exe 不应被触发");
+        assert_eq!(reopened, config, "反复读取必须幂等");
+        // 再保存一次也不应变成旧的多匹配场景
+        let second = dir.join("config2.toml");
+        save_to(&second, &reopened).unwrap();
+        let text = std::fs::read_to_string(&second).unwrap();
+        assert!(text.contains("scene = "), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn titled_scenes(first: &str, second: &str) -> Config {

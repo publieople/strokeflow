@@ -24,14 +24,19 @@ pub fn load_or_create() -> Config {
                 eprintln!("strokeflow: 建配置目录失败（{error}）");
             }
         }
-        match std::fs::write(&path, DEFAULT_CONFIG) {
+        // 落盘的默认配置也先迁移成场景形式：首次打开、重开与引擎看到同一份配置
+        let initial = defaults();
+        match std::fs::write(&path, initial.to_toml()) {
             Ok(()) => eprintln!("strokeflow: 已生成默认配置 {}", path.display()),
             Err(error) => eprintln!("strokeflow: 写默认配置失败（{error}）"),
         }
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => match Config::from_toml(&text) {
-            Ok(config) => config,
+            Ok(mut config) => {
+                config.migrate_legacy_apps();
+                config
+            }
             Err(error) => {
                 eprintln!("strokeflow: 配置解析失败（{error}），改用内置默认配置");
                 defaults()
@@ -45,7 +50,9 @@ pub fn load_or_create() -> Config {
 }
 
 fn defaults() -> Config {
-    gesture_core::defaults::default_config()
+    let mut config = gesture_core::defaults::default_config();
+    config.migrate_legacy_apps();
+    config
 }
 
 #[cfg(test)]
@@ -106,7 +113,15 @@ mod tests {
         assert!(!path.exists());
         let first = load_or_create();
         assert_eq!(first, defaults());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+        // 首次创建立刻就是场景形式：66 条规则、3 个场景，和重开与界面一致
+        assert_eq!(first.gestures.len(), 66);
+        assert_eq!(first.scenes.len(), 3);
+        assert_eq!(first.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 14);
+        assert!(first.gestures.iter().all(|rule| rule.app.is_none()));
+        let created = std::fs::read_to_string(&path).unwrap();
+        let parsed = Config::from_toml(&created).unwrap();
+        assert_eq!(parsed, first, "首次落盘内容必须和返回的配置一致");
+        assert_eq!(load_or_create(), first, "再次打开必须和首次一致");
 
         // 用户改过的配置不能被重新生成覆盖
         let mut edited = defaults();
@@ -116,6 +131,23 @@ mod tests {
         assert_ne!(second, defaults());
         assert_eq!(second.gestures[0].stroke, vec![NW]);
         assert_eq!(second.gestures.len(), 66);
+        assert_eq!(second.scenes.len(), 3);
+
+        // 旧文件（按应用匹配、没有场景）热加载同样迁移，且不会扩权
+        let legacy = r#"
+[[scenes]]
+id = "multi"
+match = [{ process = "one.exe" }, { process = "two.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "one.exe" }
+action = { type = "window", op = "minimize" }
+"#;
+        std::fs::write(&path, legacy).unwrap();
+        let migrated = load_or_create();
+        let two = WindowInfo { process: Some("two.exe".into()), ..Default::default() };
+        assert!(migrated.lookup(&[E], &[], TriggerKey::Right, &two).is_none());
 
         // 坏掉的配置退回内置默认配置，而不是让手势整体失效
         std::fs::write(&path, "这不是 TOML").unwrap();

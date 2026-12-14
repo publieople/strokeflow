@@ -63,12 +63,12 @@ pub fn check_conflicts(config: &Config, draft: &GestureRule, editing: Option<usi
             message: "这一笔什么都不算：不移动，也没有组合键".to_string(),
         });
     }
-    if !draft.enabled {
+    if !rule_effectively_enabled(config, draft) {
         return found;
     }
     let mask = modifier_mask(&draft.modifiers);
     for (index, other) in config.gestures.iter().enumerate() {
-        if Some(index) == editing || !other.enabled {
+        if Some(index) == editing || !rule_effectively_enabled(config, other) {
             continue;
         }
         if other.trigger != draft.trigger || modifier_mask(&other.modifiers) != mask {
@@ -109,6 +109,17 @@ pub fn check_conflicts(config: &Config, draft: &GestureRule, editing: Option<usi
         }
     }
     found
+}
+
+/// 规则是否真的生效：自身启用，且场景存在且启用。
+fn rule_effectively_enabled(config: &Config, rule: &GestureRule) -> bool {
+    if !rule.enabled {
+        return false;
+    }
+    match &rule.scene {
+        Some(id) => config.scenes.iter().any(|scene| &scene.id == id && scene.enabled),
+        None => true,
+    }
 }
 
 /// 作用范围的比较键：与 [`crate::validate`] 的重复检查同一套口径（场景 id、按应用匹配、全局）。
@@ -314,6 +325,40 @@ action = { type = "window", op = "close" }
         let mut saved = config.clone();
         saved.gestures.push(draft);
         assert_eq!(validate(&saved).unwrap_err().rule, Some(1));
+    }
+
+    #[test]
+    fn a_disabled_copy_scene_is_not_a_conflict_until_reenabled() {
+        let mut config = config_of(
+            r#"
+[[scenes]]
+id = "one"
+match = [{ process = "chrome.exe" }]
+
+[[scenes]]
+id = "one-copy"
+enabled = false
+match = [{ process = "chrome.exe" }]
+
+[[gestures]]
+scene = "one"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "one-copy"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#,
+        );
+        // 停在停用副本上编辑：冲突检查不算与它冲突
+        assert!(check_conflicts(&config, &config.gestures[1], Some(1)).is_empty());
+        // 其他启用规则也不会和停用副本报告冲突
+        assert!(check_conflicts(&config, &config.gestures[0], Some(0)).is_empty());
+        // 副本重新启用后：实际冲突恢复
+        config.scenes[1].enabled = true;
+        let conflicts = check_conflicts(&config, &config.gestures[1], Some(1));
+        assert!(conflicts.iter().any(|conflict| conflict.kind == ConflictKind::CrossScene));
     }
 
     #[test]

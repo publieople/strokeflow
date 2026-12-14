@@ -64,7 +64,10 @@ fn read(path: &Path) -> Result<Config, String> {
             // 空文件多半是别的程序刚截断还没写完：解析它会得到一份没有手势的合法配置
             Ok(text) if text.trim().is_empty() => error = "配置文件是空的".to_string(),
             Ok(text) => match Config::from_toml(&text) {
-                Ok(config) => return Ok(config),
+                Ok(mut config) => {
+                    config.migrate_legacy_apps();
+                    return Ok(config);
+                }
                 Err(reason) => error = format!("配置解析失败（{reason}）"),
             },
             Err(reason) => error = format!("读配置失败（{reason}）"),

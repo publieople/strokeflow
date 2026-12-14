@@ -383,8 +383,11 @@ impl Config {
         toml::to_string_pretty(self).expect("配置一定可序列化")
     }
 
-    /// 把旧的按应用规则搬进场景：同一条 AppRule 共用一个场景。
-    /// 只改内存里的这份，保存时才落盘。
+    /// 把旧的按应用规则搬进场景。
+    ///
+    /// 只有「已启用且只挂这一条相同匹配」的场景才能直接复用：复用多匹配场景会把
+    /// 单应用限制悄悄扩成整组程序，复用的场景若已停用会把原本生效的规则变成不触发。
+    /// 其余情况新建一个只含该匹配的场景，行为与旧配置一致，且重复迁移结果不变。
     pub fn migrate_legacy_apps(&mut self) {
         let mut gestures = std::mem::take(&mut self.gestures);
         let mut scenes = std::mem::take(&mut self.scenes);
@@ -394,7 +397,9 @@ impl Config {
                 continue;
             }
             let Some(app) = rule.app.take() else { continue };
-            let id = match scenes.iter().find(|scene| scene.matches.iter().any(|known| same_matcher(known, &app))) {
+            let id = match scenes.iter().find(|scene| {
+                scene.enabled && scene.matches.len() == 1 && same_matcher(&scene.matches[0], &app)
+            }) {
                 Some(scene) => scene.id.clone(),
                 None => {
                     let id = free_scene_id(&scenes, &app);
@@ -1050,6 +1055,83 @@ action = { type = "window", op = "close" }
         let text = cfg.to_toml();
         assert!(!text.contains("app = "), "{text}");
         assert_eq!(Config::from_toml(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn migration_never_widens_single_app_scope_and_is_idempotent() {
+        // 场景已经挂了 one.exe 和 two.exe；旧规则只限 one.exe：迁移不能把它并进多匹配场景而扩权
+        let mut cfg = Config::from_toml(
+            r#"
+[[scenes]]
+id = "one"
+name = "one.exe"
+match = [{ process = "one.exe" }, { process = "two.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "one.exe" }
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        cfg.migrate_legacy_apps();
+        assert_eq!(cfg.gestures.len(), 1);
+        assert!(cfg.gestures[0].app.is_none());
+        assert_ne!(cfg.gestures[0].scene.as_deref(), Some("one"));
+        let new_scene = cfg.scenes.iter().find(|scene| scene.id == cfg.gestures[0].scene.clone().unwrap()).unwrap();
+        assert_eq!(new_scene.matches.len(), 1);
+        assert_eq!(new_scene.matches[0].process.as_deref(), Some("one.exe"));
+        let one = WindowInfo { process: Some("one.exe".into()), ..Default::default() };
+        let two = WindowInfo { process: Some("two.exe".into()), ..Default::default() };
+        assert!(cfg.lookup(&[E], &[], TriggerKey::Right, &one).is_some());
+        assert!(cfg.lookup(&[E], &[], TriggerKey::Right, &two).is_none(), "迁移后 two.exe 不应被扩权命中");
+        let once = cfg.clone();
+        cfg.migrate_legacy_apps();
+        assert_eq!(cfg, once, "重复迁移必须幂等");
+        let text = cfg.to_toml();
+        let mut reloaded = Config::from_toml(&text).unwrap();
+        reloaded.migrate_legacy_apps();
+        assert_eq!(reloaded, cfg, "保存再读并再次迁移后配置不变");
+        assert!(reloaded.lookup(&[E], &[], TriggerKey::Right, &two).is_none());
+
+        // 已启用且恰好只有这一条匹配的场景可以直接复用
+        let mut exact = Config::from_toml(
+            r#"
+[[scenes]]
+id = "chrome"
+name = "Chrome.exe"
+match = [{ process = "chrome.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "CHROME.EXE" }
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        exact.migrate_legacy_apps();
+        assert_eq!(exact.scenes.len(), 1);
+        assert_eq!(exact.gestures[0].scene.as_deref(), Some("chrome"));
+
+        // 同匹配但已停用的场景不能吞掉原本启用的旧规则
+        let mut disabled = Config::from_toml(
+            r#"
+[[scenes]]
+id = "off"
+enabled = false
+match = [{ process = "one.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "one.exe" }
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        disabled.migrate_legacy_apps();
+        assert_eq!(disabled.scenes.len(), 2);
+        assert_ne!(disabled.gestures[0].scene.as_deref(), Some("off"));
+        assert!(disabled.lookup(&[E], &[], TriggerKey::Right, &one).is_some());
     }
 
     #[test]

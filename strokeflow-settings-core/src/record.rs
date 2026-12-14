@@ -21,7 +21,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gesture_core::config::{
-    DisplayConfig, GestureRule, Modifier, RecognizerConfig, Rgba, TriggerKey, WHEEL_MODIFIER_INTERVAL_MS,
+    Config, DisplayConfig, GestureRule, Modifier, RecognizerConfig, Rgba, TriggerKey, WindowInfo,
+    WHEEL_MODIFIER_INTERVAL_MS,
 };
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
@@ -43,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
+use crate::matching::{GestureMatch, match_gesture};
 use crate::{any_resident_running, config_dir_key, fnv1a, wide};
 
 /// 等常驻进程确认暂停的时间上限。
@@ -76,13 +78,51 @@ impl SessionPolicy {
     ///
     /// 一笔定稿强制画：录制时必须看得见自己画到哪了，不看显示设置里的轨迹开关。
     /// 连续录制沿用显示设置：旧界面原来的行为，保持不变。
-    pub fn trail_color(self, display: &DisplayConfig, trigger: TriggerKey) -> Option<Rgba> {
+    pub fn trail_color(self, display: &DisplayConfig, trigger: TriggerKey, recognized: bool) -> Option<Rgba> {
         match self {
             SessionPolicy::OneShot => Some(RECORDING_TRAIL),
-            SessionPolicy::Continuous | SessionPolicy::Trial => display.trail(trigger, false),
+            SessionPolicy::Continuous => display.trail(trigger, false),
+            // 录制期间即使命中已有手势、或关掉普通「未识别轨迹」开关，也固定用未识别颜色回显
             SessionPolicy::Recording => Some(display.path_color_unrecognized),
+            // 试画按实际命中取色：命中用该起手键颜色，未命中用未识别颜色并遵循开关
+            SessionPolicy::Trial => display.trail(trigger, recognized),
         }
     }
+}
+
+/// 试画时的匹配上下文：按当前草稿配置和模拟窗口判断这一笔是否真的命中。
+#[derive(Debug, Clone)]
+pub struct TrialContext {
+    pub rules: Config,
+    pub window: WindowInfo,
+}
+
+impl TrialContext {
+    pub fn recognized(&self, snapshot: &Recorded) -> bool {
+        matches!(
+            match_gesture(&self.rules, snapshot.trigger, &snapshot.modifiers, &snapshot.stroke, &self.window),
+            GestureMatch::Hit(_)
+        )
+    }
+
+    /// 这一笔在当前快照下该画成什么颜色；遵循显示开关。
+    pub fn trail_color(&self, display: &DisplayConfig, snapshot: &Recorded) -> Option<Rgba> {
+        SessionPolicy::Trial.trail_color(display, snapshot.trigger, self.recognized(snapshot))
+    }
+}
+
+/// 试画一笔的轨迹颜色（纯函数，测试与界面对拍用）：命中用起手键颜色，未命中按未识别规则。
+pub fn trial_trail_color(
+    rules: &Config,
+    window: &WindowInfo,
+    display: &DisplayConfig,
+    snapshot: &Recorded,
+) -> Option<Rgba> {
+    let recognized = matches!(
+        match_gesture(rules, snapshot.trigger, &snapshot.modifiers, &snapshot.stroke, window),
+        GestureMatch::Hit(_)
+    );
+    SessionPolicy::Trial.trail_color(display, snapshot.trigger, recognized)
 }
 
 /// 录到的一条规则：起手键、方向序列与修饰键。
@@ -355,6 +395,11 @@ impl Recorder {
 
     fn stay(&self) -> Duration {
         Duration::from_millis(self.config.stay_timeout_ms)
+    }
+
+    /// 当前正在画的一笔的快照（还没有按下起手键时是 None）。
+    pub fn current(&self) -> Option<Recorded> {
+        self.active.as_ref().map(Active::recorded)
     }
 
     /// 按下一个鼠标键：还没起手时右键、中键、侧键起手，左键不是起手键、忽略；
@@ -794,7 +839,7 @@ pub fn start(
     execute_on_modifier: bool,
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
-    start_with(SessionPolicy::OneShot, config, display, execute_on_modifier, on_stroke)
+    start_with(SessionPolicy::OneShot, config, display, execute_on_modifier, None, on_stroke)
 }
 
 /// GPUI 新录制流程：连续会话（松开只交付预览，最后一笔为准），轨迹固定为未识别颜色。
@@ -804,17 +849,26 @@ pub fn start_recording_preview(
     execute_on_modifier: bool,
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
-    start_with(SessionPolicy::Recording, config, display, execute_on_modifier, on_stroke)
+    start_with(SessionPolicy::Recording, config, display, execute_on_modifier, None, on_stroke)
 }
 
-/// 测试页试画一笔：按识别结果取色并遵循显示设置，一笔定稿后会话结束。
+/// 测试页试画一笔：按规则与当前模拟窗口的实际命中结果取色并遵循显示设置，一笔定稿后会话结束。
 pub fn start_trial(
-    config: &RecognizerConfig,
+    rules: &Config,
+    window: &WindowInfo,
     display: &DisplayConfig,
     execute_on_modifier: bool,
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
-    start_with(SessionPolicy::Trial, config, display, execute_on_modifier, on_stroke)
+    let trial = TrialContext { rules: rules.clone(), window: window.clone() };
+    start_with(
+        SessionPolicy::Trial,
+        &rules.recognizer,
+        display,
+        execute_on_modifier,
+        Some(trial),
+        on_stroke,
+    )
 }
 
 /// 开始连续录制：会话一直开着，每画完一笔就交付一次，直到 [`cancel`] 为止。
@@ -828,7 +882,7 @@ pub fn start_continuous(
     execute_on_modifier: bool,
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
-    start_with(SessionPolicy::Continuous, config, display, execute_on_modifier, on_stroke)
+    start_with(SessionPolicy::Continuous, config, display, execute_on_modifier, None, on_stroke)
 }
 
 /// 按策略开始录制：两种生命周期共用这一份实现。
@@ -837,6 +891,7 @@ fn start_with(
     config: &RecognizerConfig,
     display: &DisplayConfig,
     execute_on_modifier: bool,
+    trial: Option<TrialContext>,
     on_stroke: impl Fn(Stroke) + Send + 'static,
 ) -> Result<(), String> {
     let mut slot = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -858,6 +913,7 @@ fn start_with(
     let flag = Arc::clone(&stop);
     let config = config.clone();
     let display = display.clone();
+    let trial_color_key = display.clone();
     let handle = std::thread::Builder::new()
         .name("strokeflow-record".into())
         .spawn(move || {
@@ -866,6 +922,15 @@ fn start_with(
             let mut recorder = Recorder::new(config.clone(), execute_on_modifier);
             let mut driver = SessionDriver::new(policy);
             let mut finished: Option<Stroke> = None;
+            let mut last_color: Option<Option<Rgba>> = None;
+            let session_color = |recorder: &Recorder, trigger: TriggerKey| -> Option<Rgba> {
+                match (&trial, recorder.current()) {
+                    (Some(context), Some(snapshot)) => {
+                        SessionPolicy::Trial.trail_color(&trial_color_key, snapshot.trigger, context.recognized(&snapshot))
+                    }
+                    _ => policy.trail_color(&trial_color_key, trigger, false),
+                }
+            };
             loop {
                 if flag.load(Ordering::SeqCst) {
                     break;
@@ -883,10 +948,22 @@ fn start_with(
                             Fed::Started { point, trigger } => {
                                 // 新的一笔：轨迹从起点重新开始；画不画、画成什么颜色按策略来
                                 let _ = draw.send(DrawCmd::Begin(point));
-                                let _ = draw.send(DrawCmd::Color(policy.trail_color(&display, trigger)));
+                                let color = session_color(&recorder, trigger);
+                                let _ = draw.send(DrawCmd::Color(color));
+                                last_color = Some(color);
                             }
                             Fed::Moved(point) => {
                                 let _ = draw.send(DrawCmd::Point(point));
+                                if trial.is_some() {
+                                    // 试画每移动一步按当前实际命中重算颜色（与普通识别一致）
+                                    if let Some(snapshot) = recorder.current() {
+                                        let color = session_color(&recorder, snapshot.trigger);
+                                        if last_color != Some(color) {
+                                            let _ = draw.send(DrawCmd::Color(color));
+                                            last_color = Some(color);
+                                        }
+                                    }
+                                }
                             }
                             Fed::Finished(stroke) => {
                                 let _ = draw.send(DrawCmd::End { fade: false });
@@ -898,7 +975,17 @@ fn start_with(
                                 // 连续录制：这一笔立刻交付，会话继续开着等下一笔
                                 on_stroke(stroke);
                             }
-                            Fed::Nothing => {}
+                            Fed::Nothing => {
+                                if trial.is_some() {
+                                    if let Some(snapshot) = recorder.current() {
+                                        let color = session_color(&recorder, snapshot.trigger);
+                                        if last_color != Some(color) {
+                                            let _ = draw.send(DrawCmd::Color(color));
+                                            last_color = Some(color);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -1473,8 +1560,12 @@ mod tests {
         let mut off = DisplayConfig::default();
         off.path_color_unrecognized = [1, 2, 3, 255];
         off.show_path_unrecognized = false;
-        assert_eq!(SessionPolicy::Recording.trail_color(&off, TriggerKey::Right), Some([1, 2, 3, 255]));
-        assert_eq!(SessionPolicy::Trial.trail_color(&off, TriggerKey::Right), None);
+        assert_eq!(SessionPolicy::Recording.trail_color(&off, TriggerKey::Right, false), Some([1, 2, 3, 255]));
+        // 试画未命中且关闭未识别轨迹时不画；命中时按起手键颜色画（不看未识别开关）
+        assert_eq!(SessionPolicy::Trial.trail_color(&off, TriggerKey::Right, false), None);
+        off.show_path_right = true;
+        off.path_color_right = [4, 5, 6, 255];
+        assert_eq!(SessionPolicy::Trial.trail_color(&off, TriggerKey::Right, true), Some([4, 5, 6, 255]));
         let mut trial = SessionDriver::new(SessionPolicy::Trial);
         assert!(trial.on_stroke());
         assert!(!trial.open);
@@ -1511,13 +1602,15 @@ mod tests {
         };
         // 一笔定稿：显示设置把轨迹全关掉也照样画
         for trigger in [TriggerKey::Right, TriggerKey::Middle, TriggerKey::X1, TriggerKey::X2] {
-            assert_eq!(SessionPolicy::OneShot.trail_color(&off, trigger), Some(RECORDING_TRAIL));
+            assert_eq!(SessionPolicy::OneShot.trail_color(&off, trigger, false), Some(RECORDING_TRAIL));
         }
+        // 录制期间固定用未识别颜色：即使命中、即使关掉普通未识别轨迹开关也要看得见
+        assert_eq!(SessionPolicy::Recording.trail_color(&off, TriggerKey::Right, true), Some(off.path_color_unrecognized));
         // 连续录制：沿用显示设置，旧界面原来的行为不变
-        assert_eq!(SessionPolicy::Continuous.trail_color(&off, TriggerKey::Right), None);
+        assert_eq!(SessionPolicy::Continuous.trail_color(&off, TriggerKey::Right, false), None);
         let on = DisplayConfig { show_path_right: true, ..Default::default() };
         assert_eq!(
-            SessionPolicy::Continuous.trail_color(&on, TriggerKey::Right),
+            SessionPolicy::Continuous.trail_color(&on, TriggerKey::Right, false),
             on.trail(TriggerKey::Right, false)
         );
     }
@@ -1565,5 +1658,102 @@ mod tests {
         assert!(driver.on_stroke(), "一笔定稿：交完就结束会话");
         assert!(!driver.open);
         assert_eq!(driver.delivered, 1);
+    }
+
+    #[test]
+    fn real_recorder_reports_blank_stroke_as_none_and_keeps_modifier_only_stroke() {
+        let config = RecognizerConfig {
+            min_segment_px: 24.0,
+            initial_move_px: 4.0,
+            initial_stay_timeout_ms: 0,
+            stay_timeout_ms: 0,
+            fuzz: 0,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        // 按下没移动就松开：空笔交付 recorded = None（界面据此清掉上一笔预览并阻断保存）
+        let mut blank = Recorder::new(config.clone(), false);
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        assert!(matches!(feed(&mut blank, down, now, 24.0), Fed::Started { .. }));
+        let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 500.0) };
+        let Fed::Finished(stroke) = feed(&mut blank, up, now + Duration::from_secs(10), 24.0) else {
+            panic!("松开应结束这一笔");
+        };
+        assert!(stroke.recorded.is_none(), "空笔不能返回上一笔或空记录");
+        assert!(stroke.note.as_deref().is_some_and(|note| note.contains("什么都没录到")));
+
+        // 右键 + 滚轮前：没有方向但修饰键有效，应交付可用的 Recorded
+        let mut wheel = Recorder::new(config, false);
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        feed(&mut wheel, down, now, 24.0);
+        feed(&mut wheel, Event::Wheel(Modifier::WheelForward), now + Duration::from_millis(120), 24.0);
+        let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 500.0) };
+        let Fed::Finished(stroke) = feed(&mut wheel, up, now + Duration::from_secs(60), 24.0) else {
+            panic!("松开应结束这一笔");
+        };
+        let recorded = stroke.recorded.expect("右键+滚轮前应录到有效组合");
+        assert!(recorded.stroke.is_empty());
+        assert!(recorded.modifiers.contains(&Modifier::WheelForward));
+    }
+
+    #[test]
+    fn trial_color_follows_the_actual_hit_while_recording_stays_unrecognized() {
+        let rules = Config::from_toml(
+            r#"
+[recognizer]
+fuzz = 0
+
+[[gestures]]
+stroke = ["E"]
+name = "右"
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let window = WindowInfo::default();
+        let mut display = DisplayConfig {
+            show_path_right: true,
+            show_path_unrecognized: false,
+            path_color_right: [47, 91, 255, 255],
+            path_color_unrecognized: [9, 8, 7, 255],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let config = RecognizerConfig {
+            min_segment_px: 24.0,
+            initial_move_px: 4.0,
+            initial_stay_timeout_ms: 0,
+            stay_timeout_ms: 0,
+            fuzz: 0,
+            ..Default::default()
+        };
+        let mut rec = Recorder::new(config, false);
+        rec.down(Some(TriggerKey::Right), at(500.0, 500.0), vec![], 24.0, now);
+        for step in 1..=8 {
+            rec.moved_to(at(500.0 + step as f64 * 20.0, 500.0), now + Duration::from_millis(step * 10));
+        }
+        let snapshot = rec.current().expect("正在画的一笔应有快照");
+        assert_eq!(snapshot.stroke, vec![E]);
+        // 命中：即使用户关掉了「画未识别轨迹」，仍按右键颜色画
+        assert_eq!(trial_trail_color(&rules, &window, &display, &snapshot), Some([47, 91, 255, 255]));
+        // 未命中：关闭未识别轨迹时不画；打开后用未识别颜色
+        let mut missed = snapshot.clone();
+        missed.stroke = vec![N];
+        assert_eq!(trial_trail_color(&rules, &window, &display, &missed), None);
+        display.show_path_unrecognized = true;
+        assert_eq!(trial_trail_color(&rules, &window, &display, &missed), Some([9, 8, 7, 255]));
+        // 命中但该起手键的轨迹开关关闭：不画
+        let off = DisplayConfig { show_path_right: false, show_path_unrecognized: true, ..display.clone() };
+        assert_eq!(trial_trail_color(&rules, &window, &off, &snapshot), None);
+        // 录制期间无论是否命中、无论普通未识别轨迹开关，都固定用未识别颜色
+        display.show_path_unrecognized = false;
+        assert_eq!(
+            SessionPolicy::Recording.trail_color(&display, TriggerKey::Right, true),
+            Some([9, 8, 7, 255])
+        );
+        assert_eq!(
+            SessionPolicy::Recording.trail_color(&display, TriggerKey::Right, false),
+            Some([9, 8, 7, 255])
+        );
     }
 }

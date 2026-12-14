@@ -381,11 +381,35 @@ fn group_rows(
     matched: &[usize],
     force_expand: bool,
     expanded_groups: &BTreeSet<String>,
+    follow_matched_order: bool,
 ) -> Vec<GestureRow> {
-    let mut order: Vec<(String, &str, bool)> = vec![(group_key(None), "全局", true)];
-    for scene in &config.scenes {
-        let name = if scene.name.trim().is_empty() { scene.id.as_str() } else { scene.name.as_str() };
-        order.push((group_key(Some(&scene.id)), name, scene.enabled));
+    let mut order: Vec<(String, &str, bool)> = Vec::new();
+    if follow_matched_order {
+        // 按场景排序时，组顺序跟随排序后的命中顺序（升序/降序都会变），而不是固定配置顺序
+        for raw in matched {
+            let Some(rule) = config.gestures.get(*raw) else { continue };
+            let key = group_key(rule.scene.as_deref());
+            if order.iter().any(|(known, _, _)| *known == key) {
+                continue;
+            }
+            match rule.scene.as_deref() {
+                None => order.push((key, "全局", true)),
+                Some(id) => {
+                    let scene = config.scenes.iter().find(|scene| scene.id == id);
+                    let label = scene
+                        .map(|scene| if scene.name.trim().is_empty() { scene.id.as_str() } else { scene.name.as_str() })
+                        .unwrap_or(id);
+                    let enabled = scene.is_some_and(|scene| scene.enabled);
+                    order.push((key, label, enabled));
+                }
+            }
+        }
+    } else {
+        order.push((group_key(None), "全局", true));
+        for scene in &config.scenes {
+            let name = if scene.name.trim().is_empty() { scene.id.as_str() } else { scene.name.as_str() };
+            order.push((group_key(Some(&scene.id)), name, scene.enabled));
+        }
     }
     let mut items = Vec::new();
     for (key, label, enabled) in order {
@@ -582,7 +606,20 @@ impl AppShell {
 
     fn display_items(&self) -> Vec<GestureRow> {
         let force_expand = !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All;
-        group_rows(&self.draft.config, &self.visible(), force_expand, &self.expanded_groups)
+        let follow_matched_order = self.sort_mode == SortMode::Scene;
+        group_rows(
+            &self.draft.config,
+            &self.visible(),
+            force_expand,
+            &self.expanded_groups,
+            follow_matched_order,
+        )
+    }
+
+    /// 当前列表里真正看得见且选中的规则；被筛选、折叠或排序藏起来的规则不能拿来删除/复制。
+    fn visible_selected(&self) -> Option<usize> {
+        let selected = self.draft.selected()?;
+        self.display_rule_indices().contains(&selected).then_some(selected)
     }
 
     fn display_rule_indices(&self) -> Vec<usize> {
@@ -742,6 +779,12 @@ impl AppShell {
         self.name.update(cx, |state, cx| state.set_value(String::new(), window, cx));
     }
 
+    fn clear_action_editor_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.action_input, &self.scope_path, &self.scope_process, &self.scope_title] {
+            input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
+    }
+
     /// 筛选变化后，如果选中的规则已经不在可见列表里，就取消选中并清空名称框。
     fn clear_selection_if_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.visible();
@@ -817,7 +860,7 @@ impl AppShell {
             (Some(current), Some(saved)) => current != saved,
             (Some(_), None) => true,
             _ => false,
-        };
+        } || self.draft.has_pending_action(raw);
         if changed {
             self.dirty_rules.insert(raw);
         } else {
@@ -887,7 +930,13 @@ impl AppShell {
     }
 
     fn copy_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw) = self.active_selected() else { return };
+        let Some(raw) = self.visible_selected() else {
+            if self.draft.selected().is_some() {
+                self.set_status("选中的规则当前不在列表里，不能复制", StatusKind::Warn);
+                cx.notify();
+            }
+            return;
+        };
         let Some(new_index) = self.draft.copy_rule(raw) else { return };
         self.note_draft_changed();
         self.shift_dirty_for_insert(new_index);
@@ -902,22 +951,45 @@ impl AppShell {
     }
 
     fn delete_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw) = self.active_selected() else { return };
+        let Some(raw) = self.visible_selected() else {
+            if self.draft.selected().is_some() {
+                self.set_status("选中的规则当前不在列表里，不能删除", StatusKind::Warn);
+                cx.notify();
+            }
+            return;
+        };
+        let displayed_before = self.display_rule_indices();
+        let position = displayed_before.iter().position(|&index| index == raw).unwrap_or(0);
         self.inline_rename = None;
         self.draft.delete_rule(raw);
         self.note_draft_changed();
         self.shift_dirty_for_delete(raw);
-        let remaining = self.draft.config.gestures.len();
-        if remaining > 0 {
-            let neighbor = raw.min(remaining - 1);
-            self.draft.select(Some(neighbor));
-            self.sync_inputs(window, cx);
-            if let Some(position) = self.display_position(neighbor) {
-                self.list_scroll.scroll_to_item(position, ScrollStrategy::Center);
-            }
+        // 删除后按「当前筛选/排序/折叠后的可见顺序」选邻居；没有可见项就清选，绝不落到隐藏规则上
+        let displayed_after = self.display_rule_indices();
+        let neighbor = if displayed_after.is_empty() {
+            None
+        } else if position < displayed_after.len() {
+            Some(displayed_after[position])
+        } else if position > 0 {
+            displayed_after.get(position - 1).copied()
         } else {
-            self.clear_name_input(window, cx);
-            self.sync_rule_editor_inputs(window, cx);
+            None
+        };
+        match neighbor {
+            Some(neighbor) => {
+                self.draft.select(Some(neighbor));
+                self.sync_inputs(window, cx);
+                if let Some(item) = self.display_position(neighbor) {
+                    self.list_scroll.scroll_to_item(item, ScrollStrategy::Center);
+                }
+            }
+            None => {
+                self.clear_name_input(window, cx);
+                self.clear_action_editor_inputs(window, cx);
+                self.set_status("已删除 1 条；当前筛选下没有可见规则（可「放弃修改」还原）", StatusKind::Info);
+                cx.notify();
+                return;
+            }
         }
         self.set_status("已删除 1 条（可「放弃修改」还原）", StatusKind::Info);
         cx.notify();
@@ -1335,6 +1407,16 @@ impl AppShell {
         cx.notify();
     }
 
+    fn add_scene_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.draft.add_scene();
+        self.scene_selected = index;
+        self.scene_match_selected = 0;
+        self.note_draft_changed();
+        self.sync_scene_inputs(window, cx);
+        self.set_status("已新建场景：先填写一条匹配的进程名、路径或窗口标题", StatusKind::Info);
+        cx.notify();
+    }
+
     fn open_scene_folder_action(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = self.draft.config.scenes.get(self.scene_selected) else { return };
         match settings::open_app_folder(scene.matches.clone()) {
@@ -1477,9 +1559,11 @@ impl AppShell {
                         self.set_status(format!("预览：{arrows}（最后一笔为准，点「保存录制」写入草稿）"), StatusKind::Ok);
                     }
                     None => {
+                        // 最后一笔作废：必须清掉上一笔预览，保存录制不能被上一笔悄悄放行
                         let note = stroke.note.unwrap_or_else(|| "这一笔没有录到东西".to_string());
+                        self.record_last = None;
                         self.record_note = Some(note.clone());
-                        self.set_status(format!("这一笔作废：{note}"), StatusKind::Warn);
+                        self.set_status(format!("这一笔作废（最后一笔为准）：{note}"), StatusKind::Warn);
                     }
                 },
             }
@@ -1580,14 +1664,9 @@ impl AppShell {
 
     fn close_requested(&mut self, cx: &mut Context<Self>) -> bool {
         if self.record_locked() {
-            // 录制中关闭窗口：直接关闭并作废本次录制，不弹确认
-            let session = self.record_session.take();
-            self.record_starting = false;
-            self.record_recording = false;
-            self.record_last = None;
-            self.record_note = None;
-            cancel_session_async(session);
-            return true;
+            // 录制中关闭窗口：作废本次录制（新建的临时规则也拿掉），不弹录制确认；
+            // 但草稿里其他未保存的改动仍要保护，有的话照常走保存/放弃对话框。
+            self.cancel_recording(cx);
         }
         if self.is_dirty() {
             self.pending_close = true;
@@ -1654,8 +1733,7 @@ impl AppShell {
                         return;
                     }
                     let current = self
-                        .effective_selected()
-                        .or_else(|| self.active_selected())
+                        .visible_selected()
                         .and_then(|raw| displayed.iter().position(|index| *index == raw));
                     let position = match key {
                         "home" => 0,
@@ -1674,12 +1752,12 @@ impl AppShell {
                     self.delete_rule(window, cx);
                 }
                 "f2" => {
-                    if let Some(raw) = self.effective_selected().or_else(|| self.active_selected()) {
+                    if let Some(raw) = self.visible_selected() {
                         self.begin_inline_rename(raw, window, cx);
                     }
                 }
                 "enter" => {
-                    if self.active_selected().is_some() {
+                    if self.visible_selected().is_some() {
                         let handle = self.name.read(cx).focus_handle(cx);
                         window.focus(&handle, cx);
                     }
@@ -1963,7 +2041,8 @@ impl AppShell {
         if self.test.starting || self.test.recording {
             return;
         }
-        let recognizer = self.draft.config.recognizer.clone();
+        let rules = self.draft.config.clone();
+        let window_info = self.test.window();
         let display = self.draft.config.display.clone();
         let token = TEST_RECORD_TOKEN.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1983,7 +2062,7 @@ impl AppShell {
             }
             let sender_for_callback = sender.clone();
             let cancel_for_callback = cancel_for_thread.clone();
-            let result = settings::record::start_trial(&recognizer, &display, false, move |stroke| {
+            let result = settings::record::start_trial(&rules, &window_info, &display, false, move |stroke| {
                 if !cancel_for_callback.load(Ordering::SeqCst) {
                     let _ = sender_for_callback.send(RecordMessage::Stroke(stroke));
                 }
@@ -2044,6 +2123,9 @@ impl AppShell {
                             self.set_status("试画完成：只用来匹配，不改草稿也不执行动作", StatusKind::Ok);
                         }
                         None => {
+                            // 空笔试画不保留上一笔的匹配结果
+                            self.test.clear_stroke();
+                            self.test.modifiers.clear();
                             let note = stroke.note.unwrap_or_else(|| "这一笔没有录到东西".to_string());
                             self.set_status(format!("试画没成功：{note}"), StatusKind::Warn);
                         }
@@ -2685,6 +2767,30 @@ impl AppShell {
                 if self.sort_mode != SortMode::Config || self.sort_desc {
                     failures.push("排序没有切回配置顺序".to_string());
                 }
+                // 场景排序：升序与降序的分组顺序必须不同（不能重分组后看起来一样）
+                self.set_sort(SortMode::Scene, cx);
+                let groups_asc: Vec<String> = self
+                    .display_items()
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        GestureRow::Group { key, .. } => Some(key),
+                        GestureRow::Rule(_) => None,
+                    })
+                    .collect();
+                self.set_sort(SortMode::Scene, cx);
+                let groups_desc: Vec<String> = self
+                    .display_items()
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        GestureRow::Group { key, .. } => Some(key),
+                        GestureRow::Rule(_) => None,
+                    })
+                    .collect();
+                if !self.sort_desc || groups_asc.len() < 2 || groups_asc == groups_desc {
+                    failures.push("场景排序切换降序后分组顺序没有变化".to_string());
+                }
+                self.sort_mode = SortMode::Config;
+                self.sort_desc = false;
 
                 // 行内改名：提交同步右侧名称，取消不改规则
                 let rename_raw = 1;
@@ -2708,17 +2814,123 @@ impl AppShell {
                     // 空名称规则也允许提交后清空；这里只保留原始名称非空的通用断言
                 }
 
-                // 删除单条选中相邻行，放弃还原
-                let delete_raw = 2;
-                self.select_raw(delete_raw, window, cx);
-                let before_delete_len = self.draft.config.gestures.len();
-                self.delete_rule(window, cx);
-                if self.draft.config.gestures.len() != before_delete_len - 1 {
-                    failures.push("删除单条没有从草稿移除".to_string());
+                // 搜索后删除：邻居必须按可见顺序选，不能落到隐藏规则上
+                let query = "关闭".to_string();
+                self.draft.set_query(query.clone());
+                self.search.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+                self.on_search_change(window, cx);
+                let shown_before = self.display_rule_indices();
+                if shown_before.len() >= 2 && shown_before.len() < total_rules {
+                    let hidden_count = total_rules - self.visible().len();
+                    let first = shown_before[0];
+                    self.select_raw(first, window, cx);
+                    self.delete_rule(window, cx);
+                    let shown_after = self.display_rule_indices();
+                    let expected = shown_after.first().copied();
+                    if self.draft.selected() != expected {
+                        failures.push("搜索后删除没有选中下一个可见规则".to_string());
+                    }
+                    if let Some(selected) = self.draft.selected() {
+                        if !shown_after.contains(&selected) {
+                            failures.push("删除后选中的是当前不可见的隐藏规则".to_string());
+                        }
+                    }
+                    if hidden_count > 0 && self.draft.config.gestures.len() != total_rules - 1 {
+                        failures.push("删除一条时多删或少删了规则".to_string());
+                    }
+                    // 再删一次也只能删当前可见项
+                    if let Some(second) = expected {
+                        if let Some(pos) = self.visible().iter().position(|&index| index == second) {
+                            let _ = pos;
+                            self.select_raw(second, window, cx);
+                            let before_second = self.draft.config.gestures.len();
+                            self.delete_rule(window, cx);
+                            if self.draft.config.gestures.len() != before_second - 1 {
+                                failures.push("连续删除可见规则数量不对".to_string());
+                            }
+                            if let Some(selected) = self.draft.selected() {
+                                if !self.display_rule_indices().contains(&selected) {
+                                    failures.push("连续删除后选中了隐藏规则".to_string());
+                                }
+                            }
+                        }
+                    }
+                    self.discard(window, cx);
+                } else {
+                    self.discard(window, cx);
                 }
-                let expected_neighbor = delete_raw.min(self.draft.config.gestures.len().saturating_sub(1));
-                if !self.draft.config.gestures.is_empty() && self.draft.selected() != Some(expected_neighbor) {
-                    failures.push("删除后没有选中相邻行".to_string());
+
+                // 改名后暂时不命中搜索的隐藏选中：允许继续编辑名称，但删除/复制必须拒绝
+                self.draft.set_query(query.clone());
+                self.search.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+                self.on_search_change(window, cx);
+                if let Some(&raw) = self.display_rule_indices().first() {
+                    self.select_raw(raw, window, cx);
+                    self.name.update(cx, |state, cx| state.set_value("隐藏项自检".to_string(), window, cx));
+                    self.on_name_change(cx);
+                    if self.draft.selected() != Some(raw) {
+                        failures.push("改名后暂时不命中搜索时选中被清掉".to_string());
+                    }
+                    if self.visible_selected().is_some() {
+                        failures.push("不再命中筛选的规则仍被当成可见选中".to_string());
+                    }
+                    let before_hidden_delete = self.draft.config.gestures.len();
+                    self.delete_rule(window, cx);
+                    if self.draft.config.gestures.len() != before_hidden_delete {
+                        failures.push("键盘/按钮误删了筛选后不可见的规则".to_string());
+                    }
+                    self.copy_rule(window, cx);
+                    if self.draft.config.gestures.len() != before_hidden_delete {
+                        failures.push("按钮误复制了筛选后不可见的规则".to_string());
+                    }
+                    if self.draft.selected() != Some(raw) || self.name.read(cx).value().as_ref() != "隐藏项自检" {
+                        failures.push("隐藏选中继续改名被破坏".to_string());
+                    }
+                }
+                self.discard(window, cx);
+                self.draft.set_query(String::new());
+                self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.on_search_change(window, cx);
+
+                // 删除当前筛选下唯一可见项：没有可见邻居就清选
+                let mut unique_query: Option<String> = None;
+                {
+                    let mut name_counts = std::collections::BTreeMap::new();
+                    for rule in &self.draft.config.gestures {
+                        if let Some(name) = rule.name.as_ref().filter(|name| !name.trim().is_empty()) {
+                            *name_counts.entry(name.clone()).or_insert(0usize) += 1;
+                        }
+                    }
+                    for (name, count) in name_counts {
+                        if count != 1 {
+                            continue;
+                        }
+                        let query = name;
+                        self.draft.set_query(query.clone());
+                        self.search.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+                        self.on_search_change(window, cx);
+                        if self.display_rule_indices().len() == 1 {
+                            unique_query = Some(query);
+                            break;
+                        }
+                    }
+                }
+                if let Some(_query) = unique_query {
+                    let raw = self.display_rule_indices()[0];
+                    self.select_raw(raw, window, cx);
+                    self.delete_rule(window, cx);
+                    if self.draft.selected().is_some() || self.display_rule_indices().is_empty() == false {
+                        failures.push("删除唯一可见规则后没有清掉选中".to_string());
+                    }
+                    self.discard(window, cx);
+                    self.draft.set_query(String::new());
+                    self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                    self.on_search_change(window, cx);
+                } else {
+                    self.discard(window, cx);
+                    self.draft.set_query(String::new());
+                    self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                    self.on_search_change(window, cx);
                 }
                 self.discard(window, cx);
                 if self.draft.config.gestures.len() != total_rules {
@@ -2747,6 +2959,72 @@ impl AppShell {
                     failures.push("编辑作用范围/动作后没有脏标记".to_string());
                 }
                 self.discard(window, cx);
+
+                // 非法动作草稿：清空按键后改名、换行、切页、保存都不能静默丢弃错误或放行旧动作
+                let pending_raw = 0;
+                self.select_raw(pending_raw, window, cx);
+                let saved_action = self.draft.config.gestures[pending_raw].action.clone();
+                self.set_rule_action_kind(ActionKind::Keys, window, cx);
+                self.action_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.on_action_input_change(cx);
+                if self.draft.blocked().is_none() || !self.dirty_rules.contains(&pending_raw) {
+                    failures.push("清空动作后没有阻塞保存或没有脏标记".to_string());
+                }
+                // 改名
+                self.name.update(cx, |state, cx| state.set_value("改名保错".to_string(), window, cx));
+                self.on_name_change(cx);
+                if self.draft.blocked().is_none()
+                    || self.action_input.read(cx).value().as_ref() != ""
+                    || self.draft.config.gestures[pending_raw].action != saved_action
+                {
+                    failures.push("清空动作后改名把非法草稿/错误静默丢掉了".to_string());
+                }
+                // 换行（选中另一条再回来）
+                let other_raw = if pending_raw == 0 { 1 } else { 0 };
+                if other_raw < total_rules {
+                    self.select_raw(other_raw, window, cx);
+                    self.select_raw(pending_raw, window, cx);
+                }
+                if self.draft.blocked().is_none() || self.action_input.read(cx).value().as_ref() != "" {
+                    failures.push("换行后非法动作草稿/错误丢失".to_string());
+                }
+                // 筛选到空再恢复：选中被清掉，但非法草稿与错误仍保留；重新选中后能看到
+                self.draft.set_query("不存在的自检筛选".to_string());
+                self.search.update(cx, |state, cx| state.set_value("不存在的自检筛选".to_string(), window, cx));
+                self.on_search_change(window, cx);
+                if self.draft.blocked().is_none() || !self.dirty_rules.contains(&pending_raw) {
+                    failures.push("筛选清掉选中后非法动作草稿/错误丢失".to_string());
+                }
+                self.draft.set_query(String::new());
+                self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.on_search_change(window, cx);
+                self.select_raw(pending_raw, window, cx);
+                if self.draft.blocked().is_none() || self.action_input.read(cx).value().as_ref() != "" {
+                    failures.push("筛选恢复并重新选中后非法动作草稿/错误丢失".to_string());
+                }
+                // 切页再回来
+                self.select_page(Page::Options, cx);
+                self.select_page(Page::Gestures, cx);
+                if self.draft.blocked().is_none() || self.action_input.read(cx).value().as_ref() != "" {
+                    failures.push("切页后非法动作草稿/错误丢失".to_string());
+                }
+                // 保存必须被拦下，文件不能写
+                let saved_file = self.selftest_save_path.as_ref().and_then(|path| std::fs::read(path).ok());
+                self.save(window, cx);
+                if self.status_kind != StatusKind::Error
+                    || self.selftest_save_path.as_ref().and_then(|path| std::fs::read(path).ok()) != saved_file
+                {
+                    failures.push("非法动作草稿下保存没有被拦下".to_string());
+                }
+                // 放弃：错误清除、动作恢复已保存值、输入框同步
+                self.discard(window, cx);
+                if self.draft.blocked().is_some()
+                    || self.is_dirty()
+                    || self.dirty_rules.contains(&pending_raw)
+                    || self.action_input.read(cx).value().is_empty()
+                {
+                    failures.push("放弃修改没有清掉非法动作草稿并恢复输入框".to_string());
+                }
 
                 // 场景管理：启停、加删匹配、改字段、复制程序配置，放弃还原
                 let scenes_before = self.draft.config.scenes.clone();
@@ -2787,6 +3065,16 @@ impl AppShell {
                 if self.draft.config.scenes != scenes_before {
                     failures.push("放弃修改没有还原场景改动".to_string());
                 }
+                // 场景面板新建场景可用（含空列表场景）
+                let scenes_before_new = self.draft.config.scenes.len();
+                self.add_scene_action(window, cx);
+                if self.draft.config.scenes.len() != scenes_before_new + 1 || !self.draft.is_dirty() {
+                    failures.push("新建场景没有加入草稿".to_string());
+                }
+                self.discard(window, cx);
+                if self.draft.config.scenes.len() != scenes_before_new {
+                    failures.push("放弃修改没有还原新建的场景".to_string());
+                }
 
                 // 新建并录制后取消：临时空白规则和脏标记清理干净
                 let len_before_new = self.draft.config.gestures.len();
@@ -2803,25 +3091,70 @@ impl AppShell {
                     failures.push("取消新建录制后脏标记没有清理".to_string());
                 }
 
-                // 空白录制保存应被拦下并保留录制态，不改草稿
-                let blank = Recorded {
+                // 真实录制消息路径：空笔（recorded = None）必须清掉上一笔预览并阻断保存
+                let (tx, rx) = mpsc::channel();
+                self.record_session = Some(RecordSession {
+                    token: 0,
+                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    receiver: Arc::new(Mutex::new(rx)),
+                });
+                self.record_target = Some(edit_raw);
+                self.record_new_rule = false;
+                self.record_starting = false;
+                self.record_recording = true;
+                self.record_note = None;
+                self.record_last = Some(Recorded {
                     trigger: TriggerKey::Right,
-                    stroke: Vec::new(),
+                    stroke: vec![gesture_core::direction::Direction::N],
                     keyboard: Vec::new(),
                     mouse: None,
                     modifiers: Vec::new(),
                     frozen: false,
                     mouse_cleared: false,
                     ignored_after_freeze: false,
-                };
+                });
                 let before_blank = self.draft.config.clone();
-                self.record_target = Some(edit_raw);
-                self.record_last = Some(blank);
-                self.record_note = None;
-                self.save_recording(window, cx);
-                if self.record_last.is_none() || self.record_note.is_none() || self.draft.config != before_blank {
-                    failures.push("空白录制保存没有被拦下或改写了草稿".to_string());
+                let _ = tx.send(RecordMessage::Stroke(Stroke {
+                    recorded: None,
+                    discarded: None,
+                    note: Some("这一笔什么都没录到".to_string()),
+                }));
+                let _ = self.poll_record_session(cx);
+                if self.record_last.is_some() || self.record_note.is_none() {
+                    failures.push("录制作废的最后一笔没有清掉上一笔预览".to_string());
                 }
+                self.save_recording(window, cx);
+                if self.status_kind != StatusKind::Error || self.draft.config != before_blank || self.record_last.is_some() {
+                    failures.push("空笔后保存录制仍写入了上一笔或改写了草稿".to_string());
+                }
+                // 无方向但有效组合（右键 + 滚轮前）应能保存进草稿
+                let _ = tx.send(RecordMessage::Stroke(Stroke {
+                    recorded: Some(Recorded {
+                        trigger: TriggerKey::Right,
+                        stroke: Vec::new(),
+                        keyboard: Vec::new(),
+                        mouse: Some(Modifier::WheelForward),
+                        modifiers: vec![Modifier::WheelForward],
+                        frozen: false,
+                        mouse_cleared: false,
+                        ignored_after_freeze: false,
+                    }),
+                    discarded: None,
+                    note: None,
+                }));
+                let _ = self.poll_record_session(cx);
+                if self.record_last.is_none() {
+                    failures.push("右键+滚轮前有效组合没有被记录为最后一笔".to_string());
+                } else {
+                    self.save_recording(window, cx);
+                    if self.draft.config.gestures[edit_raw].stroke.is_empty() == false
+                        || self.draft.config.gestures[edit_raw].modifiers != vec![Modifier::WheelForward]
+                        || !self.is_dirty()
+                    {
+                        failures.push("右键+滚轮前录制没有写进草稿".to_string());
+                    }
+                }
+                self.discard(window, cx);
                 self.record_last = None;
                 self.record_note = None;
                 self.record_target = None;
@@ -2829,6 +3162,49 @@ impl AppShell {
                 self.record_starting = false;
                 self.record_recording = false;
                 self.record_session = None;
+
+                // 关窗保护：录制中还有别的未保存改动时，作废录制但弹保存/放弃确认，不直接关
+                self.select_raw(edit_raw, window, cx);
+                let enabled_before_close = self.draft.config.gestures[edit_raw].enabled;
+                self.toggle_selected(!enabled_before_close, cx);
+                self.record_target = Some(edit_raw);
+                self.record_starting = true;
+                self.record_recording = false;
+                let closed = self.close_requested(cx);
+                if closed
+                    || !self.pending_close
+                    || self.record_locked()
+                    || self.draft.config.gestures[edit_raw].enabled == enabled_before_close
+                {
+                    failures.push("录制中关窗没有保护其他未保存草稿".to_string());
+                }
+                self.pending_close = false;
+                self.discard(window, cx);
+
+                // 新建并录制、没有其他改动：关窗直接关闭并清理临时规则
+                let len_before_close = self.draft.config.gestures.len();
+                let new_close_index = self.draft.add_rule();
+                self.draft.select(Some(new_close_index));
+                self.shift_dirty_for_insert(new_close_index);
+                self.record_new_rule = true;
+                self.record_target = Some(new_close_index);
+                self.record_starting = true;
+                let closed_clean = self.close_requested(cx);
+                if !closed_clean
+                    || self.pending_close
+                    || self.draft.config.gestures.len() != len_before_close
+                    || self.record_new_rule
+                    || self.record_locked()
+                    || self.draft.selected().is_some()
+                {
+                    failures.push("无其他改动的录制关窗应直接关闭并作废临时规则".to_string());
+                }
+                self.pending_close = false;
+                self.record_last = None;
+                self.record_note = None;
+                self.record_recording = false;
+                self.record_starting = false;
+                self.record_target = None;
                 self.draft.select(None);
                 self.sync_inputs(window, cx);
             }
@@ -3156,7 +3532,7 @@ impl AppShell {
         let theme = cx.theme();
         let visible = self.visible();
         let total = self.draft.config.gestures.len();
-        let has_selection = self.effective_selected().is_some();
+        let has_selection = self.visible_selected().is_some();
 
         let view_add = view.clone();
         let view_copy = view.clone();
@@ -3321,7 +3697,7 @@ impl AppShell {
                                 let rule = this.draft.config.gestures.get(raw)?;
                                 let active = this.effective_selected() == Some(raw);
                                 let dirty = this.dirty_rules.contains(&raw);
-                                let problem = this.draft.problems.rule(raw).is_some();
+                                let problem = this.draft.problems.rule(raw).is_some() || this.draft.has_pending_action(raw);
                                 let editing = this.inline_rename == Some(raw);
                                 let hovered = this.hovered_row == Some(raw);
                                 let view_row = view.clone();
@@ -3636,11 +4012,6 @@ impl AppShell {
             let active = scope_kind == kind;
             let button = Button::new(format!("detail-scope-kind-{index}")).small().label(kind.label());
             let button = if active { button.primary() } else { button.ghost() };
-            let button = if kind == ScopeKind::Scene && self.draft.config.scenes.is_empty() {
-                button.disabled(true)
-            } else {
-                button
-            };
             scope_kind_row = scope_kind_row.child(button.on_click(move |_, window, cx| {
                 view_scope.update(cx, |this, cx| this.set_rule_scope_kind(kind, window, cx));
             }));
@@ -3838,16 +4209,26 @@ impl AppShell {
             .border_l_1()
             .border_color(theme.border);
         let mut content = div().p_4().flex().flex_col().gap_3();
+        let view_new_scene = view.clone();
         content = content.child(
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_base().font_semibold().child("场景管理"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_base().font_semibold().child("场景管理"))
+                        .child(Button::new("scene-new").xsmall().label("新建场景").on_click(move |_, window, cx| {
+                            view_new_scene.update(cx, |this, cx| this.add_scene_action(window, cx));
+                        })),
+                )
                 .child(self.hint_line("同一场景可挂多个程序/进程（命中任意一条即属于该场景）；改动同样进草稿。", cx)),
         );
         if self.draft.config.scenes.is_empty() {
-            content = content.child(self.hint_line("当前配置没有场景。", cx));
+            content = content.child(self.hint_line("当前配置没有场景。点「新建场景」创建，或把任意规则的作用范围改为「场景」。", cx));
             return outer.child(div().id("scene-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content));
         }
 
@@ -5571,7 +5952,7 @@ action = { type = "window", op = "close" }
         let config = sample_config();
         let matched = vec![0, 1, 2];
         let expanded = BTreeSet::from(["g:".to_string()]);
-        let items = group_rows(&config, &matched, false, &expanded);
+        let items = group_rows(&config, &matched, false, &expanded, false);
         assert_eq!(items.len(), 4);
         assert!(matches!(&items[0], GestureRow::Group { key, count: 2, expanded: true, .. } if key == "g:"));
         assert_eq!(items[1], GestureRow::Rule(0));
@@ -5580,12 +5961,12 @@ action = { type = "window", op = "close" }
 
         let mut open = expanded.clone();
         open.insert("s:cmd".to_string());
-        let items = group_rows(&config, &matched, false, &open);
+        let items = group_rows(&config, &matched, false, &open, false);
         assert!(items.contains(&GestureRow::Rule(1)));
         assert_eq!(items.len(), 5);
 
         // 搜索或场景筛选命中时强制展开命中组
-        let forced = group_rows(&config, &matched, true, &expanded);
+        let forced = group_rows(&config, &matched, true, &expanded, false);
         assert!(forced.contains(&GestureRow::Rule(1)));
         assert_eq!(forced.iter().filter(|row| matches!(row, GestureRow::Rule(_))).count(), 3);
     }
@@ -5602,6 +5983,26 @@ action = { type = "window", op = "close" }
         let mut rows = vec![0, 1, 2];
         sort_rows(&config, &mut rows, SortMode::Recent, false, &[0, 1]);
         assert_eq!(rows, vec![1, 0, 2], "最后改动的排最前，没改过的排最后");
+    }
+
+    #[test]
+    fn scene_sort_changes_group_order_between_ascending_and_descending() {
+        let config = sample_config();
+        let keys = |desc: bool| {
+            let mut rows = vec![0, 1, 2];
+            sort_rows(&config, &mut rows, SortMode::Scene, desc, &[]);
+            group_rows(&config, &rows, true, &BTreeSet::from(["g:".to_string(), "s:cmd".to_string()]), true)
+                .into_iter()
+                .filter_map(|row| match row {
+                    GestureRow::Group { key, .. } => Some(key),
+                    GestureRow::Rule(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let asc = keys(false);
+        let desc = keys(true);
+        assert_eq!(asc.len(), 2);
+        assert_ne!(asc, desc, "按场景排序切升降序后分组顺序必须变化");
     }
 
     #[test]

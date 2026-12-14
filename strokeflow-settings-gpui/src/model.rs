@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gesture_core::action::{Action, KeySequence, WindowOp};
-use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, TriggerKey};
+use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, Scene, TriggerKey};
 use gesture_core::direction::Direction;
 use strokeflow_settings_core::{self as settings, Issue, Pick};
 
@@ -1130,6 +1130,13 @@ impl RuleEditor {
 
 // ── 草稿 ──────────────────────────────────────────────────────────
 
+/// 写不成配置的动作草稿：按规则下标存着，切行、筛选、切页之后回来仍能看到并继续改。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAction {
+    action: ActionDraft,
+    error: String,
+}
+
 /// 一份正在编辑的配置：当前内容、上次保存的内容，以及由它们算出来的视图状态。
 #[derive(Debug, Clone)]
 pub struct Draft {
@@ -1141,6 +1148,7 @@ pub struct Draft {
     pub visible: Vec<usize>,
     pub problems: Problems,
     pub editor: Option<RuleEditor>,
+    pending_actions: BTreeMap<usize, PendingAction>,
 }
 
 impl Draft {
@@ -1155,6 +1163,7 @@ impl Draft {
             visible: Vec::new(),
             problems: Problems::default(),
             editor: None,
+            pending_actions: BTreeMap::new(),
         };
         draft.refresh();
         draft
@@ -1170,6 +1179,7 @@ impl Draft {
     pub fn is_dirty(&self) -> bool {
         self.config != self.saved
             || !self.options_errors.is_empty()
+            || !self.pending_actions.is_empty()
             || self.editor.as_ref().is_some_and(|editor| editor.action_error.is_some())
     }
 
@@ -1178,7 +1188,15 @@ impl Draft {
         if let Some(error) = self.options_errors.first() {
             return Some(error.message.clone());
         }
-        self.editor.as_ref().and_then(|editor| editor.action_error.clone())
+        if let Some(error) = self.editor.as_ref().and_then(|editor| editor.action_error.clone()) {
+            return Some(error);
+        }
+        self.pending_actions.values().next().map(|pending| pending.error.clone())
+    }
+
+    /// 这条规则是否有还没写成配置的动作草稿（用于脏标记与校验提示）。
+    pub fn has_pending_action(&self, index: usize) -> bool {
+        self.pending_actions.contains_key(&index)
     }
 
     pub fn set_query(&mut self, query: String) {
@@ -1187,7 +1205,16 @@ impl Draft {
     }
 
     pub fn select(&mut self, index: Option<usize>) {
-        self.editor = index.and_then(|index| self.config.gestures.get(index).map(|rule| RuleEditor::from_rule(index, rule)));
+        self.editor = index.and_then(|index| {
+            self.config.gestures.get(index).map(|rule| {
+                let mut editor = RuleEditor::from_rule(index, rule);
+                if let Some(pending) = self.pending_actions.get(&index) {
+                    editor.action = pending.action.clone();
+                    editor.action_error = Some(pending.error.clone());
+                }
+                editor
+            })
+        });
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -1218,6 +1245,11 @@ impl Draft {
             None => "副本".to_string(),
         });
         self.config.gestures.insert(index + 1, copy);
+        self.pending_actions = self
+            .pending_actions
+            .iter()
+            .map(|(key, pending)| (if *key > index { key + 1 } else { *key }, pending.clone()))
+            .collect();
         self.select(Some(index + 1));
         self.refresh();
         Some(index + 1)
@@ -1228,6 +1260,12 @@ impl Draft {
             return;
         }
         self.config.gestures.remove(index);
+        self.pending_actions = self
+            .pending_actions
+            .iter()
+            .filter(|(key, _)| **key != index)
+            .map(|(key, pending)| (if *key > index { key - 1 } else { *key }, pending.clone()))
+            .collect();
         self.select(None);
         self.refresh();
     }
@@ -1266,25 +1304,63 @@ impl Draft {
         });
     }
 
-    /// 换作用范围的种类；切到「场景」时优先保留原场景，全局规则挂到第一个场景。
+    /// 换作用范围的种类；切到「场景」时优先保留原场景，其次用第一个场景；
+    /// 一个场景都没有时用当前应用范围（没有就空匹配）建一个新场景，避免「场景」选项无法使用。
     pub fn set_scope_kind(&mut self, kind: ScopeKind) {
         let Some(editor) = self.editor.as_ref() else { return };
+        let index = editor.index;
+        let editor_scope = editor.scope.clone();
         let scope = match kind {
             ScopeKind::Global => ScopeDraft::Global,
-            ScopeKind::App => match &editor.scope {
-                ScopeDraft::App { .. } => editor.scope.clone(),
+            ScopeKind::App => match &editor_scope {
+                ScopeDraft::App { .. } => editor_scope.clone(),
                 other => other.with_field(ScopeField::Path, String::new()),
             },
             ScopeKind::Scene => {
-                let existing = self.config.gestures.get(editor.index).and_then(|rule| rule.scene.clone());
-                let id = existing.or_else(|| self.config.scenes.first().map(|scene| scene.id.clone()));
-                match id {
-                    Some(id) => ScopeDraft::Scene { id },
-                    None => return,
-                }
+                let existing = self.config.gestures.get(index).and_then(|rule| rule.scene.clone());
+                let id = existing
+                    .or_else(|| self.config.scenes.first().map(|scene| scene.id.clone()))
+                    .unwrap_or_else(|| {
+                        let matcher = match &editor_scope {
+                            ScopeDraft::App { path, process, app_id, title } => AppRule {
+                                path: optional(path),
+                                process: optional(process),
+                                app_id: optional(app_id),
+                                title: optional(title),
+                            },
+                            _ => AppRule::default(),
+                        };
+                        self.create_scene_with_match(matcher)
+                    });
+                ScopeDraft::Scene { id }
             }
         };
         self.set_scope(scope);
+    }
+
+    fn create_scene_with_match(&mut self, matcher: AppRule) -> String {
+        let mut serial = 1;
+        let mut id = "scene".to_string();
+        while self.config.scenes.iter().any(|scene| scene.id == id) {
+            serial += 1;
+            id = format!("scene-{serial}");
+        }
+        let label = matcher
+            .process
+            .clone()
+            .or_else(|| matcher.path.clone())
+            .or_else(|| matcher.app_id.clone())
+            .or_else(|| matcher.title.clone())
+            .unwrap_or_else(|| "新场景".to_string());
+        self.config.scenes.push(Scene { id: id.clone(), name: label, enabled: true, matches: vec![matcher] });
+        self.refresh();
+        id
+    }
+
+    /// 新建一个场景（带一条待填写的空匹配），返回新场景下标。
+    pub fn add_scene(&mut self) -> usize {
+        self.create_scene_with_match(AppRule::default());
+        self.config.scenes.len() - 1
     }
 
     pub fn set_scope_scene(&mut self, scene_id: String) {
@@ -1383,18 +1459,27 @@ impl Draft {
         Some(new_index)
     }
 
-    /// 改动作表单：能写成动作就写回配置，写不成就把原因留在面板里，配置不动。
+    /// 改动作表单：能写成动作就写回配置，写不成就按规则下标记成待处理的草稿与原因，
+    /// 配置里的旧动作不动；切行、改名、筛选、切页后回来仍保留，保存被拦下，放弃才清掉。
     pub fn set_action(&mut self, action: ActionDraft) {
-        self.edit(|editor, rule| {
-            match action.to_action() {
-                Ok(converted) => {
+        let Some(mut editor) = self.editor.take() else { return };
+        match action.to_action() {
+            Ok(converted) => {
+                if let Some(rule) = self.config.gestures.get_mut(editor.index) {
                     rule.action = converted;
-                    editor.action_error = None;
                 }
-                Err(message) => editor.action_error = Some(message),
+                editor.action_error = None;
+                self.pending_actions.remove(&editor.index);
             }
-            editor.action = action;
-        });
+            Err(message) => {
+                editor.action_error = Some(message.clone());
+                self.pending_actions
+                    .insert(editor.index, PendingAction { action: action.clone(), error: message });
+            }
+        }
+        editor.action = action;
+        self.editor = Some(editor);
+        self.refresh();
     }
 
     pub fn set_action_kind(&mut self, kind: ActionKind) {
@@ -1480,6 +1565,7 @@ impl Draft {
     /// 放弃未保存的改动：回到上次保存的那份，文本框也一并还原。
     pub fn revert(&mut self) {
         let selected = self.selected();
+        self.pending_actions.clear();
         self.config = self.saved.clone();
         self.options = OptionsDraft::from_config(&self.config);
         self.options_errors.clear();
@@ -1490,6 +1576,7 @@ impl Draft {
     /// 保存成功：以后端实际写进文件的配置为准，开机自启那一项可能被改回原样。
     pub fn mark_saved(&mut self, config: Config) {
         let selected = self.selected();
+        self.pending_actions.clear();
         self.saved = config.clone();
         self.config = config;
         self.options = OptionsDraft::from_config(&self.config);
@@ -1973,5 +2060,146 @@ action = { type = "volume", delta = 2 }
         draft.set_name("   ".to_string());
         assert_eq!(draft.config.gestures[0].name, None);
         assert_eq!(draft.problems, Problems::default());
+    }
+
+    #[test]
+    fn invalid_action_draft_survives_rename_row_switch_and_discard() {
+        let mut draft = draft();
+        draft.select(Some(0));
+        let original_action = draft.config.gestures[0].action.clone();
+        draft.set_action(ActionDraft::Keys { chords: String::new() });
+        assert!(draft.is_dirty());
+        assert!(draft.blocked().is_some());
+        assert!(draft.has_pending_action(0));
+
+        // 真实改名路径：apply_rename_active 会重新选中同一条规则，不能把非法草稿冲掉
+        assert!(crate::gestures::apply_rename_active(&mut draft, Some(0), "改名后".into()).is_some());
+        assert_eq!(draft.config.gestures[0].name.as_deref(), Some("改名后"));
+        assert_eq!(draft.config.gestures[0].action, original_action, "配置里仍是旧动作，等待修正");
+        assert!(draft.blocked().is_some());
+        assert!(draft.editor.as_ref().is_some_and(|editor| editor.action_error.is_some()));
+        assert!(matches!(draft.editor.as_ref().map(|editor| &editor.action), Some(ActionDraft::Keys { chords }) if chords.is_empty()));
+
+        // 换到别的行再回来：错误仍在、保存仍被拦
+        draft.select(Some(1));
+        assert!(draft.blocked().is_some(), "切行后非法草稿仍要阻断保存");
+        draft.select(Some(0));
+        assert!(draft.editor.as_ref().is_some_and(|editor| editor.action_error.is_some()));
+        assert!(matches!(draft.editor.as_ref().map(|editor| &editor.action), Some(ActionDraft::Keys { chords }) if chords.is_empty()));
+
+        // 放弃修改才清掉错误并恢复保存前的动作
+        draft.revert();
+        assert!(!draft.is_dirty());
+        assert!(draft.blocked().is_none());
+        assert!(!draft.has_pending_action(0));
+        assert_eq!(draft.config.gestures[0].action, original_action);
+        draft.select(Some(0));
+        assert!(draft.editor.as_ref().is_some_and(|editor| editor.action_error.is_none()));
+    }
+
+    #[test]
+    fn invalid_action_can_be_fixed_and_clears_the_pending_error() {
+        let mut draft = draft();
+        draft.select(Some(0));
+        draft.set_action(ActionDraft::Keys { chords: String::new() });
+        assert!(draft.blocked().is_some());
+        draft.set_action(ActionDraft::Keys { chords: "ctrl+x".into() });
+        assert!(draft.blocked().is_none());
+        assert!(!draft.has_pending_action(0));
+        assert_eq!(draft.editor.as_ref().and_then(|editor| editor.action_error.clone()), None);
+        assert!(matches!(&draft.config.gestures[0].action, Action::Keys { .. }));
+        draft.select(Some(1));
+        draft.select(Some(0));
+        assert!(draft.editor.as_ref().is_some_and(|editor| editor.action_error.is_none()));
+    }
+
+    #[test]
+    fn missing_override_gives_the_same_migrated_factory_config_as_reopen() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-gpui-model-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("missing.toml");
+        let config = load(Some(&path)).expect("不存在的副本路径按出厂默认读取");
+        assert_eq!(config.gestures.len(), 66);
+        assert_eq!(config.scenes.len(), 3);
+        assert!(config.gestures.iter().all(|rule| rule.app.is_none()));
+        assert_eq!(config.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 14);
+        assert!(settings::validate(&config).is_ok());
+        // 保存后再读必须一致（首次打开和再次打开不会一个 0 场景一个 3 场景）
+        settings::save_to(&path, &config).unwrap();
+        let reopened = load(Some(&path)).unwrap();
+        assert_eq!(reopened, config);
+        assert!(reopened.lookup(&[Direction::E], &[], TriggerKey::Right, &Default::default()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_single_app_scope_stays_restricted_after_reopen_and_resave() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-gpui-model-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scope.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[scenes]]
+id = "one"
+name = "one.exe"
+match = [{ process = "one.exe" }, { process = "two.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+app = { process = "one.exe" }
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        let config = load(Some(&path)).unwrap();
+        assert!(settings::validate(&config).is_ok());
+        let one = gesture_core::config::WindowInfo { process: Some("one.exe".into()), ..Default::default() };
+        let two = gesture_core::config::WindowInfo { process: Some("two.exe".into()), ..Default::default() };
+        assert!(config.lookup(&[Direction::E], &[], TriggerKey::Right, &one).is_some());
+        assert!(config.lookup(&[Direction::E], &[], TriggerKey::Right, &two).is_none());
+        settings::save_to(&path, &config).unwrap();
+        let reopened = load(Some(&path)).unwrap();
+        assert!(settings::validate(&reopened).is_ok());
+        assert!(reopened.lookup(&[Direction::E], &[], TriggerKey::Right, &one).is_some());
+        assert!(reopened.lookup(&[Direction::E], &[], TriggerKey::Right, &two).is_none());
+        assert_eq!(reopened, config);
+        // 界面上「作用范围」显示为单程序场景，规则不再带 app
+        let draft = Draft::new(reopened.clone());
+        let text = scope_text(&reopened.gestures[0], &reopened);
+        assert!(!text.is_empty());
+        assert!(draft.config.gestures.iter().all(|rule| rule.app.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_scene_creates_a_scene_when_the_list_is_empty() {
+        let config = Config::from_toml(
+            r#"
+[[gestures]]
+stroke = ["E"]
+app = { process = "one.exe" }
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let mut draft = Draft::new(config);
+        assert!(draft.config.scenes.is_empty());
+        draft.select(Some(0));
+        draft.set_scope_kind(ScopeKind::Scene);
+        assert_eq!(draft.config.scenes.len(), 1);
+        let id = draft.config.gestures[0].scene.clone().expect("切到场景后规则应挂到新场景");
+        assert_eq!(draft.config.scenes[0].id, id);
+        assert_eq!(draft.config.scenes[0].matches.len(), 1);
+        assert_eq!(draft.config.scenes[0].matches[0].process.as_deref(), Some("one.exe"));
+        assert!(draft.config.gestures[0].app.is_none());
+        assert!(settings::validate(&draft.config).is_ok());
+        // 场景管理里新建场景：id 不重复，且进草稿
+        let index = draft.add_scene();
+        assert_eq!(index, 1);
+        assert_ne!(draft.config.scenes[index].id, id);
+        assert!(draft.is_dirty());
     }
 }

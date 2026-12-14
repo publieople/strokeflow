@@ -62,20 +62,17 @@ fn dpi_scale() -> f64 {
     unsafe { GetDpiForSystem() as f64 / 96.0 }
 }
 
-/// 彩色笔的宽度（像素）：2 × DPI 系数。
-fn core_width() -> f32 {
-    2.0 * dpi_scale() as f32
+/// 轨迹绘制尺寸（像素）：彩色笔 2 × 缩放，白边总宽 = 彩色笔 + 4 × 缩放（左右各多 2 × 缩放），
+/// 外扩量盖住白边半宽与抗锯齿。逻辑尺寸随 DPI 等比缩放，125%/150% 下比例不变。
+fn trail_metrics(scale: f64) -> (f32, f32, i32) {
+    let scale = scale.max(0.1) as f32;
+    let core = 2.0 * scale;
+    let border = core + BORDER_EXTRA * scale;
+    let padding = (border / 2.0).ceil() as i32 + 2;
+    (core, border, padding)
 }
 
-/// 白边笔的宽度（像素）：比彩色笔宽 4 像素。
-fn border_width() -> f32 {
-    core_width() + BORDER_EXTRA
-}
 
-/// 包围盒外扩，给白边和抗锯齿留边。
-fn padding() -> i32 {
-    (border_width() / 2.0).ceil() as i32 + 2
-}
 
 /// 手势名提示：字号、底框与留白。
 const HINT_WIDTH: i32 = 640;
@@ -242,6 +239,10 @@ fn fade_alpha(start: Instant, now: Instant) -> Option<u8> {
 }
 
 fn bounds(trail: &[(i32, i32)]) -> (i32, i32, i32, i32) {
+    bounds_scaled(trail, dpi_scale())
+}
+
+fn bounds_scaled(trail: &[(i32, i32)], scale: f64) -> (i32, i32, i32, i32) {
     let mut left = i32::MAX;
     let mut top = i32::MAX;
     let mut right = i32::MIN;
@@ -252,7 +253,7 @@ fn bounds(trail: &[(i32, i32)]) -> (i32, i32, i32, i32) {
         right = right.max(x);
         bottom = bottom.max(y);
     }
-    let padding = padding();
+    let padding = trail_metrics(scale).2;
     (left - padding, top - padding, right + padding, bottom + padding)
 }
 
@@ -307,6 +308,7 @@ struct Layer {
     top: i32,
     width: i32,
     height: i32,
+    scale: f64,
     /// GDI+ 直接画在这块位图的内存上
     image: *mut GpBitmap,
     graphics: *mut GpGraphics,
@@ -315,7 +317,12 @@ struct Layer {
 }
 
 impl Layer {
-    unsafe fn new(hwnd: HWND, (left, top, right, bottom): (i32, i32, i32, i32), color: Rgba) -> Self {
+    unsafe fn new(hwnd: HWND, bounds: (i32, i32, i32, i32), color: Rgba) -> Self {
+        Self::new_scaled(hwnd, bounds, color, dpi_scale())
+    }
+
+    unsafe fn new_scaled(hwnd: HWND, (left, top, right, bottom): (i32, i32, i32, i32), color: Rgba, scale: f64) -> Self {
+        let (core, border, _) = trail_metrics(scale);
         let width = right - left + SLACK;
         let height = bottom - top + SLACK;
         let (dc, bitmap, bits) = create_bitmap(width, height);
@@ -343,10 +350,11 @@ impl Layer {
             top,
             width,
             height,
+            scale,
             image,
             graphics,
-            border_pen: pen(0xFFFF_FFFF, border_width()),
-            core_pen: pen(argb(color), core_width()),
+            border_pen: pen(0xFFFF_FFFF, border),
+            core_pen: pen(argb(color), core),
         }
     }
 
@@ -364,7 +372,7 @@ impl Layer {
 
     /// 接着画新增的一段：轨迹只有这一段盖住的地方会变，其余像素原样留着。
     unsafe fn draw_segment(&mut self, trail: &[(i32, i32)], from: (i32, i32), to: (i32, i32)) {
-        let reach = (border_width() / 2.0).ceil() as i32 + 2;
+        let reach = trail_metrics(self.scale).2;
         let x0 = (from.0.min(to.0) - reach - self.left).max(0);
         let y0 = (from.1.min(to.1) - reach - self.top).max(0);
         let x1 = (from.0.max(to.0) + reach - self.left).min(self.width - 1);
@@ -721,22 +729,58 @@ mod tests {
     #[test]
     fn the_trail_bounds_leave_room_for_the_border_and_the_antialiasing() {
         let (left, top, right, bottom) = bounds(&[(10, 20), (30, 40)]);
-        let padding = padding();
+        let (_, border, padding) = trail_metrics(dpi_scale());
         assert_eq!((left, top, right, bottom), (10 - padding, 20 - padding, 30 + padding, 40 + padding));
         // 外扩量要盖住白边半宽加抗锯齿带宽
-        assert!(padding as f32 >= border_width() / 2.0 + 1.0);
+        assert!(padding as f32 >= border / 2.0 + 1.0);
     }
 
     #[test]
-    fn the_border_is_four_pixels_wider_than_the_coloured_line() {
-        // WGestures：彩色笔宽 2 × DPI 系数，白边笔再宽 4 像素
-        assert_eq!(border_width() - core_width(), 4.0);
+    fn trail_widths_scale_with_dpi_and_keep_the_border_ratio() {
+        // 100% / 125% / 150%：彩色 2×缩放、白边总宽 = 彩线 + 4×缩放（左右各 2×缩放），比例恒为 3
+        for scale in [1.0, 1.25, 1.5] {
+            let (core, border, padding) = trail_metrics(scale);
+            assert!((core - 2.0 * scale as f32).abs() < 1e-4, "scale {scale}: core {core}");
+            assert!((border - 6.0 * scale as f32).abs() < 1e-4, "scale {scale}: border {border}");
+            assert!((border - core - 4.0 * scale as f32).abs() < 1e-4, "scale {scale}: extra");
+            assert!((border / core - 3.0).abs() < 1e-4, "scale {scale}: ratio {}", border / core);
+            assert!(padding as f32 >= border / 2.0 + 1.0, "scale {scale}: padding {padding}");
+        }
+    }
+
+    #[test]
+    fn gdiplus_keeps_border_and_antialiasing_proportions_at_higher_dpi() {
+        for scale in [1.0, 1.25, 1.5] {
+            let trail: Vec<(i32, i32)> = (0..60).map(|i| (i, i)).collect();
+            let mut layer = unsafe {
+                Layer::new_scaled(HWND::default(), bounds_scaled(&trail, scale), [47, 91, 255, 255], scale)
+            };
+            unsafe { layer.draw_all(&trail) };
+            let at = |x: i32, y: i32| unsafe { *layer.bits.add(((y - layer.top) * layer.width + (x - layer.left)) as usize) };
+            assert_eq!(at(30, 30), 0xFF2F_5BFF, "scale {scale}: 线芯颜色");
+            let pixels = (layer.width * layer.height) as usize;
+            let mut white = 0usize;
+            let mut soft = 0usize;
+            for index in 0..pixels {
+                let alpha = unsafe { *layer.bits.add(index) } >> 24;
+                if alpha == 255 {
+                    if unsafe { *layer.bits.add(index) } == 0xFFFF_FFFF {
+                        white += 1;
+                    }
+                } else if alpha > 0 {
+                    soft += 1;
+                }
+            }
+            assert!(white > 0, "scale {scale}: 应有白色描边");
+            assert!(soft > 0, "scale {scale}: 边缘应有抗锯齿过渡");
+        }
     }
 
     #[test]
     fn gdiplus_draws_a_coloured_line_on_a_white_border() {
         let trail: Vec<(i32, i32)> = (0..60).map(|i| (i, i)).collect();
-        let mut layer = unsafe { Layer::new(HWND::default(), bounds(&trail), [47, 91, 255, 255]) };
+        let mut layer =
+            unsafe { Layer::new_scaled(HWND::default(), bounds_scaled(&trail, 1.0), [47, 91, 255, 255], 1.0) };
         unsafe { layer.draw_all(&trail) };
         let at = |x: i32, y: i32| unsafe { *layer.bits.add(((y - layer.top) * layer.width + (x - layer.left)) as usize) };
         // 线芯正好压在像素中心上：配置的颜色
@@ -763,9 +807,9 @@ mod tests {
     fn a_trail_drawn_in_pieces_matches_one_drawn_whole() {
         let trail: Vec<(i32, i32)> = (0..60).map(|i| (i, i)).collect();
         let color = [47, 91, 255, 255];
-        let mut whole = unsafe { Layer::new(HWND::default(), bounds(&trail), color) };
+        let mut whole = unsafe { Layer::new_scaled(HWND::default(), bounds_scaled(&trail, 1.0), color, 1.0) };
         unsafe { whole.draw_all(&trail) };
-        let mut pieces = unsafe { Layer::new(HWND::default(), bounds(&trail), color) };
+        let mut pieces = unsafe { Layer::new_scaled(HWND::default(), bounds_scaled(&trail, 1.0), color, 1.0) };
         unsafe {
             pieces.draw_all(&trail[..2]);
             for end in 2..trail.len() {
