@@ -33,7 +33,7 @@ pub struct Probe {
     search: Entity<InputState>,
     /// 详情里的手势名（可输入中文）
     name: Entity<InputState>,
-    /// 当前选中的行在 rows 里的下标
+    /// 当前选中的行在 rows 里的原始下标（等于规则下标；不是筛选结果里的位置）
     selected: Option<usize>,
     status: SharedString,
     dirty: bool,
@@ -41,22 +41,20 @@ pub struct Probe {
 }
 
 impl Probe {
-    fn selected_row(&self) -> Option<&Row> {
-        self.selected.and_then(|position| self.rows.get(position))
-    }
-
     /// 选中行的名称写回内存里的配置；只有保存按钮才写盘，而且只写探针副本。
     fn rename_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(position) = self.selected else { return };
-        let Some(row) = self.rows.get(position) else { return };
-        let index = row.index;
+        let query = self.search.read(cx).value().to_string();
+        let visible = row::filter(&self.rows, &query);
+        // 只有选中的原始行仍在当前筛选结果里才允许改，避免无匹配/隐藏时改到别的规则
+        let Some(raw) = row::selection_visible(self.selected, &visible) else { return };
+        let Some(rule_index) = self.rows.get(raw).map(|row| row.index) else { return };
         let value = self.name.read(cx).value().to_string();
         let trimmed = value.trim();
         let next = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        if let Some(rule) = self.config.gestures.get_mut(index) {
+        if let Some(rule) = self.config.gestures.get_mut(rule_index) {
             if rule.name != next {
                 rule.name = next;
-                self.rows[position].name = if trimmed.is_empty() { "（未命名）".to_string() } else { trimmed.to_string() };
+                self.rows[raw].name = if trimmed.is_empty() { "（未命名）".to_string() } else { trimmed.to_string() };
                 self.dirty = true;
                 self.status = "有未保存的改动".into();
                 cx.notify();
@@ -65,8 +63,11 @@ impl Probe {
     }
 
     fn toggle_selected(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let Some(index) = self.selected_row().map(|row| row.index) else { return };
-        if let Some(rule) = self.config.gestures.get_mut(index) {
+        let query = self.search.read(cx).value().to_string();
+        let visible = row::filter(&self.rows, &query);
+        let Some(raw) = row::selection_visible(self.selected, &visible) else { return };
+        let Some(rule_index) = self.rows.get(raw).map(|row| row.index) else { return };
+        if let Some(rule) = self.config.gestures.get_mut(rule_index) {
             if rule.enabled != enabled {
                 rule.enabled = enabled;
                 self.rows = row::rows(&self.config);
@@ -144,7 +145,9 @@ impl Probe {
 
     fn detail(&self, cx: &App, view: &Entity<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let row = self.selected_row();
+        let query = self.search.read(cx).value().to_string();
+        let visible = row::filter(&self.rows, &query);
+        let row = row::selection_visible(self.selected, &visible).and_then(|raw| self.rows.get(raw));
         let enabled = row.is_some_and(|row| row.enabled);
         let view = view.clone();
         div()
@@ -214,6 +217,7 @@ impl Render for Probe {
         let count = visible.len();
         LAST_RENDERED_ROWS.store(count, Ordering::Relaxed);
         let selected = self.selected;
+        let selected_position = row::selected_position(selected, &visible);
 
         div()
             .size_full()
@@ -241,8 +245,9 @@ impl Render for Probe {
                                         let name = this.name.clone();
                                         range
                                             .filter_map(|position| {
-                                                let row = this.rows.get(*visible.get(position)?)?;
-                                                let active = selected == Some(position);
+                                                let raw = row::display_row_index(&visible, position)?;
+                                                let row = this.rows.get(raw)?;
+                                                let active = selected_position == Some(position);
                                                 let (view, name) = (view.clone(), name.clone());
                                                 let row_name = row.name.clone();
                                                 Some(
@@ -262,8 +267,8 @@ impl Render for Probe {
                                                         .on_click(move |_, window, cx| {
                                                             name.update(cx, |state, cx| state.set_value(row_name.clone(), window, cx));
                                                             view.update(cx, |this, cx| {
-                                                                this.selected = Some(position);
-                                                                this.status = format!("选中第 {} 行", position + 1).into();
+                                                                this.selected = Some(raw);
+                                                                this.status = format!("选中第 {} 条", raw + 1).into();
                                                                 cx.notify();
                                                             });
                                                         })
