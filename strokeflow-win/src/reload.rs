@@ -13,6 +13,13 @@ use crate::overlay::DrawCmd;
 use crate::{engine, hook, tray};
 use crate::autostart;
 
+/// 热重载错误对用户可见的伴随文件：与配置同目录（config.toml.reload-error）。
+pub fn error_path_for(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    name.push(".reload-error");
+    path.with_file_name(name)
+}
+
 /// 多久看一次配置文件。
 const POLL: Duration = Duration::from_millis(300);
 /// 别的程序可能正写了一半：读失败先等这么久再读一次。
@@ -39,8 +46,14 @@ pub fn spawn(shared: engine::Shared, draw: Sender<DrawCmd>) {
                 }
                 seen = Some(current);
                 match read(&path) {
-                    Ok(config) => apply(&shared, &draw, config),
-                    Err(error) => eprintln!("strokeflow: {error}，保留旧配置"),
+                    Ok(config) => {
+                        let _ = std::fs::remove_file(error_path_for(&path));
+                        apply(&shared, &draw, config);
+                    }
+                    Err(error) => {
+                        eprintln!("strokeflow: {error}，保留旧配置");
+                        let _ = std::fs::write(error_path_for(&path), format!("{error}\n"));
+                    }
                 }
             }
         })
@@ -64,10 +77,7 @@ fn read(path: &Path) -> Result<Config, String> {
             // 空文件多半是别的程序刚截断还没写完：解析它会得到一份没有手势的合法配置
             Ok(text) if text.trim().is_empty() => error = "配置文件是空的".to_string(),
             Ok(text) => match Config::from_toml(&text) {
-                Ok(mut config) => {
-                    config.migrate_legacy_apps();
-                    return Ok(config);
-                }
+                Ok(config) => return Ok(config),
                 Err(reason) => error = format!("配置解析失败（{reason}）"),
             },
             Err(reason) => error = format!("读配置失败（{reason}）"),

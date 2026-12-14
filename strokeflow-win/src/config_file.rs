@@ -33,10 +33,7 @@ pub fn load_or_create() -> Config {
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => match Config::from_toml(&text) {
-            Ok(mut config) => {
-                config.migrate_legacy_apps();
-                config
-            }
+            Ok(config) => config,
             Err(error) => {
                 eprintln!("strokeflow: 配置解析失败（{error}），改用内置默认配置");
                 defaults()
@@ -133,7 +130,7 @@ mod tests {
         assert_eq!(second.gestures.len(), 66);
         assert_eq!(second.scenes.len(), 3);
 
-        // 旧文件（按应用匹配、没有场景）热加载同样迁移，且不会扩权
+        // 旧文件里的显式按应用规则保持原样加载：不自动并进多匹配场景、不扩权也不换模式
         let legacy = r#"
 [[scenes]]
 id = "multi"
@@ -145,9 +142,13 @@ app = { process = "one.exe" }
 action = { type = "window", op = "minimize" }
 "#;
         std::fs::write(&path, legacy).unwrap();
-        let migrated = load_or_create();
+        let loaded = load_or_create();
         let two = WindowInfo { process: Some("two.exe".into()), ..Default::default() };
-        assert!(migrated.lookup(&[E], &[], TriggerKey::Right, &two).is_none());
+        assert!(loaded.lookup(&[E], &[], TriggerKey::Right, &two).is_none());
+        assert_eq!(loaded.gestures.len(), 1);
+        assert_eq!(loaded.scenes.len(), 1, "加载不应擅自生成或改写场景");
+        assert_eq!(loaded.gestures[0].app.as_ref().and_then(|app| app.process.as_deref()), Some("one.exe"));
+        assert!(loaded.gestures[0].scene.is_none());
 
         // 坏掉的配置退回内置默认配置，而不是让手势整体失效
         std::fs::write(&path, "这不是 TOML").unwrap();

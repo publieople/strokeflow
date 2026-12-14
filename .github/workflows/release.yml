@@ -50,9 +50,25 @@ jobs:
       - name: 产物校验与校验和
         shell: pwsh
         run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $expected = @(
+            "strokeflow-gpui-v$version-x64.zip",
+            "strokeflow-gpui-setup-v$version-x64.exe"
+          )
           $assets = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in '.zip', '.exe' })
           if ($assets.Count -ne 2) { throw "expected one zip and one installer, found $($assets.Count)" }
-          $assets | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
+          foreach ($name in $expected) {
+            if ($name -notin $assets.Name) { throw "missing release artifact: $name" }
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = Join-Path 'dist' $expected[0]
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath).Path)
+          try {
+            $wanted = @('LICENSE', 'USAGE.md', 'strokeflow.exe', 'strokeflow-gpui.exe') | Sort-Object
+            $actual = @($zip.Entries | Where-Object { $_.Length -gt 0 } | ForEach-Object { ($_.FullName -split '/')[-1] } | Sort-Object)
+            if (Compare-Object $wanted $actual) { throw "unexpected zip contents: $($actual -join ', ')" }
+          } finally { $zip.Dispose() }
+          $assets | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
             Set-Content dist/SHA256SUMS -Encoding ascii
       - name: 创建或更新 Release
         shell: pwsh

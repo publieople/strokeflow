@@ -241,9 +241,7 @@ pub fn load(override_path: Option<&Path>) -> Result<Config, String> {
         return Ok(settings::default_config());
     }
     let text = std::fs::read_to_string(path).map_err(|error| format!("读配置失败（{error}）"))?;
-    let mut config = Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）"))?;
-    config.migrate_legacy_apps();
-    Ok(config)
+    Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）"))
 }
 
 // ── 搜索过滤 ──────────────────────────────────────────────────────
@@ -1544,6 +1542,16 @@ impl Draft {
         self.refresh();
     }
 
+    /// 恢复默认手势库（66 条与默认场景），只改草稿，保留当前选项/显示/通用设置；保存前可放弃还原。
+    pub fn restore_default_gestures(&mut self) {
+        let defaults = settings::default_config();
+        self.config.gestures = defaults.gestures;
+        self.config.scenes = defaults.scenes;
+        self.pending_actions.clear();
+        self.editor = None;
+        self.refresh();
+    }
+
     /// 把录到的一笔写回规则草稿：只换起手键、方向与修饰键，别的原样保留。
     ///
     /// 触发时机（松手才执行 / 修饰键一到就执行）不在这结果里，录之前定的意图就是它。
@@ -2166,11 +2174,16 @@ action = { type = "window", op = "minimize" }
         assert!(reopened.lookup(&[Direction::E], &[], TriggerKey::Right, &one).is_some());
         assert!(reopened.lookup(&[Direction::E], &[], TriggerKey::Right, &two).is_none());
         assert_eq!(reopened, config);
-        // 界面上「作用范围」显示为单程序场景，规则不再带 app
-        let draft = Draft::new(reopened.clone());
+        // 显式指定应用模式保存重开后保持「指定应用」，不会无故变成场景
+        assert_eq!(reopened.gestures[0].app.as_ref().and_then(|app| app.process.as_deref()), Some("one.exe"));
+        assert!(reopened.gestures[0].scene.is_none());
+        assert_eq!(reopened.scenes.len(), 1, "加载保存不应悄悄新增场景");
+        let mut draft = Draft::new(reopened.clone());
+        draft.select(Some(0));
+        assert_eq!(draft.editor.as_ref().map(|editor| editor.scope.kind()), Some(ScopeKind::App));
+        assert_eq!(draft.editor.as_ref().map(|editor| editor.scope.field(ScopeField::Process).to_string()), Some("one.exe".to_string()));
         let text = scope_text(&reopened.gestures[0], &reopened);
-        assert!(!text.is_empty());
-        assert!(draft.config.gestures.iter().all(|rule| rule.app.is_none()));
+        assert!(text.contains("one.exe"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

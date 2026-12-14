@@ -10,7 +10,10 @@ param(
     [string]$Config,
     [int]$HoldMs = 6000,
     [int]$SelectRow = -1,
-    [switch]$SceneManager
+    [switch]$SceneManager,
+    [int]$Width = 0,
+    [int]$Height = 0,
+    [switch]$OpenDetail
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,6 +51,9 @@ Remove-Item $stderrFile -ErrorAction SilentlyContinue
 $appArgs = @('--config', $Config, '--page', $Page, '--no-focus', '--hold-ms', "$HoldMs")
 if ($SelectRow -ge 0) { $appArgs += @('--select', "$SelectRow") }
 if ($SceneManager) { $appArgs += '--scene-manager' }
+if ($Width -gt 0) { $appArgs += @('--width', "$Width") }
+if ($Height -gt 0) { $appArgs += @('--height', "$Height") }
+if ($OpenDetail) { $appArgs += '--open-detail' }
 $proc = Start-Process -FilePath $Exe -ArgumentList $appArgs -PassThru -RedirectStandardError $stderrFile
 
 $deadline = (Get-Date).AddSeconds(25)

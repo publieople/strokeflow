@@ -27,7 +27,7 @@ use windows::Win32::Graphics::GdiPlus::{
     CombineModeReplace, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, Status, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, PeekMessageW, RegisterClassExW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
@@ -57,9 +57,25 @@ const SLACK: i32 = 128;
 /// GDI+ 的 PixelFormat32bppARGB。
 const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
 
-/// 线宽系数：WGestures 的笔宽是 2 × DPI 系数。
-fn dpi_scale() -> f64 {
-    unsafe { GetDpiForSystem() as f64 / 96.0 }
+/// 系统 DPI 系数：作为 GetDpiForMonitor 不可用时的回退。
+fn dpi_scale_system() -> f64 {
+    unsafe { GetDpiForSystem().max(96) as f64 / 96.0 }
+}
+
+/// 光标所在显示器的有效 DPI 系数：多显示器混合缩放时按每笔起手所在屏幕计算，
+/// 取不到该显示器 DPI 才退回系统 DPI。
+fn dpi_scale_at(x: f64, y: f64) -> f64 {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 }, MONITOR_DEFAULTTONEAREST);
+        if !monitor.0.is_null() {
+            let mut dx = 0u32;
+            let mut dy = 0u32;
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                return dx as f64 / 96.0;
+            }
+        }
+    }
+    dpi_scale_system()
 }
 
 /// 轨迹绘制尺寸（像素）：彩色笔 2 × 缩放，白边总宽 = 彩色笔 + 4 × 缩放（左右各多 2 × 缩放），
@@ -106,6 +122,7 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
     let mut trail: Vec<(i32, i32)> = Vec::new();
     let mut color: Option<Rgba> = None;
     let mut cursor = (0, 0);
+    let mut scale = dpi_scale_system();
     let mut trail_fade: Option<Instant> = None;
     let mut hint_until: Option<(Instant, bool)> = None;
     let mut hint_fade: Option<Instant> = None;
@@ -114,6 +131,7 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
             Ok(DrawCmd::Begin(point)) => {
                 trail.clear();
                 cursor = (point.x as i32, point.y as i32);
+                scale = dpi_scale_at(point.x, point.y);
                 trail.push(cursor);
                 layer = None;
                 trail_fade = None;
@@ -129,15 +147,15 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
                 if let Some(&previous) = trail.last().filter(|previous| **previous != current) {
                     trail.push(current);
                     if let Some(color) = color {
-                        let bounds = bounds(&trail);
+                        let bounds = bounds_scaled(&trail, scale);
                         // 位图装不下新的包围盒就重建并整条重画，否则只重画新增的这一段
                         let updated = match layer.take() {
-                            Some(mut existing) if existing.covers(bounds) => {
+                            Some(mut existing) if existing.covers(bounds) && existing.scale == scale => {
                                 existing.draw_segment(&trail, previous, current);
                                 existing
                             }
                             _ => {
-                                let mut fresh = Layer::new(trail_window, bounds, color);
+                                let mut fresh = Layer::new_scaled(trail_window, bounds, color, scale);
                                 let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
                                 fresh.draw_all(&trail);
                                 fresh
@@ -155,7 +173,7 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
                     layer = None;
                     match color {
                         Some(color) if trail.len() > 1 => {
-                            let mut fresh = Layer::new(trail_window, bounds(&trail), color);
+                            let mut fresh = Layer::new_scaled(trail_window, bounds_scaled(&trail, scale), color, scale);
                             let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
                             fresh.draw_all(&trail);
                             fresh.present(255);
@@ -238,10 +256,6 @@ fn fade_alpha(start: Instant, now: Instant) -> Option<u8> {
     Some((255.0 * (1.0 - elapsed.as_secs_f64() / FADE.as_secs_f64())) as u8)
 }
 
-fn bounds(trail: &[(i32, i32)]) -> (i32, i32, i32, i32) {
-    bounds_scaled(trail, dpi_scale())
-}
-
 fn bounds_scaled(trail: &[(i32, i32)], scale: f64) -> (i32, i32, i32, i32) {
     let mut left = i32::MAX;
     let mut top = i32::MAX;
@@ -317,10 +331,6 @@ struct Layer {
 }
 
 impl Layer {
-    unsafe fn new(hwnd: HWND, bounds: (i32, i32, i32, i32), color: Rgba) -> Self {
-        Self::new_scaled(hwnd, bounds, color, dpi_scale())
-    }
-
     unsafe fn new_scaled(hwnd: HWND, (left, top, right, bottom): (i32, i32, i32, i32), color: Rgba, scale: f64) -> Self {
         let (core, border, _) = trail_metrics(scale);
         let width = right - left + SLACK;
@@ -728,11 +738,19 @@ mod tests {
 
     #[test]
     fn the_trail_bounds_leave_room_for_the_border_and_the_antialiasing() {
-        let (left, top, right, bottom) = bounds(&[(10, 20), (30, 40)]);
-        let (_, border, padding) = trail_metrics(dpi_scale());
-        assert_eq!((left, top, right, bottom), (10 - padding, 20 - padding, 30 + padding, 40 + padding));
-        // 外扩量要盖住白边半宽加抗锯齿带宽
-        assert!(padding as f32 >= border / 2.0 + 1.0);
+        for scale in [1.0, 1.25, 1.5] {
+            let (left, top, right, bottom) = bounds_scaled(&[(10, 20), (30, 40)], scale);
+            let (_, border, padding) = trail_metrics(scale);
+            assert_eq!((left, top, right, bottom), (10 - padding, 20 - padding, 30 + padding, 40 + padding));
+            // 外扩量要盖住白边半宽加抗锯齿带宽
+            assert!(padding as f32 >= border / 2.0 + 1.0);
+        }
+    }
+
+    #[test]
+    fn per_monitor_scale_lookup_returns_a_sane_positive_scale() {
+        let scale = dpi_scale_at(0.0, 0.0);
+        assert!(scale >= 1.0 && scale <= 4.0, "scale={scale}");
     }
 
     #[test]
@@ -827,7 +845,9 @@ mod tests {
 
     #[test]
     fn a_trail_of_one_point_draws_nothing() {
-        let mut layer = unsafe { Layer::new(HWND::default(), bounds(&[(10, 10)]), [47, 91, 255, 255]) };
+        let mut layer = unsafe {
+            Layer::new_scaled(HWND::default(), bounds_scaled(&[(10, 10)], 1.0), [47, 91, 255, 255], 1.0)
+        };
         unsafe { layer.draw_all(&[(10, 10)]) };
         let drawn = (0..layer.width * layer.height)
             .map(|index| unsafe { *layer.bits.add(index as usize) })

@@ -1,11 +1,10 @@
-//! strokeflow 设置界面的 GPUI 实现（阶段 2）。
+//! strokeflow 设置界面的 GPUI 实现（当前正式候选版）。
 //!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! 已接通：七页导航与主题、手势列表基础交互、选项页三组与一次性提权四态反馈、
-//! 关于页常驻进程操作、快速入门、测试页（只匹配不执行）、原生导入导出。
-//! 录制页仍为阶段 3 占位；单实例互斥与 --settings/--quick-start 唤起沿用设置核心。
-//! 托盘目前仍打开旧版设置入口，GPUI 接入托盘与单文件整合留阶段 5。
+//! 常驻热开模型：进程持有单实例互斥量与一扇 GPUI 窗口（--resident 由常驻引擎预热为隐藏），
+//! 托盘或新进程通过本地命名事件 IPC 显隐同一扇窗口、切换页面、恢复最小化与置前；
+//! 用户关闭窗口只隐藏不退出；引擎退出/重启发送 Quit 命令让窗口与通道优雅释放。
 //! --self-test 的保存写入隔离到临时文件，不修改传入配置副本及它的既有备份。
 
 mod app;
@@ -24,20 +23,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 
 const USAGE: &str = r#"用法：strokeflow-gpui [选项]
   不带参数 / --settings  打开设置窗口（默认手势页）
   --quick-start          打开设置窗口并进入快速入门页
+  --resident             预热为隐藏的常驻设置界面（由常驻引擎启动；托盘经本地 IPC 热开）
   --config 路径          读写指定的配置文件副本（自测用；不参与单实例、不动开机自启）
   --page 名称            启动页：gestures|options|record|test|transfer|about|quickstart（自测用）
   --no-focus             窗口显示但不抢系统焦点（自测/截图用）
+  --width N / --height N 指定初始窗口逻辑尺寸（自测/截图用）
+  --open-detail          窄窗截图时直接进入选中规则的编辑页（自测/截图用）
   --hold-ms N            N 毫秒后自动退出（截图用）
   --self-test            跑一遍导航渲染与手势列表回归自检后退出（必须配 --config）
   --help                 显示这段说明"#;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Options {
     page: app::Page,
     config: Option<PathBuf>,
@@ -46,6 +48,10 @@ struct Options {
     self_test: bool,
     select_row: Option<usize>,
     scene_manager: bool,
+    resident_prewarm: bool,
+    width: Option<f32>,
+    height: Option<f32>,
+    open_detail: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -57,12 +63,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         self_test: false,
         select_row: None,
         scene_manager: false,
+        resident_prewarm: false,
+        width: None,
+        height: None,
+        open_detail: false,
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--settings" => {}
             "--quick-start" => options.page = app::Page::QuickStart,
+            "--resident" => options.resident_prewarm = true,
             "--no-focus" => options.no_focus = true,
             "--self-test" => options.self_test = true,
             "--page" => {
@@ -85,6 +96,15 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 options.select_row = Some(value.parse().map_err(|_| format!("--select 不是数字：{value}"))?);
             }
             "--scene-manager" => options.scene_manager = true,
+            "--open-detail" => options.open_detail = true,
+            "--width" => {
+                let value = iter.next().ok_or("--width 后面要跟像素值")?;
+                options.width = Some(value.parse().map_err(|_| format!("--width 不是数字：{value}"))?);
+            }
+            "--height" => {
+                let value = iter.next().ok_or("--height 后面要跟像素值")?;
+                options.height = Some(value.parse().map_err(|_| format!("--height 不是数字：{value}"))?);
+            }
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("不认识的参数：{other}")),
         }
@@ -142,15 +162,23 @@ fn main() -> ExitCode {
     // 正式窗口参与单实例：已开着就把已有窗口叫到前面，自己退出。
     // 自测窗口（--config / --self-test）不参与，读的是另一份配置。
     let single_instance = options.config.is_none() && !options.self_test;
+    let resident = single_instance;
+    let prewarm = options.resident_prewarm;
     let _primary = if single_instance {
         match strokeflow_settings_core::acquire() {
             strokeflow_settings_core::Instance::AlreadyRunning => {
+                if prewarm {
+                    // 引擎预热时已有设置实例（独立打开的或在退出中的）：不重复拉起，也不惊动它
+                    eprintln!("settings_already_running=1 mode=prewarm");
+                    return ExitCode::SUCCESS;
+                }
                 let page = if options.page == app::Page::QuickStart {
                     strokeflow_settings_core::Page::QuickStart
                 } else {
                     strokeflow_settings_core::Page::Options
                 };
                 strokeflow_settings_core::signal(page);
+                eprintln!("settings_wake_sent page={}", page.id());
                 return ExitCode::SUCCESS;
             }
             strokeflow_settings_core::Instance::Primary(handle) => Some(handle),
@@ -170,25 +198,39 @@ fn main() -> ExitCode {
     let start_page = options.page;
     let initial_select = options.select_row;
     let open_scene_manager = options.scene_manager;
-    let no_focus = options.no_focus || options.self_test;
+    let open_detail = options.open_detail;
+    let no_focus = options.no_focus
+        || options.self_test
+        || std::env::var_os("STROKEFLOW_TEST_SETTINGS_NO_FOCUS").is_some();
+    let window_width = options.width.unwrap_or(1200.0).max(840.0);
+    let window_height = options.height.unwrap_or(780.0).max(600.0);
     let hold_ms = options.hold_ms;
     let self_test = options.self_test;
     let config_override = options.config.clone();
-    eprintln!("gpui_ready_ms={:.1}", started.elapsed().as_secs_f64() * 1000.0);
+    eprintln!(
+        "gpui_ready_ms={:.1} resident={resident} prewarm={prewarm}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
 
     let shell_slot: Rc<RefCell<Option<gpui::Entity<app::AppShell>>>> = Rc::new(RefCell::new(None));
     let slot_for_window = shell_slot.clone();
     let slot_for_test = shell_slot.clone();
     let slot_for_wake = shell_slot.clone();
+    let slot_for_reload = shell_slot.clone();
 
-    application().run(move |cx: &mut App| {
+    let application = application();
+    // 常驻模式：窗口关闭后只隐藏同一扇窗口，只有显式退出命令/退出调用才结束事件循环
+    let application = if resident { application.with_quit_mode(QuitMode::Explicit) } else { application };
+    application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
+        let bounds = Bounds::centered(None, size(px(window_width), px(window_height)), cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(840.), px(600.))),
                 titlebar: Some(TitlebarOptions { title: Some("strokeflow 设置".into()), ..Default::default() }),
-                focus: !no_focus,
+                focus: !no_focus && !prewarm,
+                show: !prewarm,
                 ..Default::default()
             },
             move |window, cx| {
@@ -202,6 +244,8 @@ fn main() -> ExitCode {
                     started,
                     initial_select,
                     open_scene_manager,
+                    open_detail,
+                    resident,
                     window,
                     cx,
                 );
@@ -230,6 +274,13 @@ fn main() -> ExitCode {
                     });
                 }
                 Ok(_) => {
+                    if prewarm {
+                        eprintln!(
+                            "resident_prewarm_ready_ms={:.1} hwnd={}",
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            strokeflow_settings_core::own_window_hwnd_value()
+                        );
+                    }
                     if self_test {
                         let shell = slot_for_test.borrow().clone();
                         let mut failures: Vec<String> = action_failures_task.lock().map(|slot| slot.clone()).unwrap_or_default();
@@ -263,27 +314,75 @@ fn main() -> ExitCode {
         })
         .detach();
 
+        // 热重载失败提示：每秒检查引擎写下的错误伴随文件，变化时刷新界面（无变化不重绘）
+        cx.spawn(async move |async_cx| {
+            loop {
+                async_cx.background_executor().timer(Duration::from_millis(800)).await;
+                let shell = slot_for_reload.borrow().clone();
+                if let Some(shell) = shell {
+                    let _ = async_cx.update(|cx| {
+                        shell.update(cx, |this, cx| this.refresh_reload_error(cx));
+                    });
+                }
+            }
+        })
+        .detach();
+
         if let Some(wake) = wake {
             cx.spawn(async move |async_cx| {
                 loop {
-                    async_cx.background_executor().timer(Duration::from_millis(120)).await;
-                    let pages = wake.drain();
-                    if pages.is_empty() {
+                    // 常驻热开：短间隔检查本地命名事件，避免 120ms 轮询给唤醒增加可见延迟
+                    async_cx.background_executor().timer(Duration::from_millis(10)).await;
+                    if slot_for_wake.borrow().is_none() {
                         continue;
                     }
-                    for core_page in pages {
-                        let page = app::Wake::page_for(core_page);
-                        let shell = slot_for_wake.borrow().clone();
-                        async_cx.update(|cx| {
-                            if let Some(shell) = shell {
-                                shell.update(cx, |this, cx| this.select_page(page, cx));
+                    for event in wake.drain() {
+                        match event {
+                            app::WakeEvent::Quit => {
+                                let hwnd = strokeflow_settings_core::own_window_hwnd_value();
+                                eprintln!("settings_quit hwnd={hwnd}");
+                                async_cx.update(|cx| cx.quit());
+                                return;
                             }
-                            if activate_on_wake {
-                                if let Some(handle) = cx.windows().first().copied() {
-                                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                                }
+                            app::WakeEvent::Show(page) => {
+                                let t0 = Instant::now();
+                                let page_id = page.id();
+                                let hwnd = strokeflow_settings_core::own_window_hwnd_value();
+                                let shell = slot_for_wake.borrow().clone();
+                                let activate = activate_on_wake;
+                                async_cx.update(|cx| {
+                                    if let Some(shell) = shell {
+                                        shell.update(cx, |this, cx| this.select_page(page, cx));
+                                    }
+                                    let revealed = strokeflow_settings_core::reveal_own_window(activate);
+                                    if let Some(handle) = cx.windows().first().copied() {
+                                        let _ = handle.update(cx, |_, window, _cx| {
+                                            if activate {
+                                                window.activate_window();
+                                            }
+                                            window.refresh();
+                                            window.on_next_frame(move |window, cx| {
+                                                let first_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                                window.on_next_frame(move |window, cx| {
+                                                    let presented_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                                    let (iconic, visible) = strokeflow_settings_core::own_window_state();
+                                                    let hwnd_now = strokeflow_settings_core::own_window_hwnd_value();
+                                                    let rendered = app::rendered_page().map(|p| p.id()).unwrap_or("none");
+                                                    eprintln!(
+                                                        "wake_show page={page_id} rendered_page={rendered} hwnd={hwnd} same_hwnd={} activate={activate} revealed={revealed} first_frame_ms={first_frame_ms:.1} presented_ms={presented_ms:.1} visible={visible} iconic={iconic}",
+                                                        hwnd == hwnd_now
+                                                    );
+                                                    let _ = (window, cx);
+                                                });
+                                                let _ = (window, cx);
+                                            });
+                                        });
+                                    } else {
+                                        eprintln!("wake_show page={page_id} error=no_window");
+                                    }
+                                });
                             }
-                        });
+                        }
                     }
                 }
             })
@@ -312,6 +411,16 @@ mod tests {
         assert_eq!(options.page, Page::Gestures);
         assert!(options.config.is_none());
         assert!(!options.self_test);
+    }
+
+    #[test]
+    fn resident_prewarm_flag_is_parsed_without_changing_page() {
+        let options = parse(&["--resident"]).unwrap();
+        assert!(options.resident_prewarm);
+        assert_eq!(options.page, Page::Gestures);
+        let quick = parse(&["--resident", "--quick-start"]).unwrap();
+        assert!(quick.resident_prewarm);
+        assert_eq!(quick.page, Page::QuickStart);
     }
 
     #[test]

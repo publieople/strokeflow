@@ -9,7 +9,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
-use crate::{autostart, config_file, elevate, engine, hook, instance, overlay, record, reload, tray, wide};
+use crate::{autostart, config_file, elevate, engine, hook, instance, overlay, record, reload, settings_ipc, tray, wide};
 
 /// 提权实例等旧实例交出互斥量的上限；旧实例退出只要一瞬间，超时多半是它卡住了。
 const TAKEOVER_TIMEOUT_MS: u32 = 15_000;
@@ -30,29 +30,54 @@ pub fn run() -> ExitCode {
     };
     let config = config_file::load_or_create();
     let gestures = config.gestures.len();
-    autostart::sync(config.general.auto_start, config.general.auto_start_elevated);
+    // 仅隔离自动测试用：不碰系统自启注册表、不装全局鼠标钩子；托盘、预热与退出生命周期照常真实运行
+    let isolated_test = std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some();
+    if !isolated_test {
+        autostart::sync(config.general.auto_start, config.general.auto_start_elevated);
+    }
     eprintln!(
         "strokeflow: 已启动，{gestures} 条手势；起始移动 {} px，起手超时 {} ms，停留超时 {} ms",
         config.recognizer.initial_move_px, config.recognizer.initial_stay_timeout_ms, config.recognizer.stay_timeout_ms
     );
 
-    let (input_tx, input_rx) = std::sync::mpsc::channel();
-    let (draw_tx, draw_rx) = std::sync::mpsc::channel();
-    let shared = engine::shared(config.clone());
-    overlay::spawn(draw_rx, config.display.clone());
-    hook::spawn(input_tx, hook::config_of(&config));
-    engine::spawn(shared.clone(), input_rx, draw_tx.clone());
+    if !isolated_test {
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        let (draw_tx, draw_rx) = std::sync::mpsc::channel();
+        let shared = engine::shared(config.clone());
+        overlay::spawn(draw_rx, config.display.clone());
+        hook::spawn(input_tx, hook::config_of(&config));
+        engine::spawn(shared.clone(), input_rx, draw_tx.clone());
+        reload::spawn(shared, draw_tx);
+        record::spawn();
+    }
     tray::set_hotkey(config.general.pause_resume_hotkey.clone());
-    reload::spawn(shared, draw_tx);
-    record::spawn();
+    // 预热同目录的 GPUI 设置界面（隐藏窗口常驻）；没有设置程序时自动跳过
+    settings_ipc::start_settings_prewarm();
+    if let Some(hold_ms) = args_hold_ms() {
+        let _ = std::thread::Builder::new().name("strokeflow-hold".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+            tray::request_exit();
+        });
+    }
 
     tray::run(); // 用户在托盘菜单里选「退出」时返回
 
     hook::uninstall();
     hook::print_stats();
+    // 常驻退出/重启：通知并等待设置窗口关闭、通道释放
+    let _ = settings_ipc::shutdown_settings_ui(std::time::Duration::from_millis(2500));
     // 存根先删、进程后退出：新实例拿到互斥量时看到的就是新的存根。
     drop(pid_file);
     ExitCode::SUCCESS
+}
+
+/// 测试用自动退出参数：--hold-ms N（生产不带此参数）。
+fn args_hold_ms() -> Option<u64> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|arg| arg == "--hold-ms")
+        .and_then(|index| args.get(index + 1))
+        .and_then(|value| value.parse().ok())
 }
 
 /// 单实例保护：同一个配置目录只允许一个实例，配置目录不同的实例互不干扰。

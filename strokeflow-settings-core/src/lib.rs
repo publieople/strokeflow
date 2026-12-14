@@ -67,6 +67,18 @@ pub fn config_path() -> Result<PathBuf, String> {
     config_file::config_path().ok_or_else(|| "找不到 %APPDATA%，无法定位配置文件".to_string())
 }
 
+/// 热重载错误伴随文件的路径（与配置同目录的 config.toml.reload-error）。
+pub fn reload_error_path_for(path: &Path) -> PathBuf {
+    strokeflow_win::reload::error_path_for(path)
+}
+
+/// 读取引擎写下的热重载错误（与配置同目录的 .reload-error 伴随文件）；没有错误返回 None。
+pub fn read_reload_error_for_path(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(reload_error_path_for(path)).ok()?;
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 /// 备份路径：config.toml 旁边加一个 .bak。
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
@@ -89,11 +101,8 @@ pub fn load() -> Result<Config, String> {
     }
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("读配置失败（{error}）：{}", path.display()))?;
-    let mut config =
-        Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))?;
-    // 旧配置里的按应用规则搬进场景；只在内存里，保存时才落盘
-    config.migrate_legacy_apps();
-    Ok(config)
+    // 显式按应用规则保持 [gestures.app]，不再自动改成场景：保存重开不换作用范围模式
+    Config::from_toml(&text).map_err(|error| format!("配置解析失败（{error}）：{}", path.display()))
 }
 
 /// 系统「辅助功能 → 视觉效果 → 动画效果」是否开启；读取只需要只读查询，不改系统设置。
@@ -826,7 +835,10 @@ pub fn restart() -> Result<String, String> {
             for pid in pids {
                 terminate(pid)?;
             }
-            spawn(&exe, "已重启")
+            let message = spawn(&exe, "已重启")?;
+            // 重启后关闭旧设置窗口与通道；新引擎会重新预热隐藏的设置界面
+            signal_quit();
+            Ok(message)
         }
         Plan::Start => spawn(&exe, "已启动"),
     }
@@ -923,10 +935,18 @@ pub enum Instance {
 
 static SHOW_EVENT: AtomicIsize = AtomicIsize::new(0);
 static QUICK_EVENT: AtomicIsize = AtomicIsize::new(0);
+static QUIT_EVENT: AtomicIsize = AtomicIsize::new(0);
 
-/// 抢单实例，并把「显示窗口」用的事件建好（事件对象要一直留着，别的实例才发得进来）。
+/// 唤醒常驻设置界面的命令：显示某页，或优雅退出（引擎退出/重启时释放窗口与通道）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCommand {
+    Show(Page),
+    Quit,
+}
+
+/// 抢单实例，并把「显示窗口」与「退出」用的事件建好（事件对象要一直留着，别的进程才发得进来）。
 pub fn acquire() -> Instance {
-    let name = wide(&format!("Local\\strokeflow-settings-{:016x}", fnv1a(&config_dir_key())));
+    let name = strokeflow_win::settings_ipc::settings_instance_wide_name();
     unsafe {
         let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) else {
             // 抢不到互斥量就别拦着用户：照常开窗口，只是没法被叫到前面
@@ -938,13 +958,23 @@ pub fn acquire() -> Instance {
         }
         SHOW_EVENT.store(open_event(Page::Options), Ordering::Relaxed);
         QUICK_EVENT.store(open_event(Page::QuickStart), Ordering::Relaxed);
+        QUIT_EVENT.store(open_event_kind("quit"), Ordering::Relaxed);
         Instance::Primary(handle)
     }
 }
 
 /// 通知已经开着的窗口显示指定页面；没有窗口在听时什么也不做。
 pub fn signal(page: Page) {
-    let raw = open_event(page);
+    signal_kind(page.event());
+}
+
+/// 通知常驻设置界面优雅退出并释放窗口与通道。
+pub fn signal_quit() {
+    signal_kind("quit");
+}
+
+fn signal_kind(kind: &str) {
+    let raw = open_event_kind(kind);
     if raw != 0 {
         unsafe {
             let _ = SetEvent(HANDLE(raw as *mut c_void));
@@ -971,14 +1001,39 @@ pub fn wait_for_show() -> Option<Page> {
     }
 }
 
+/// 阻塞等待常驻设置界面的下一条命令（显示某页或退出）；事件没建起来时返回 None。
+pub fn wait_for_command() -> Option<SettingsCommand> {
+    let show = SHOW_EVENT.load(Ordering::Relaxed);
+    let quick = QUICK_EVENT.load(Ordering::Relaxed);
+    let quit = QUIT_EVENT.load(Ordering::Relaxed);
+    if show == 0 || quick == 0 || quit == 0 {
+        return None;
+    }
+    let handles = [HANDLE(show as *mut c_void), HANDLE(quick as *mut c_void), HANDLE(quit as *mut c_void)];
+    let index = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0;
+    if index == WAIT_OBJECT_0.0 {
+        Some(SettingsCommand::Show(Page::Options))
+    } else if index == WAIT_OBJECT_0.0 + 1 {
+        Some(SettingsCommand::Show(Page::QuickStart))
+    } else if index == WAIT_OBJECT_0.0 + 2 {
+        Some(SettingsCommand::Quit)
+    } else {
+        None
+    }
+}
+
 fn open_event(page: Page) -> isize {
-    let name = wide(&format!(
-        "Local\\strokeflow-settings-{:016x}-{}",
-        fnv1a(&config_dir_key()),
-        page.event()
-    ));
+    open_event_kind(page.event())
+}
+
+fn open_event_kind(kind: &str) -> isize {
+    let name = strokeflow_win::settings_ipc::settings_event_wide_name(kind);
     unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).map(|handle| handle.0 as isize).unwrap_or(0) }
 }
+
+pub use strokeflow_win::settings_ipc::{
+    hide_own_window, own_window_hwnd_value, own_window_state, reveal_own_window, settings_instance_running,
+};
 
 /// 配置目录的规范化写法：%APPDATA% 的小写形式；与常驻进程的单实例互斥量同一套算法。
 fn config_dir_key() -> String {

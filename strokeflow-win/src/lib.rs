@@ -18,6 +18,7 @@ pub mod record;
 pub mod reload;
 pub mod runtime;
 pub mod session;
+pub mod settings_ipc;
 pub mod tray;
 pub mod window_info;
 

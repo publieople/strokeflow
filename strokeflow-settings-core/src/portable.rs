@@ -56,10 +56,8 @@ pub fn export_to(path: &Path, config: &Config) -> Result<(), Issue> {
 pub fn import_from(path: &Path) -> Result<ImportPreview, String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("读导入文件失败（{error}）：{}", path.display()))?;
-    let mut config =
+    let config =
         Config::from_toml(&text).map_err(|error| format!("导入文件解析失败（{error}）：{}", path.display()))?;
-    // 旧配置里的按应用规则搬进场景：与设置界面自己读配置时同一套做法，预览即写盘内容
-    config.migrate_legacy_apps();
     let issues = validate_all(&config);
     Ok(ImportPreview { path: path.display().to_string(), summary: summarize(&config), config, issues })
 }
@@ -305,7 +303,7 @@ action = { type = "window", op = "maximize" }
     }
 
     #[test]
-    fn a_legacy_app_rule_is_migrated_before_it_is_written() {
+    fn an_app_scoped_rule_keeps_its_explicit_mode_through_import() {
         let dir = temp_dir("legacy");
         let source = dir.join("incoming.toml");
         let target = dir.join("config.toml");
@@ -325,11 +323,13 @@ action = { type = "window", op = "close" }
         std::fs::write(&source, legacy.to_toml()).unwrap();
         let preview = import_from(&source).unwrap();
         assert!(preview.issues.is_empty(), "{:?}", preview.issues);
-        assert_eq!(preview.summary.scenes, 1);
-        assert!(preview.config.gestures[0].app.is_none());
+        assert_eq!(preview.summary.scenes, 0, "显式按应用规则保持按应用模式，不自动建场景");
+        assert_eq!(preview.config.gestures[0].app.as_ref().and_then(|app| app.process.as_deref()), Some("chrome.exe"));
+        assert!(preview.config.gestures[0].scene.is_none());
         apply_import(&target, &preview).unwrap();
         let written = Config::from_toml(&std::fs::read_to_string(&target).unwrap()).unwrap();
-        assert!(written.gestures[0].scene.is_some());
+        assert_eq!(written.gestures[0].app.as_ref().and_then(|app| app.process.as_deref()), Some("chrome.exe"));
+        assert!(written.gestures[0].scene.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

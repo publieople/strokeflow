@@ -2,6 +2,7 @@
 ; 安装目标目录里放两个文件：strokeflow.exe（常驻/托盘）与 strokeflow-gpui.exe（GPUI 设置）。
 ; 构建：cargo build --release -p strokeflow-win -p strokeflow-settings-gpui
 ; 编译：ISCC.exe /DMyAppVersion=0.1.0 strokeflow-gpui.iss
+; 与旧版单 exe 安装器共用同一个 AppId，装过旧版的机器可以直接升级覆盖，卸载项不会出现两条。
 
 #ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
@@ -12,7 +13,7 @@
 #define MySettingsExeName "strokeflow-gpui.exe"
 
 [Setup]
-AppId={{7B5B8C52-4C1E-4A30-9D9F-29A5D6B751A2}
+AppId={{01A2602B-E786-748E-9836-13D30FD66AAD}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppName}
@@ -38,6 +39,11 @@ Source: "..\target\release\strokeflow-win.exe"; DestDir: "{app}"; DestName: "{#M
 Source: "..\target\release\strokeflow-gpui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\USAGE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; 升级时清掉原生化之前那套双 exe 留下的文件，只删这两个具体文件，不做递归删除。
+Type: files; Name: "{app}\strokeflow-win.exe"
+Type: files; Name: "{app}\strokeflow-settings.exe"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Comment: "常驻手势引擎与托盘"

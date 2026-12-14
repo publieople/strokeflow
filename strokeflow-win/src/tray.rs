@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hook;
 use crate::instance::{self, UiTarget};
+use crate::settings_ipc;
 use crate::wide;
 
 /// strokeflow.rc 里托盘图标资源的编号：2 号是简化版（16/24/32 三帧），1 号是文件图标。
@@ -38,6 +39,7 @@ const ID_EXIT: usize = 4;
 /// 设置界面要求提权：托盘线程自己弹 UAC 重新拉起，拉起成功才退出。
 const ELEVATE_MESSAGE: u32 = WM_APP + 3;
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static TRAY_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 菜单里的一项：文字加命令，或者一条分隔线。
@@ -137,7 +139,17 @@ pub fn set_hotkey(hotkey: Vec<String>) {
     }
 }
 
+/// 让托盘消息循环优雅退出（测试超时/外部收尾用）；在托盘线程上投递 WM_QUIT。
+pub fn request_exit() -> bool {
+    let thread = TRAY_THREAD.load(Ordering::SeqCst);
+    if thread == 0 {
+        return false;
+    }
+    unsafe { windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(thread, 0x0012, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
 pub fn run() {
+    TRAY_THREAD.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::SeqCst);
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败").0);
         let class = wide("strokeflow-tray");
@@ -203,6 +215,7 @@ pub fn run() {
         }
 
         TRAY_WINDOW.store(0, Ordering::Relaxed);
+        TRAY_THREAD.store(0, Ordering::SeqCst);
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
 }
@@ -290,8 +303,12 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 }
 
-/// 打开设置界面；已经开着时由设置界面自己把窗口叫到前面，不会开第二个。
+/// 打开设置界面：已有常驻设置实例时直接走本地 IPC 显隐/定位页/置前（不再起进程）；
+/// 没有实例时才启动同目录的设置程序，由它自己占单实例并成为常驻。
 fn open_settings(quick_start: bool) {
+    if settings_ipc::signal_settings_show(quick_start) {
+        return;
+    }
     match instance::ui_target() {
         // 单文件程序：设置界面就是自己，用 --settings 拉起另一个自己。
         UiTarget::SelfApp => {
