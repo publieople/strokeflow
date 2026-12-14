@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONUP,
 };
 
-use strokeflow_win::{keys, window_info};
+use crate::{keys, window_info};
 
 /// 放行点击时注入的事件带上这个标记，钩子据此不把它当成新手势。
 /// 实测注入事件的 dwExtraInfo 到钩子里只剩低 32 位，所以标记取 32 位值、也只比低 32 位。

@@ -1,6 +1,6 @@
 //! 选项页：通用、参数、显示三组配置的全部字段；解析错误与校验结果内联显示。
 
-use iced::widget::{button, column, container, row, scrollable, slider, space, text, text_input, toggler};
+use iced::widget::{column, container, row, scrollable, slider, space, text, text_input, toggler};
 use iced::{Element, Length};
 
 use crate::app::{Message, State};
@@ -18,21 +18,6 @@ pub fn view<'a>(_state: &'a State, draft: &'a Draft) -> Element<'a, Message> {
     items.push(group("通用", "开机启动、暂停快捷键与禁用名单。", general_rows(draft)));
     items.push(group("参数", "什么算一次手势、什么时候放弃。", recognizer_rows(draft)));
     items.push(group("显示", "轨迹与手势名称怎么画。", display_rows(draft)));
-
-    // 本轮不做导入导出：位置留好，按钮禁用
-    items.push(group(
-        "导入导出",
-        "配置导入导出下一轮提供。",
-        vec![
-            row([
-                button(text("导入配置…")).on_press_maybe(None).into(),
-                button(text("导出配置…")).on_press_maybe(None).into(),
-            ])
-            .spacing(8.0)
-            .into(),
-            pages::hint("下一轮提供：从文件导入配置、把当前配置导出成文件。"),
-        ],
-    ));
 
     scrollable(column(items).spacing(12.0).padding(12.0)).height(Length::Fill).into()
 }

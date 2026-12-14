@@ -4286,9 +4286,11 @@ dependencies = [
 name = "strokeflow-settings-iced"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gesture-core",
  "iced",
  "strokeflow-settings-core",
+ "strokeflow-win",
 ]
 
 [[package]]

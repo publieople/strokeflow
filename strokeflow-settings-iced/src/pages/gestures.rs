@@ -150,7 +150,13 @@ fn editor_panel<'a>(state: &'a State, draft: &'a Draft) -> Element<'a, Message> 
     items.push(modifier_grid(rule));
 
     items.push(pages::field("方向序列", text(model::stroke_text(&rule.stroke)).size(13).into()));
-    items.push(pages::hint("方向序列只读展示；要改动请等下一轮的录制页。"));
+    items.push(pages::field(
+        "录制",
+        row([button(text("去录制这条")).on_press(Message::RecordGoto(index)).into()])
+            .spacing(8.0)
+            .into(),
+    ));
+    items.push(pages::hint("方向序列要改动：点「去录制这条」，在录制页画一笔。"));
 
     items.extend(scope_editor(editor, rule));
     items.extend(action_editor(editor, &state.key_names));

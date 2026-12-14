@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
@@ -15,13 +15,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE, IMAGE_ICON,
-    CS_DBLCLKS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+    GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE,
+    IDI_APPLICATION, IMAGE_ICON, CS_DBLCLKS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW,
+    WS_POPUP,
 };
 
 use crate::hook;
+use crate::instance::{self, UiTarget};
 use crate::wide;
 
 /// strokeflow.rc 里托盘图标资源的编号：2 号是简化版（16/24/32 三帧），1 号是文件图标。
@@ -35,9 +37,6 @@ const ID_QUICK_START: usize = 3;
 const ID_EXIT: usize = 4;
 /// 设置界面要求提权：托盘线程自己弹 UAC 重新拉起，拉起成功才退出。
 const ELEVATE_MESSAGE: u32 = WM_APP + 3;
-/// 设置界面的可执行文件名；必须和常驻进程放在同一个目录。
-const SETTINGS_EXE: &str = "strokeflow-settings.exe";
-
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -173,6 +172,7 @@ pub fn run() {
 
         // 托盘图标取自 exe 资源；进程没有 DPI 感知，SM_CXSMICON 永远是 96 DPI 下的值，得按系统 DPI 放大
         let size = GetSystemMetrics(SM_CXSMICON) * GetDpiForSystem() as i32 / 96;
+        // 资源里的托盘图标取不到时（图标没嵌进这个 exe）退回系统图标，不能因此不启动。
         let icon = LoadImageW(
             Some(instance),
             PCWSTR(ICON_RESOURCE_ID as *const u16),
@@ -181,7 +181,7 @@ pub fn run() {
             size,
             LR_DEFAULTCOLOR,
         )
-        .expect("加载图标失败");
+        .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).map(|icon| HANDLE(icon.0)).unwrap_or_default());
         let data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -220,7 +220,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     }
     if msg == ELEVATE_MESSAGE {
         // 拉起成功才退出：用户取消 UAC 时当前实例照常运行
-        if strokeflow_win::elevate::relaunch_as_admin() {
+        if crate::elevate::relaunch_as_admin() {
             PostQuitMessage(0);
         }
         return LRESULT(0);
@@ -230,7 +230,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 
 /// 设置界面点「以管理员身份运行」时发事件过来；收到后转给托盘线程，由它弹 UAC 并在拉起成功后退出。
 fn listen_for_elevate() {
-    let event = strokeflow_win::elevate::request_event();
+    let event = crate::elevate::request_event();
     if event.0.is_null() {
         return;
     }
@@ -238,7 +238,7 @@ fn listen_for_elevate() {
     let raw = event.0 as isize;
     let _ = std::thread::Builder::new().name("strokeflow-elevate".into()).spawn(move || {
         let event = windows::Win32::Foundation::HANDLE(raw as *mut c_void);
-        while strokeflow_win::elevate::wait_for_request(event) {
+        while crate::elevate::wait_for_request(event) {
             let window = TRAY_WINDOW.load(Ordering::Relaxed);
             if window != 0 {
                 unsafe {
@@ -281,17 +281,27 @@ unsafe fn show_menu(hwnd: HWND) {
 
 /// 打开设置界面；已经开着时由设置界面自己把窗口叫到前面，不会开第二个。
 fn open_settings(quick_start: bool) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let settings = exe.with_file_name(SETTINGS_EXE);
-    if !settings.exists() {
-        eprintln!("strokeflow: 找不到设置界面 {}", settings.display());
-        return;
+    match instance::ui_target() {
+        // 单文件程序：设置界面就是自己，用 --settings 拉起另一个自己。
+        UiTarget::SelfApp => {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let mut command = Command::new(exe);
+            command.arg(if quick_start { "--quick-start" } else { "--settings" });
+            let _ = command.spawn();
+        }
+        // 开发模式：同目录的独立设置程序。
+        UiTarget::Sibling(settings) => {
+            if !settings.exists() {
+                eprintln!("strokeflow: 找不到设置界面 {}", settings.display());
+                return;
+            }
+            let mut command = Command::new(settings);
+            if quick_start {
+                command.arg("--quick-start");
+            }
+            let _ = command.spawn();
+        }
     }
-    let mut command = Command::new(settings);
-    if quick_start {
-        command.arg("--quick-start");
-    }
-    let _ = command.spawn();
 }
 
 unsafe fn refresh_tip(hwnd: HWND) {

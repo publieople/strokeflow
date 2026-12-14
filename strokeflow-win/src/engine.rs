@@ -10,9 +10,9 @@ use windows::Win32::Foundation::HWND;
 
 use crate::executor;
 use crate::hook::{self, InputEvent};
-use strokeflow_win::overlay::DrawCmd;
+use crate::overlay::DrawCmd;
 use crate::session::{ModifierOutcome, Outcome, Session};
-use strokeflow_win::window_info;
+use crate::window_info;
 
 /// 当前生效的配置：热重载时整体换掉；进行中的手势继续用它起手时的快照。
 pub type Shared = Arc<RwLock<Arc<Config>>>;

@@ -73,12 +73,16 @@ fn pick_window() -> Result<Pick, String> {
     settings::pick_window()
 }
 
-/// 开始录制：起手键一松开这一笔就定稿并发一条 record-stroke 事件，录制会话随即结束。
+/// 开始录制：会话一直开着，每画完一笔发一条 record-stroke 事件，可以反复画。
 /// 期间常驻进程暂停识别，结束录制时恢复。
+///
+/// 这里的会话用连续录制：一笔定稿的会话交完第一笔就结束，常驻进程随即恢复识别，
+/// 而旧界面的脚本还停在「录制中」，两边就对不上了。界面在保存、取消与关窗时
+/// 都会调 `stop_record`，那时会话才真的结束。
 /// 触发时机意图先按「松手才执行」录，与前端现有的行为保持一致。
 #[tauri::command]
 fn start_record(recognizer: RecognizerConfig, display: DisplayConfig, app: tauri::AppHandle) -> Result<(), String> {
-    record::start(&recognizer, &display, false, move |stroke| {
+    record::start_continuous(&recognizer, &display, false, move |stroke| {
         let _ = app.emit("record-stroke", &stroke);
     })
 }
@@ -86,7 +90,7 @@ fn start_record(recognizer: RecognizerConfig, display: DisplayConfig, app: tauri
 /// 保存、取消或关窗：结束录制，常驻进程随即恢复识别。
 #[tauri::command]
 fn stop_record() {
-    record::stop();
+    record::cancel();
 }
 
 #[tauri::command]
@@ -170,7 +174,7 @@ fn main() {
         // 关掉设置窗口也结束录制：租约一放，常驻进程就恢复识别
         .on_window_event(|_window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
-                record::stop();
+                record::cancel();
             }
         })
         .setup(move |app| {

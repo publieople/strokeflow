@@ -2,6 +2,7 @@
 //! 配置模型一律用 gesture-core 的，界面层不再另立一套。
 
 pub mod conflict;
+pub mod dialogs;
 pub mod matching;
 pub mod portable;
 pub mod record;
@@ -19,7 +20,7 @@ use gesture_core::config::{matchers_overlap, modifier_mask, AppRule, Config, Ges
 use gesture_core::direction::Direction;
 use gesture_core::recognizer::{Point, Recognizer};
 use serde::Serialize;
-use strokeflow_win::{autostart, config_file, keys, window_info};
+use strokeflow_win::{autostart, config_file, instance, keys, window_info};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -36,8 +37,11 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
 
-/// 常驻进程的可执行文件名；设置界面只重启与自己同目录的那一个。
+/// 开发模式下常驻进程的可执行文件名；设置界面只重启与自己同目录的那一个。
 const RESIDENT_EXE: &str = "strokeflow-win.exe";
+
+/// 常驻程序在哪：单文件程序把这个环境变量指向自己，设置界面就知道该找谁。
+pub const RESIDENT_EXE_ENV: &str = "STROKEFLOW_RESIDENT_EXE";
 
 /// 校验不通过的原因；`rule` 是出问题的规则下标。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -563,6 +567,68 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// 常驻进程的状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResidentState {
+    /// 我们这份程序的常驻进程在跑。
+    Ours {
+        /// 常驻进程的进程号。
+        pid: u32,
+    },
+    /// 有别的常驻进程在跑：别的目录装的那份，或是旧版本（它没有进程号存根）。
+    Foreign,
+    /// 没有常驻进程在跑。
+    None,
+}
+
+/// 常驻程序可能是哪些：单文件程序是自己，开发模式还有同目录的 strokeflow-win.exe。
+/// 按顺序找，第一个带得出进程号的就算数。
+fn resident_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os(RESIDENT_EXE_ENV) {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name(RESIDENT_EXE);
+        if !candidates.iter().any(|path| same_path(path, &sibling)) {
+            candidates.push(sibling);
+        }
+    }
+    candidates
+}
+
+/// 正在跑的常驻进程：进程号与它的可执行文件。
+///
+/// 只认常驻进程自己写下的进程号存根，并再核对一次那个进程的 exe 路径：
+/// 单文件程序里设置界面与常驻进程同名同路径，只按进程名找人一定会把设置窗口当成常驻进程。
+fn our_resident_process() -> Option<(u32, PathBuf)> {
+    resident_candidates().into_iter().find_map(|candidate| {
+        instance::resident_pid(&candidate).map(|pid| (pid, candidate))
+    })
+}
+
+/// 有没有常驻进程在跑：不分是哪一份。
+///
+/// 认的是公用单实例互斥量：别的目录装的那份与旧版本都在用同一个名字，
+/// 录制手势时据此判断要不要暂停识别——判断漏了就会在用户试画时真的执行动作。
+pub fn any_resident_running() -> bool {
+    instance::resident_running()
+}
+
+/// 常驻进程现在是什么状态。
+pub fn resident_state() -> ResidentState {
+    decide_resident(our_resident_process(), any_resident_running())
+}
+
+/// 认定常驻进程是谁：先看有没有认得出的那一份，没有再看有没有别的常驻进程在跑。
+fn decide_resident(ours: Option<(u32, PathBuf)>, any_running: bool) -> ResidentState {
+    match ours {
+        Some((pid, _)) => ResidentState::Ours { pid },
+        None if any_running => ResidentState::Foreign,
+        None => ResidentState::None,
+    }
+}
+
 /// 「以管理员身份运行」那一行要显示的状态：正在跑的常驻进程是什么权限；读不到时写清原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Elevation {
@@ -583,6 +649,7 @@ pub enum State {
 }
 
 /// 与设置界面同目录、正在跑的常驻进程；没有就说清为什么没有。
+#[cfg(test)]
 fn resident(running: &[(u32, PathBuf)], sibling: &Path) -> Result<u32, String> {
     match plan(running, sibling) {
         Plan::Restart(pids) => pids.first().copied().ok_or_else(|| "没有找到正在运行的 strokeflow".to_string()),
@@ -592,8 +659,13 @@ fn resident(running: &[(u32, PathBuf)], sibling: &Path) -> Result<u32, String> {
 }
 
 fn our_resident() -> Result<u32, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("取不到本程序路径（{error}）"))?;
-    resident(&running_instances(), &exe.with_file_name(RESIDENT_EXE))
+    match resident_state() {
+        ResidentState::Ours { pid } => Ok(pid),
+        ResidentState::Foreign => {
+            Err("另一个 strokeflow 常驻进程正在运行（不是这份程序，或是旧版本）：请先退出它".to_string())
+        }
+        ResidentState::None => Err("strokeflow 没有在运行".to_string()),
+    }
 }
 
 /// 正在跑的常驻进程是什么权限：读的是那个进程的令牌，不是设置界面自己的。
@@ -628,45 +700,46 @@ pub fn elevate() -> Result<String, String> {
 
 /// 重启与设置界面同目录的 strokeflow；没在跑就直接启动。
 pub fn restart() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("取不到本程序路径（{error}）"))?;
-    let sibling = exe.with_file_name(RESIDENT_EXE);
-    if !sibling.exists() {
-        return Err(format!("同目录下找不到 {RESIDENT_EXE}：{}", sibling.display()));
-    }
-    match plan(&running_instances(), &sibling) {
+    let running = our_resident_process();
+    let exe = match &running {
+        Some((_, exe)) => exe.clone(),
+        None => {
+            // 有常驻进程却没有它的进程号存根：那是别的目录的那份，或是旧版本。
+            // 不能再起一个：单实例互斥量已经被它占着，新起的会立刻自己退出。
+            if any_resident_running() {
+                return Err(
+                    "另一个 strokeflow 常驻进程正在运行（不是这份程序，或是旧版本）：请先退出它再重启".to_string(),
+                );
+            }
+            let candidates = resident_candidates();
+            candidates
+                .iter()
+                .find(|path| path.exists())
+                .cloned()
+                .ok_or_else(|| {
+                    let looked: Vec<String> = candidates.iter().map(|path| path.display().to_string()).collect();
+                    format!("找不到常驻程序（找过：{}）", looked.join("、"))
+                })?
+        }
+    };
+    match plan(&running_instances(), &exe) {
         Plan::Refuse(reason) => Err(reason),
         Plan::Restart(pids) => {
             for pid in pids {
                 terminate(pid)?;
             }
-            spawn(&sibling, "已重启")
+            spawn(&exe, "已重启")
         }
-        Plan::Start => spawn(&sibling, "已启动"),
+        Plan::Start => spawn(&exe, "已启动"),
     }
 }
 
 /// 正在运行的 strokeflow：进程号与可执行文件完整路径。
 pub(crate) fn running_instances() -> Vec<(u32, PathBuf)> {
-    let mut found = Vec::new();
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
-            let name = String::from_utf16_lossy(&entry.szExeFile);
-            let name = name.split('\0').next().unwrap_or_default();
-            if name.eq_ignore_ascii_case(RESIDENT_EXE) {
-                if let Some(path) = image_path(entry.th32ProcessID) {
-                    found.push((entry.th32ProcessID, path));
-                }
-            }
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    found
+    our_resident_process().map(|(pid, path)| vec![(pid, path)]).unwrap_or_default()
 }
 
+/// 某个进程的可执行文件完整路径；读不到就返回 None。
 fn image_path(pid: u32) -> Option<PathBuf> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -679,6 +752,10 @@ fn image_path(pid: u32) -> Option<PathBuf> {
 }
 
 fn terminate(pid: u32) -> Result<(), String> {
+    // 设置界面自己也是这个 exe：宁可报错也不能把自己结束掉。
+    if pid == std::process::id() {
+        return Err("常驻进程号指向设置界面自己，拒绝结束它".to_string());
+    }
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
             .map_err(|error| format!("打不开 strokeflow 进程 {pid}（{error}）"))?;
@@ -807,12 +884,12 @@ fn open_event(page: Page) -> isize {
 
 /// 配置目录的规范化写法：%APPDATA% 的小写形式；与常驻进程的单实例互斥量同一套算法。
 fn config_dir_key() -> String {
-    std::env::var("APPDATA").unwrap_or_default().to_lowercase()
+    instance::config_dir_key()
 }
 
 /// FNV-1a 64 位哈希，只用来把配置目录变成内核对象名的一部分。
 fn fnv1a(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+    instance::fnv1a(text)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1434,6 +1511,41 @@ action = {{ type = "window", op = "minimize" }}
         assert_eq!(resident(&[], &ours).unwrap_err(), "strokeflow 没有在运行");
         assert!(resident(&[(7, theirs)], &ours).unwrap_err().contains("另一个"));
         assert_eq!(resident(&[(42, ours.clone())], &ours), Ok(42));
+    }
+
+    #[test]
+    fn the_resident_state_separates_our_own_process_from_a_foreign_one() {
+        let ours = (42, PathBuf::from(r"C:\apps\strokeflow\strokeflow.exe"));
+        assert_eq!(decide_resident(Some(ours), true), ResidentState::Ours { pid: 42 });
+        // 有常驻进程却认不出是哪一份：别的目录的那份，或是旧版本（它没有进程号存根）。
+        assert_eq!(decide_resident(None, true), ResidentState::Foreign);
+        assert_eq!(decide_resident(None, false), ResidentState::None);
+    }
+
+    #[test]
+    fn the_mutex_and_lease_names_match_the_older_versions() {
+        // 旧版本的算法：%APPDATA% 取小写，再算 FNV-1a。名字对不上就认不出正在跑的常驻进程，
+        // 录制时的暂停租约也会失灵——试画手势就会真的执行动作。
+        let key = std::env::var("APPDATA").unwrap_or_default().to_lowercase();
+        let hash = key
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3));
+        assert_eq!(fnv1a(&key), hash);
+        assert_eq!(config_dir_key(), key);
+        assert_eq!(instance::resident_mutex_name(), format!("Local\\strokeflow-single-instance-{hash:016x}"));
+        // 租约与确认事件沿用同一套名字，常驻进程与设置界面才对得上。
+        assert_eq!(format!("Local\\strokeflow-record-{:016x}", fnv1a(&key)), format!("Local\\strokeflow-record-{hash:016x}"));
+        assert_eq!(
+            format!("Local\\strokeflow-record-ack-{:016x}", fnv1a(&key)),
+            format!("Local\\strokeflow-record-ack-{hash:016x}")
+        );
+    }
+
+    #[test]
+    fn the_settings_window_is_never_treated_as_the_resident() {
+        // 设置界面与常驻进程同名同路径：只有进程号存根能分开它们，
+        // 所以结束常驻进程前要挡掉「进程号就是自己」这种情况。
+        assert!(terminate(std::process::id()).is_err());
     }
 
     #[test]

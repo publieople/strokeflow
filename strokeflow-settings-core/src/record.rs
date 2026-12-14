@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use crate::{config_dir_key, fnv1a, running_instances, wide};
+use crate::{any_resident_running, config_dir_key, fnv1a, wide};
 
 /// 等常驻进程确认暂停的时间上限。
 const ACK_TIMEOUT_MS: u32 = 2_000;
@@ -53,6 +53,32 @@ const POLL: Duration = Duration::from_millis(50);
 const WHEEL_INTERVAL: Duration = Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS);
 /// 录制期间轨迹的固定颜色：不受显示设置里的轨迹开关影响，录制时必须看得见自己画到哪了。
 pub const RECORDING_TRAIL: Rgba = [255, 149, 0, 255];
+
+/// 一次录制会话的生命周期策略。
+///
+/// - [`SessionPolicy::OneShot`]：一笔定稿。起手键一松开就交付结果并结束会话
+///   （卸钩子、放租约、常驻进程恢复识别）。新界面用这个。
+/// - [`SessionPolicy::Continuous`]：连续录制。会话一直开着，每一笔都交付，
+///   直到界面显式取消为止；期间常驻进程一直暂停识别。旧 Tauri 界面用这个：
+///   它的脚本按「可以反复画，以最后一笔为准」设计，还会话一结束它就与后端脱节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPolicy {
+    OneShot,
+    Continuous,
+}
+
+impl SessionPolicy {
+    /// 录制时轨迹画成什么颜色。
+    ///
+    /// 一笔定稿强制画：录制时必须看得见自己画到哪了，不看显示设置里的轨迹开关。
+    /// 连续录制沿用显示设置：旧界面原来的行为，保持不变。
+    pub fn trail_color(self, display: &DisplayConfig, trigger: TriggerKey) -> Option<Rgba> {
+        match self {
+            SessionPolicy::OneShot => Some(RECORDING_TRAIL),
+            SessionPolicy::Continuous => display.trail(trigger, false),
+        }
+    }
+}
 
 /// 录到的一条规则：起手键、方向序列与修饰键。
 ///
@@ -454,7 +480,7 @@ impl Recorder {
 /// 一个事件喂给录制器之后的结果：会话线程据此画轨迹，并决定这一笔是否定稿。
 enum Fed {
     /// 起手键按下：新的一笔开始了
-    Started(Point),
+    Started { point: Point, trigger: TriggerKey },
     /// 指针移动
     Moved(Point),
     /// 这一笔定稿或作废：结果只交付一次，交付后会话随即结束
@@ -468,7 +494,8 @@ fn feed(recorder: &mut Recorder, event: Event, now: Instant, effective_move: f64
     match event {
         Event::Down { button, point, keyboard } => {
             if recorder.down(button, point, keyboard, effective_move, now) {
-                Fed::Started(point)
+                let trigger = button.expect("起手键按下才会开始新的一笔");
+                Fed::Started { point, trigger }
             } else {
                 Fed::Nothing
             }
@@ -668,7 +695,9 @@ impl Drop for Lease {
 impl Lease {
     /// 常驻进程没在跑就没有动作会被触发，不用租约；它在跑却拿不到确认就不录。
     fn acquire() -> Result<Option<Self>, String> {
-        if running_instances().is_empty() {
+        // 认的是公用单实例互斥量，不是进程号存根：别的目录装的那份与旧版本都在用同一个名字，
+        // 判断漏了就可能在用户试画手势时真的执行动作，宁可多暂停一次识别。
+        if !any_resident_running() {
             return Ok(None);
         }
         let lease = unsafe { CreateEventW(None, true, true, PCWSTR(lease_name().as_ptr())) }
@@ -717,12 +746,69 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+/// 一次录制会话的回调状态：交付了几笔、会话还开不开着。
+///
+/// 两种策略共用同一套会话实现，差别只有这里：一笔定稿交付完就结束会话，
+/// 连续录制交付完一笔还继续开着，等界面显式取消。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionDriver {
+    policy: SessionPolicy,
+    /// 交付了几笔
+    delivered: usize,
+    /// 会话是否还开着
+    open: bool,
+}
+
+impl SessionDriver {
+    fn new(policy: SessionPolicy) -> Self {
+        Self { policy, delivered: 0, open: true }
+    }
+
+    /// 这一笔定稿了：记一次交付，并按策略决定会话还要不要继续。
+    /// 返回 true 表示会话该结束了（卸钩子、放租约、常驻进程恢复识别）。
+    fn on_stroke(&mut self) -> bool {
+        self.delivered += 1;
+        match self.policy {
+            SessionPolicy::OneShot => {
+                self.open = false;
+                true
+            }
+            SessionPolicy::Continuous => false,
+        }
+    }
+}
+
 /// 开始录制：起手键一松开这一笔就定稿，`on_stroke` 只被调用一次，随后会话自己结束
 /// （卸钩子、放租约、常驻进程恢复识别）。拿不到常驻进程的确认就不录。
 ///
 /// `execute_on_modifier` 是这次录制的触发时机意图（取规则当前的值）：
 /// 为真时第一个鼠标类修饰键一到就冻结，录到的结果不会改写它。
 pub fn start(
+    config: &RecognizerConfig,
+    display: &DisplayConfig,
+    execute_on_modifier: bool,
+    on_stroke: impl Fn(Stroke) + Send + 'static,
+) -> Result<(), String> {
+    start_with(SessionPolicy::OneShot, config, display, execute_on_modifier, on_stroke)
+}
+
+/// 开始连续录制：会话一直开着，每画完一笔就交付一次，直到 [`cancel`] 为止。
+///
+/// 旧 Tauri 界面按「可以反复画，以最后一笔为准」设计：它自己管「录制中」这个状态，
+/// 也会在保存、取消与关窗时调用 [`cancel`]。用一笔定稿的会话会让它与后端脱节——
+/// 界面还显示「录制中」，常驻进程其实已经恢复识别了。
+pub fn start_continuous(
+    config: &RecognizerConfig,
+    display: &DisplayConfig,
+    execute_on_modifier: bool,
+    on_stroke: impl Fn(Stroke) + Send + 'static,
+) -> Result<(), String> {
+    start_with(SessionPolicy::Continuous, config, display, execute_on_modifier, on_stroke)
+}
+
+/// 按策略开始录制：两种生命周期共用这一份实现。
+fn start_with(
+    policy: SessionPolicy,
     config: &RecognizerConfig,
     display: &DisplayConfig,
     execute_on_modifier: bool,
@@ -746,12 +832,14 @@ pub fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let config = config.clone();
+    let display = display.clone();
     let handle = std::thread::Builder::new()
         .name("strokeflow-record".into())
         .spawn(move || {
             let lease = lease;
             let hook = hook;
             let mut recorder = Recorder::new(config.clone(), execute_on_modifier);
+            let mut driver = SessionDriver::new(policy);
             let mut finished: Option<Stroke> = None;
             loop {
                 if flag.load(Ordering::SeqCst) {
@@ -767,19 +855,23 @@ pub fn start(
                             _ => config.min_segment_px,
                         };
                         match feed(&mut recorder, event, now, effective) {
-                            Fed::Started(point) => {
-                                // 新的一笔：轨迹从起点重新开始；录制时强制画轨迹，不看显示设置里的轨迹开关
+                            Fed::Started { point, trigger } => {
+                                // 新的一笔：轨迹从起点重新开始；画不画、画成什么颜色按策略来
                                 let _ = draw.send(DrawCmd::Begin(point));
-                                let _ = draw.send(DrawCmd::Color(Some(RECORDING_TRAIL)));
+                                let _ = draw.send(DrawCmd::Color(policy.trail_color(&display, trigger)));
                             }
                             Fed::Moved(point) => {
                                 let _ = draw.send(DrawCmd::Point(point));
                             }
                             Fed::Finished(stroke) => {
                                 let _ = draw.send(DrawCmd::End { fade: false });
-                                // 结果只交付一次：记下来就离开循环，收尾之后再交付
-                                finished = Some(stroke);
-                                break;
+                                if driver.on_stroke() {
+                                    // 一笔定稿：记下来就离开循环，收尾之后再交付
+                                    finished = Some(stroke);
+                                    break;
+                                }
+                                // 连续录制：这一笔立刻交付，会话继续开着等下一笔
+                                on_stroke(stroke);
                             }
                             Fed::Nothing => {}
                         }
@@ -1346,5 +1438,92 @@ mod tests {
         let mut wrong = recorded.clone();
         wrong.stroke.push(E);
         assert!(!engine_hits(&config, &wrong), "修饰键之后的方向录进去就永远触发不了");
+    }
+
+    #[test]
+    fn the_one_shot_policy_ends_the_session_after_the_first_stroke() {
+        let mut driver = SessionDriver::new(SessionPolicy::OneShot);
+        assert!(driver.open);
+        assert!(driver.on_stroke(), "一笔定稿：交完这一笔会话就结束");
+        assert_eq!(driver.delivered, 1);
+        assert!(!driver.open);
+    }
+
+    #[test]
+    fn the_continuous_policy_keeps_delivering_until_cancelled() {
+        let mut driver = SessionDriver::new(SessionPolicy::Continuous);
+        for _ in 0..5 {
+            assert!(!driver.on_stroke(), "连续录制：交完一笔会话还开着");
+        }
+        assert_eq!(driver.delivered, 5);
+        assert!(driver.open, "旧界面要能一直画，直到它自己取消");
+    }
+
+    #[test]
+    fn only_the_new_recording_forces_the_trail() {
+        let off = DisplayConfig {
+            show_path_right: false,
+            show_path_middle: false,
+            show_path_x1: false,
+            show_path_x2: false,
+            show_path_unrecognized: false,
+            ..Default::default()
+        };
+        // 一笔定稿：显示设置把轨迹全关掉也照样画
+        for trigger in [TriggerKey::Right, TriggerKey::Middle, TriggerKey::X1, TriggerKey::X2] {
+            assert_eq!(SessionPolicy::OneShot.trail_color(&off, trigger), Some(RECORDING_TRAIL));
+        }
+        // 连续录制：沿用显示设置，旧界面原来的行为不变
+        assert_eq!(SessionPolicy::Continuous.trail_color(&off, TriggerKey::Right), None);
+        let on = DisplayConfig { show_path_right: true, ..Default::default() };
+        assert_eq!(
+            SessionPolicy::Continuous.trail_color(&on, TriggerKey::Right),
+            on.trail(TriggerKey::Right, false)
+        );
+    }
+
+    #[test]
+    fn a_continuous_session_delivers_every_stroke_and_stays_open() {
+        // 连续录制：同一段会话里画三笔，三笔都交付，会话始终开着
+        let mut recorder = recorder();
+        let mut driver = SessionDriver::new(SessionPolicy::Continuous);
+        let mut delivered = 0;
+        for round in 0..3 {
+            let now = Instant::now() + Duration::from_millis(round * 1_000);
+            let down = Event::Down {
+                button: Some(TriggerKey::Right),
+                point: at(500.0, 500.0),
+                keyboard: vec![],
+            };
+            assert!(matches!(feed(&mut recorder, down, now, 24.0), Fed::Started { .. }));
+            feed(&mut recorder, Event::Move(at(500.0, 560.0)), now, 24.0);
+            let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 560.0) };
+            if let Fed::Finished(stroke) = feed(&mut recorder, up, now, 24.0) {
+                assert!(stroke.recorded.is_some());
+                assert!(!driver.on_stroke());
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 3);
+        assert_eq!(driver.delivered, 3);
+        assert!(driver.open);
+    }
+
+    #[test]
+    fn a_one_shot_session_stops_after_the_first_stroke() {
+        let mut recorder = recorder();
+        let mut driver = SessionDriver::new(SessionPolicy::OneShot);
+        let now = Instant::now();
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        feed(&mut recorder, down, now, 24.0);
+        feed(&mut recorder, Event::Move(at(500.0, 560.0)), now, 24.0);
+        let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 560.0) };
+        let Fed::Finished(stroke) = feed(&mut recorder, up, now, 24.0) else {
+            panic!("这一笔应该定稿");
+        };
+        assert!(stroke.recorded.is_some());
+        assert!(driver.on_stroke(), "一笔定稿：交完就结束会话");
+        assert!(!driver.open);
+        assert_eq!(driver.delivered, 1);
     }
 }

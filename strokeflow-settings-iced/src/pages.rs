@@ -1,9 +1,15 @@
 //! 三个功能页与占位页的界面；状态逻辑都在 [`crate::model`]。
 
+#[path = "pages/record.rs"]
+pub mod record;
+#[path = "pages/test.rs"]
+pub mod test;
+#[path = "pages/transfer.rs"]
+pub mod transfer;
+
 pub mod about;
 pub mod gestures;
 pub mod options;
-pub mod placeholder;
 
 use iced::widget::{column, container, pick_list, row, text};
 use iced::{Element, Length};

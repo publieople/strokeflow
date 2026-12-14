@@ -1248,6 +1248,24 @@ impl Draft {
         self.refresh();
     }
 
+    /// 把录到的一笔写回规则草稿：只换起手键、方向与修饰键，别的原样保留。
+    ///
+    /// 触发时机（松手才执行 / 修饰键一到就执行）不在这结果里，录之前定的意图就是它。
+    pub fn apply_recorded(&mut self, index: usize, recorded: &settings::record::Recorded) {
+        if let Some(rule) = self.config.gestures.get_mut(index) {
+            recorded.apply_to(rule);
+        }
+        self.refresh();
+    }
+
+    /// 改规则的触发时机：修饰键一到就执行，还是松手才执行。
+    pub fn set_execute_on_modifier(&mut self, index: usize, immediate: bool) {
+        if let Some(rule) = self.config.gestures.get_mut(index) {
+            rule.execute_on_modifier = immediate;
+        }
+        self.refresh();
+    }
+
     /// 放弃未保存的改动：回到上次保存的那份，文本框也一并还原。
     pub fn revert(&mut self) {
         let selected = self.selected();

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use strokeflow_win::elevate;
+use crate::elevate;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{

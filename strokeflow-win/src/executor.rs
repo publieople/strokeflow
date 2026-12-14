@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hook::REPLAY_MARK;
 use crate::wide;
-use strokeflow_win::keys;
-use strokeflow_win::window_info;
+use crate::keys;
+use crate::window_info;
 
 /// CF_UNICODETEXT：剪贴板里的 UTF-16 文本。
 const CF_UNICODETEXT: u32 = 13;

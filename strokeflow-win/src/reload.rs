@@ -9,9 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use gesture_core::config::Config;
 
-use strokeflow_win::overlay::DrawCmd;
+use crate::overlay::DrawCmd;
 use crate::{engine, hook, tray};
-use strokeflow_win::autostart;
+use crate::autostart;
 
 /// 多久看一次配置文件。
 const POLL: Duration = Duration::from_millis(300);
@@ -22,7 +22,7 @@ const RETRY: Duration = Duration::from_millis(150);
 type Stamp = (SystemTime, u64);
 
 pub fn spawn(shared: engine::Shared, draw: Sender<DrawCmd>) {
-    let Some(path) = strokeflow_win::config_file::config_path() else {
+    let Some(path) = crate::config_file::config_path() else {
         eprintln!("strokeflow: 找不到 %APPDATA%，配置热重载关闭");
         return;
     };
