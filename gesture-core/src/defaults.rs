@@ -11,7 +11,9 @@ pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置，改完保�
 #
 # 这份默认库按 WGestures 开源版出厂默认库的行为重写：
 # 全局 52 条，另有三个应用专属（cmd.exe 6 条、dllhost.exe「图片查看」6 条、explorer.exe「文件管理器」2 条）。
-# WGestures 出厂的 8 处触发角与摩擦边默认动作也在这里：四个触发角与四条摩擦边各一条。
+# 触发角与摩擦边默认动作按 WGestures 出厂库改写，但出于安全考虑：
+# 上边缘（锁屏）与下边缘（立即关机）出厂设为「什么也不做」，不会让用户仅靠摩擦屏幕边缘就锁屏或关机；
+# 左/右摩擦边与四个触发角保留 WGestures 的默认动作。已有用户配置不会被改写。
 
 [recognizer]
 
@@ -33,12 +35,10 @@ right_bottom = { name = "显示桌面", action = { type = "keys", sequence = ["w
 
 # ── 摩擦边（贴着屏幕边来回摩擦，4 次触发；什么也不做就删掉该行）──
 [rub_edges]
-# 顺序与 WGestures 的 HotCornerCommands 后四项一致：左、上、右、下
+# 顺序：左、上、右、下。上/下出厂不做任何事（安全差异：不自动锁屏/关机）；
+# 需要时用户可在设置页或这里自行配置。
 left = { name = "控制面板", action = { type = "shell", command = "control" } }
-top = { name = "锁屏", action = { type = "shell", command = "rundll32.exe user32.dll,LockWorkStation" } }
 right = { name = "任务管理器", action = { type = "shell", command = "taskmgr" } }
-# WGestures 原文是 shutdown -s -t 0；这里的 show_window 表示执行完保留命令行窗口，默认不保留
-bottom = { name = "立即关机", action = { type = "shell", command = "shutdown -s -t 0" } }
 
 # ── 全局 ──────────────────────────────────────────────
 
@@ -444,7 +444,12 @@ app = { path = 'C:\Windows\explorer.exe' }
 action = { type = "keys", sequence = ["f2"] }
 "#;
 
-/// 出厂默认配置：全局 52 条手势加三个应用专属共 14 条。
+/// 安全空配置：没有任何手势、触发角或摩擦边动作，用于配置损坏/读取失败时不执行未预期动作。
+pub fn empty_config() -> Config {
+    Config::from_toml("# 配置无法读取或解析时的安全空配置：不加载任何手势、触发角或摩擦边动作\n").expect("空配置必须能解析")
+}
+
+/// 出厂默认配置：全局 52 条手势加三个应用专属共 14 条，触发角 4 个与左/右摩擦边。
 pub fn default_config() -> Config {
     Config::from_toml(DEFAULT_CONFIG).expect("内置默认配置必须能解析")
 }
@@ -538,30 +543,17 @@ mod tests {
             }
         );
         assert_eq!(
-            edge(ScreenEdge::Top),
-            ScreenAction {
-                name: Some("锁屏".into()),
-                action: Action::Shell {
-                    command: "rundll32.exe user32.dll,LockWorkStation".into(),
-                    show_window: false,
-                    auto_set_working_dir: false,
-                }
-            }
-        );
-        assert_eq!(
             edge(ScreenEdge::Right),
             ScreenAction {
                 name: Some("任务管理器".into()),
                 action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false }
             }
         );
-        assert_eq!(
-            edge(ScreenEdge::Bottom),
-            ScreenAction {
-                name: Some("立即关机".into()),
-                action: Action::Shell { command: "shutdown -s -t 0".into(), show_window: false, auto_set_working_dir: false }
-            }
-        );
+        // 安全默认值：上（锁屏）/ 下（立即关机）摩擦边出厂什么也不做，避免仅靠摩擦屏幕边缘就锁屏或关机
+        assert!(config.rub_edges.get(ScreenEdge::Top).is_none());
+        assert!(config.rub_edges.get(ScreenEdge::Bottom).is_none());
+        assert!(config.rub_edge_action(ScreenEdge::Top).is_none());
+        assert!(config.rub_edge_action(ScreenEdge::Bottom).is_none());
         // 默认库能完整往返写出再读回
         let text = config.to_toml();
         assert_eq!(Config::from_toml(&text).unwrap(), config);
@@ -570,7 +562,13 @@ mod tests {
         off.recognizer.enable_hot_corners = false;
         off.recognizer.enable_rub_edges = false;
         assert!(off.hot_corner_action(ScreenCorner::LeftTop).is_none());
-        assert!(off.rub_edge_action(ScreenEdge::Bottom).is_none());
+        assert!(off.rub_edge_action(ScreenEdge::Left).is_none());
+        // 安全空配置不包含任何动作
+        let empty = empty_config();
+        assert!(empty.gestures.is_empty() && empty.scenes.is_empty());
+        assert!(empty.hot_corners.is_empty() && empty.rub_edges.is_empty());
+        assert!(empty.hot_corner_action(ScreenCorner::LeftTop).is_none());
+        assert!(empty.rub_edge_action(ScreenEdge::Left).is_none());
     }
 
     #[test]

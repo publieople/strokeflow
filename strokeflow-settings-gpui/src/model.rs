@@ -233,6 +233,11 @@ pub fn config_path(override_path: Option<&Path>) -> Result<PathBuf, String> {
     }
 }
 
+/// 配置损坏/无法读取时的安全空配置：不包含任何手势或边角动作。
+pub fn empty_config() -> Config {
+    gesture_core::defaults::empty_config()
+}
+
 /// 读配置。给了 `--config` 时只读那个文件，不存在就按出厂默认；没给就走 core 的读取。
 pub fn load(override_path: Option<&Path>) -> Result<Config, String> {
     let Some(path) = override_path else {
@@ -2269,10 +2274,13 @@ action = { type = "window", op = "close" }
         draft.revert();
         assert!(draft.config.hot_corners.is_empty());
 
-        // 恢复默认：8 个默认动作 + 两个开关，只进草稿；手势保留
+        // 恢复默认：4 个触发角 + 左/右摩擦边 + 两个开关，只进草稿；上/下摩擦边保持安全默认（什么也不做）
         draft.restore_default_screen_actions();
         assert_eq!(draft.config.hot_corners.get(ScreenCorner::LeftTop).and_then(|b| b.name.clone()).as_deref(), Some("切换任务"));
-        assert_eq!(draft.config.rub_edges.get(ScreenEdge::Bottom).and_then(|b| b.name.clone()).as_deref(), Some("立即关机"));
+        assert_eq!(draft.config.rub_edges.left.as_ref().and_then(|b| b.name.clone()).as_deref(), Some("控制面板"));
+        assert!(draft.config.rub_edges.top.is_none());
+        assert!(draft.config.rub_edges.bottom.is_none());
+        assert!(draft.config.recognizer.enable_hot_corners && draft.config.recognizer.enable_rub_edges);
         assert_eq!(draft.config.gestures.len(), 1);
         assert!(draft.is_dirty());
         draft.mark_saved(draft.config.clone());

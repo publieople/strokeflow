@@ -142,8 +142,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let config = match model::load(options.config.as_deref()) {
-        Ok(config) => config,
+    let (config, load_error) = match model::load(options.config.as_deref()) {
+        Ok(config) => (config, None),
+        Err(message) if !options.self_test => {
+            eprintln!("读配置失败：{message}（文件未改动，以安全空配置打开恢复界面）");
+            (model::empty_config(), Some(message))
+        }
         Err(message) => {
             eprintln!("读配置失败：{message}");
             return ExitCode::from(1);
@@ -153,7 +157,9 @@ fn main() -> ExitCode {
         Ok(path) => path.display().to_string(),
         Err(error) => format!("（未知：{error}）"),
     };
-    let initial_status = if options.config.is_some() {
+    let initial_status = if let Some(error) = &load_error {
+        format!("配置读取失败：{error}")
+    } else if options.config.is_some() {
         format!("读自配置副本 {config_path}")
     } else {
         format!("读自系统配置 {config_path}")
@@ -218,6 +224,7 @@ fn main() -> ExitCode {
     let slot_for_wake = shell_slot.clone();
     let slot_for_reload = shell_slot.clone();
 
+    let show_on_load_error = load_error.is_some();
     let application = application();
     // 常驻模式：窗口关闭后只隐藏同一扇窗口，只有显式退出命令/退出调用才结束事件循环
     let application = if resident { application.with_quit_mode(QuitMode::Explicit) } else { application };
@@ -229,8 +236,8 @@ fn main() -> ExitCode {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(840.), px(600.))),
                 titlebar: Some(TitlebarOptions { title: Some("strokeflow 设置".into()), ..Default::default() }),
-                focus: !no_focus && !prewarm,
-                show: !prewarm,
+                focus: !no_focus && (!prewarm || show_on_load_error),
+                show: !prewarm || show_on_load_error,
                 ..Default::default()
             },
             move |window, cx| {
@@ -246,6 +253,7 @@ fn main() -> ExitCode {
                     open_scene_manager,
                     open_detail,
                     resident,
+                    load_error,
                     window,
                     cx,
                 );

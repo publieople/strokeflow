@@ -61,9 +61,9 @@ pub fn screen_width_at(x: i32, y: i32) -> Option<f64> {
     }
 }
 
-/// 指针所在显示器的矩形（物理像素）与有效 DPI 系数；取不到返回 None。
-/// 触发角与摩擦边按光标所在屏幕计算局部坐标、边缘厚度与冷却，多显示器互不影响。
-pub fn monitor_at(x: i32, y: i32) -> Option<(ScreenRect, f64)> {
+/// 指针所在显示器的矩形（物理像素）；只查 MonitorFromPoint/GetMonitorInfoW，不查 DPI，
+/// 用于只需要几何（触发角或鼠标键按下时）的鼠标移动快速路径。
+pub fn monitor_rect_at(x: i32, y: i32) -> Option<ScreenRect> {
     unsafe {
         let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         if monitor.0.is_null() {
@@ -76,7 +76,17 @@ pub fn monitor_at(x: i32, y: i32) -> Option<(ScreenRect, f64)> {
         let rect = info.rcMonitor;
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
+        (width > 0 && height > 0).then(|| ScreenRect::new(rect.left, rect.top, width, height))
+    }
+}
+
+/// 指针所在显示器的矩形（物理像素）与有效 DPI 系数；取不到返回 None。
+/// 触发角与摩擦边按光标所在屏幕计算局部坐标、边缘厚度与冷却，多显示器互不影响。
+pub fn monitor_at(x: i32, y: i32) -> Option<(ScreenRect, f64)> {
+    let rect = monitor_rect_at(x, y)?;
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
             return None;
         }
         let mut dx = 0u32;
@@ -86,7 +96,7 @@ pub fn monitor_at(x: i32, y: i32) -> Option<(ScreenRect, f64)> {
         } else {
             GetDpiForSystem().max(96)
         };
-        Some((ScreenRect::new(rect.left, rect.top, width, height), dpi as f64 / 96.0))
+        Some((rect, dpi as f64 / 96.0))
     }
 }
 
@@ -305,6 +315,7 @@ mod tests {
     #[test]
     fn monitor_geometry_is_available_for_the_cursor() {
         if let Some((rect, scale)) = monitor_at(0, 0) {
+            assert_eq!(monitor_rect_at(0, 0), Some(rect));
             assert!(rect.width > 0 && rect.height > 0, "{rect:?}");
             assert!(rect.left <= 0 && rect.top <= 0, "{rect:?}");
             assert!(scale >= 0.5 && scale <= 8.0, "{scale}");

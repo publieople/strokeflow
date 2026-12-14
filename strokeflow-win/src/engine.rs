@@ -3,7 +3,9 @@
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
+use gesture_core::action::Action;
 use gesture_core::config::Config;
 use gesture_core::recognizer::Point;
 use windows::Win32::Foundation::HWND;
@@ -15,10 +17,20 @@ use crate::session::{ModifierOutcome, Outcome, Session};
 use crate::window_info;
 
 /// 当前生效的配置：热重载时整体换掉；进行中的手势继续用它起手时的快照。
-pub type Shared = Arc<RwLock<Arc<Config>>>;
+/// epoch 与钩子事件里的 CONFIG_EPOCH 对应：配置更新后队列里旧事件不再执行。
+#[derive(Clone)]
+pub struct ConfigSnapshot {
+    pub config: Arc<Config>,
+    pub epoch: u64,
+}
+
+pub type Shared = Arc<RwLock<ConfigSnapshot>>;
+
+/// 屏幕边角事件从钩子发出到引擎处理的允许延迟；超过就当过期丢弃。
+pub const SCREEN_EVENT_MAX_AGE: Duration = Duration::from_millis(300);
 
 pub fn shared(config: Config) -> Shared {
-    Arc::new(RwLock::new(Arc::new(config)))
+    Arc::new(RwLock::new(ConfigSnapshot { config: Arc::new(config), epoch: 1 }))
 }
 
 /// 正在进行的一笔手势。
@@ -46,7 +58,7 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
         match event {
             InputEvent::Down { point, trigger, modifiers, window } => {
                 // 起手时取配置快照：这一笔从头到尾都用它，中途重载不会打断
-                let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).config);
                 let target = HWND(window as *mut c_void);
                 let session = Session::new(
                     &config.recognizer,
@@ -108,18 +120,46 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                     Outcome::PassThroughClick => executor::replay_click(trigger),
                 }
             }
-            InputEvent::HotCorner { corner, window, point } => {
-                let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
-                if let Some(binding) = config.hot_corner_action(corner) {
-                    let target = HWND(window as *mut c_void);
-                    executor::run(&binding.action, target, point, point);
+            InputEvent::HotCorner { corner, window, point, sent, config_epoch, pause_epoch } => {
+                let snapshot = shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                if screen_event_allowed(
+                    sent,
+                    config_epoch,
+                    pause_epoch,
+                    snapshot.epoch,
+                    hook::is_paused(),
+                    hook::pause_epoch(),
+                    Instant::now(),
+                ) {
+                    if let Some(binding) = snapshot.config.hot_corner_action(corner) {
+                        if screen_action_usable(&binding.action) {
+                            let target = HWND(window as *mut c_void);
+                            executor::run(&binding.action, target, point, point);
+                        } else {
+                            eprintln!("strokeflow: {}的触发角动作无效，已跳过", corner.label());
+                        }
+                    }
                 }
             }
-            InputEvent::RubEdge { edge, window, point } => {
-                let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
-                if let Some(binding) = config.rub_edge_action(edge) {
-                    let target = HWND(window as *mut c_void);
-                    executor::run(&binding.action, target, point, point);
+            InputEvent::RubEdge { edge, window, point, sent, config_epoch, pause_epoch } => {
+                let snapshot = shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                if screen_event_allowed(
+                    sent,
+                    config_epoch,
+                    pause_epoch,
+                    snapshot.epoch,
+                    hook::is_paused(),
+                    hook::pause_epoch(),
+                    Instant::now(),
+                ) {
+                    if let Some(binding) = snapshot.config.rub_edge_action(edge) {
+                        if screen_action_usable(&binding.action) {
+                            let target = HWND(window as *mut c_void);
+                            executor::run(&binding.action, target, point, point);
+                        } else {
+                            eprintln!("strokeflow: {}的摩擦边动作无效，已跳过", edge.label());
+                        }
+                    }
                 }
             }
             InputEvent::BeginDrag { trigger } => {
@@ -130,6 +170,39 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                 executor::replay_button_down(trigger);
             }
         }
+    }
+}
+
+/// 队列里的屏幕边角事件是否仍可执行：未暂停、暂停代际一致、配置代际一致、未过期。
+fn screen_event_allowed(
+    sent: Instant,
+    config_epoch: u64,
+    pause_epoch: u64,
+    snapshot_epoch: u64,
+    paused: bool,
+    current_pause_epoch: u64,
+    now: Instant,
+) -> bool {
+    !paused
+        && config_epoch == snapshot_epoch
+        && pause_epoch == current_pause_epoch
+        && now.saturating_duration_since(sent) <= SCREEN_EVENT_MAX_AGE
+}
+
+/// 动作字段明显无效时不执行（配置可能被手工改坏或来自外部文件）；与设置界面保存前校验的字段一致。
+fn screen_action_usable(action: &Action) -> bool {
+    match action {
+        Action::Keys { sequence } => {
+            let chords = sequence.chords();
+            !chords.is_empty()
+                && chords
+                    .iter()
+                    .all(|chord| !chord.is_empty() && chord.iter().all(|key| crate::keys::virtual_key(key).is_some()))
+        }
+        Action::SendText { text } => !text.trim().is_empty(),
+        Action::Shell { command, .. } | Action::Launch { command } => !command.trim().is_empty(),
+        Action::WebSearch { template } => !template.trim().is_empty(),
+        Action::Window { .. } | Action::Volume { .. } | Action::TaskSwitcher => true,
     }
 }
 
@@ -186,19 +259,49 @@ mod tests {
     fn a_gesture_in_progress_keeps_the_config_it_started_with() {
         let shared = shared(down_config(WindowOp::Close));
         // 起手时取快照
-        let config = Arc::clone(&shared.read().unwrap());
+        let config = Arc::clone(&shared.read().unwrap().config);
         // 手势进行中重载：同一个方向改成了最大化
-        *shared.write().unwrap() = Arc::new(down_config(WindowOp::Maximize));
+        *shared.write().unwrap() = ConfigSnapshot { config: Arc::new(down_config(WindowOp::Maximize)), epoch: 2 };
         // 这一笔仍按起手时的配置执行
         assert!(matches!(
             draw_down(&config),
             Outcome::Action(Action::Window { op: WindowOp::Close })
         ));
         // 下一笔才用新配置
-        let next = Arc::clone(&shared.read().unwrap());
+        let next = Arc::clone(&shared.read().unwrap().config);
         assert!(matches!(
             draw_down(&next),
             Outcome::Action(Action::Window { op: WindowOp::Maximize })
         ));
+    }
+
+    #[test]
+    fn queued_screen_events_are_dropped_when_stale_paused_or_after_config_update() {
+        let now = Instant::now();
+        let fresh = now - Duration::from_millis(50);
+        assert!(screen_event_allowed(fresh, 2, 3, 2, false, 3, now));
+        // 过期
+        let stale = now - SCREEN_EVENT_MAX_AGE - Duration::from_millis(1);
+        assert!(!screen_event_allowed(stale, 2, 3, 2, false, 3, now));
+        // 已暂停或在暂停代际变化后（哪怕已恢复）
+        assert!(!screen_event_allowed(fresh, 2, 3, 2, true, 3, now));
+        assert!(!screen_event_allowed(fresh, 2, 3, 2, false, 4, now));
+        // 配置更新后旧代际事件不能执行
+        assert!(!screen_event_allowed(fresh, 1, 3, 2, false, 3, now));
+    }
+
+    #[test]
+    fn obviously_invalid_screen_actions_are_not_executed() {
+        let keys = |items: &[&str]| Action::Keys {
+            sequence: gesture_core::action::KeySequence::Chord(items.iter().map(|s| s.to_string()).collect()),
+        };
+        assert!(!screen_action_usable(&keys(&[])));
+        assert!(!screen_action_usable(&keys(&["not_a_real_key"])));
+        assert!(screen_action_usable(&keys(&["ctrl", "c"])));
+        assert!(!screen_action_usable(&Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false }));
+        assert!(!screen_action_usable(&Action::Launch { command: "".into() }));
+        assert!(!screen_action_usable(&Action::SendText { text: "".into() }));
+        assert!(!screen_action_usable(&Action::WebSearch { template: "".into() }));
+        assert!(screen_action_usable(&Action::Window { op: WindowOp::Close }));
     }
 }

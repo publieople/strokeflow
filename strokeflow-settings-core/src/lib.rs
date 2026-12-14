@@ -94,6 +94,12 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// 只读查询本机已登记的开机自启选项；用于恢复损坏配置时保持原状。
+pub fn machine_autostart_now() -> Option<(bool, bool)> {
+    let exe = resident_program_path()?;
+    Some(strokeflow_win::autostart::current_options(&exe))
+}
+
 /// 读配置。文件不存在就按常驻进程的做法生成一份默认配置；解析失败直接报错，不悄悄换成默认值。
 pub fn load() -> Result<Config, String> {
     let path = config_path()?;

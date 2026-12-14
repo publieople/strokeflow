@@ -134,6 +134,25 @@ pub fn installed(exe: &Path) -> bool {
     task_state(exe) == TaskState::Ours
 }
 
+/// 只读查询当前登记的开机启动选项：(普通运行自启, 提权自启)。
+/// 用于恢复损坏配置时保持系统里的启动项原样，不因写回默认配置而意外关掉自启。
+pub fn current_options(exe: &Path) -> (bool, bool) {
+    let subkey = wide(RUN_KEY);
+    let name = wide(VALUE_NAME);
+    let run = unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), None, KEY_QUERY_VALUE, &mut key) == ERROR_SUCCESS {
+            let found = existing(key, &name).is_some_and(|command| points_to(&command, &exe.to_string_lossy()));
+            let _ = RegCloseKey(key);
+            found
+        } else {
+            false
+        }
+    };
+    let task = installed(exe);
+    (run || task, task)
+}
+
 /// 建提权自启任务：登录时以最高权限运行 exe，不弹 UAC。建任务要管理员权限，这里弹一次 UAC。
 pub fn create_task(exe: &Path) -> Result<(), String> {
     if task_state(exe) == TaskState::Foreign {

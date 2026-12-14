@@ -21,6 +21,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
@@ -52,10 +53,24 @@ pub enum InputEvent {
     Modifier { modifier: Modifier },
     Move { point: Point },
     Up { point: Point },
-    /// 触发角命中（屏幕四角之一）
-    HotCorner { corner: ScreenCorner, window: isize, point: Point },
+    /// 触发角命中（屏幕四角之一）；带发送时刻与配置/暂停代际，引擎丢弃过期或已失效事件
+    HotCorner {
+        corner: ScreenCorner,
+        window: isize,
+        point: Point,
+        sent: Instant,
+        config_epoch: u64,
+        pause_epoch: u64,
+    },
     /// 摩擦边命中（屏幕四边之一）
-    RubEdge { edge: ScreenEdge, window: isize, point: Point },
+    RubEdge {
+        edge: ScreenEdge,
+        window: isize,
+        point: Point,
+        sent: Instant,
+        config_epoch: u64,
+        pause_epoch: u64,
+    },
     /// 起手前静止超时：这次按下还原成普通拖拽
     BeginDrag { trigger: TriggerKey },
 }
@@ -69,9 +84,29 @@ pub fn config_of(config: &Config) -> HookConfig {
         initial_move_px: config.recognizer.initial_move_px,
         disable_in_fullscreen: config.recognizer.disable_in_fullscreen,
         enable_windows_key: config.recognizer.enable_windows_key,
+        enable_hot_corners: config.recognizer.enable_hot_corners,
+        enable_rub_edges: config.recognizer.enable_rub_edges,
         pause_resume_hotkey: config.general.pause_resume_hotkey.clone(),
         disabled_apps: config.general.disabled_apps.clone(),
     }
+}
+
+/// 配置更新代际：每次热重载递增；队列里的旧代际触发角/摩擦边事件由引擎丢弃。
+static CONFIG_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// 暂停代际：每次暂停/继续切换递增；避免暂停前排队的事件在继续后被误执行。
+static PAUSE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub fn config_epoch() -> u64 {
+    CONFIG_EPOCH.load(Ordering::SeqCst)
+}
+
+/// 标记配置已更新（由热重载线程在分发新配置前调用）。
+pub fn begin_config_update() -> u64 {
+    CONFIG_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn pause_epoch() -> u64 {
+    PAUSE_EPOCH.load(Ordering::SeqCst)
 }
 
 /// 配置改了：把新配置交给钩子线程；手势进行中的那一笔不受影响。
@@ -99,6 +134,10 @@ pub struct HookConfig {
     pub disable_in_fullscreen: bool,
     /// 启用 Windows 键触发（等价于右键）
     pub enable_windows_key: bool,
+    /// 启用触发角（屏幕四角）
+    pub enable_hot_corners: bool,
+    /// 启用摩擦边（屏幕四边）
+    pub enable_rub_edges: bool,
     /// 暂停/继续快捷键；空表示不设
     pub pause_resume_hotkey: Vec<String>,
     /// 整体禁用手势的应用（可执行文件名，忽略大小写）；空表示不启用
@@ -124,6 +163,8 @@ struct State {
     initial_move_px: f64,
     disable_in_fullscreen: bool,
     enable_windows_key: bool,
+    enable_hot_corners: bool,
+    enable_rub_edges: bool,
     /// 暂停/继续快捷键的键码，最后一个是主键
     hotkey: Vec<u16>,
     /// 整体禁用手势的应用（可执行文件名，忽略大小写）
@@ -153,6 +194,8 @@ impl State {
             initial_move_px: 0.0,
             disable_in_fullscreen: false,
             enable_windows_key: false,
+            enable_hot_corners: true,
+            enable_rub_edges: true,
             hotkey: Vec::new(),
             disabled_apps: Vec::new(),
             hotkey_down: false,
@@ -177,6 +220,8 @@ impl State {
         self.initial_move_px = config.initial_move_px;
         self.disable_in_fullscreen = config.disable_in_fullscreen;
         self.enable_windows_key = config.enable_windows_key;
+        self.enable_hot_corners = config.enable_hot_corners;
+        self.enable_rub_edges = config.enable_rub_edges;
         self.hotkey = config.pause_resume_hotkey.iter().filter_map(|name| keys::virtual_key(name)).collect();
         self.disabled_apps = config.disabled_apps;
         self.hotkey_down = false;
@@ -277,6 +322,7 @@ pub fn print_stats() {
 pub fn toggle_pause() -> bool {
     let paused = !PAUSED.load(Ordering::Relaxed);
     PAUSED.store(paused, Ordering::Relaxed);
+    PAUSE_EPOCH.fetch_add(1, Ordering::SeqCst);
     eprintln!("strokeflow: {}", if paused { "已暂停手势" } else { "已继续手势" });
     crate::tray::refresh();
     paused
@@ -474,33 +520,95 @@ unsafe fn handle(state: &mut State, message: u32, info: &MSLLHOOKSTRUCT, point: 
     }
 }
 
-/// 触发角与摩擦边检测：只在没有手势捕获时调用。
-/// 与 WGestures 的行为一致：触发角在按住鼠标键时也会推进“已触发/复位”状态但不会执行；
-/// 摩擦边在左/右键按下时不更新；真正发送动作前都要求左/右/中键都未按下，并遵守全屏禁用。
-unsafe fn detect_screen_edges(state: &mut State, point: Point, raw: POINT) {
-    let px = point.x.round() as i32;
-    let py = point.y.round() as i32;
-    let Some((screen, dpi_scale)) = window_info::monitor_at(px, py) else { return };
-    let left = is_down(VK_LBUTTON);
-    let right = is_down(VK_RBUTTON);
-    let middle = is_down(VK_MBUTTON);
-    let blocked = left || right || middle;
+/// 所有需要拦截的鼠标键：左/右/中/X1/X2（此前漏掉了未被捕获的 X1/X2）。
+fn screen_mouse_buttons() -> [VIRTUAL_KEY; 5] {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+}
 
-    if let Some(corner) = state.hot_corners.on_move((px, py), &screen) {
-        // 只在真正命中时查全屏与目标窗口，避免每次鼠标移动都做窗口查询
-        if !blocked && !(state.disable_in_fullscreen && window_info::is_fullscreen()) {
-            let window = target_window(raw);
-            let _ = state.events.send(InputEvent::HotCorner { corner, window, point });
+/// 任意鼠标键（左/右/中/X1/X2）是否按下：所有鼠标键都算拦截条件，避免组合修饰键误触发边角。
+unsafe fn any_mouse_button_down() -> bool {
+    screen_mouse_buttons().into_iter().any(|key| is_down(key))
+}
+
+/// 触发动作前的最终检查（只在候选命中时调用，不放在每次鼠标移动的常路径上）：
+/// 录制中、全屏自动禁用、禁用手势的应用都不执行；返回目标窗口句柄。
+unsafe fn allowed_screen_target(state: &State, raw: POINT) -> Option<isize> {
+    if crate::record::recording() {
+        return None;
+    }
+    if state.disable_in_fullscreen && window_info::is_fullscreen() {
+        return None;
+    }
+    let window = target_window(raw);
+    if !state.disabled_apps.is_empty() {
+        let name = window_info::process_name(HWND(window as *mut c_void));
+        if app_disabled(&state.disabled_apps, name.as_deref()) {
+            return None;
         }
     }
-    if left || right {
+    Some(window)
+}
+
+/// 触发角与摩擦边检测：只在没有手势捕获、未暂停时调用。
+/// 两个总开关都关闭时在任何系统查询前直接返回；只有摩擦边且任意鼠标键按下时也立即复位返回。
+/// 触发角在任意鼠标键按下时仍推进“已触发/复位”状态但不执行，避免松手后原地触发；
+/// 摩擦边在任意鼠标键按下时复位；真正执行前还要求不在录制/全屏禁用/禁用应用里。
+unsafe fn detect_screen_edges(state: &mut State, point: Point, raw: POINT) {
+    let hot = state.enable_hot_corners;
+    let rub = state.enable_rub_edges;
+    if !hot && !rub {
         return;
     }
+    let any_button = any_mouse_button_down();
+    if !hot && any_button {
+        state.rub_edges.reset();
+        return;
+    }
+    let px = point.x.round() as i32;
+    let py = point.y.round() as i32;
+    let (screen, dpi_scale) = if rub && !any_button {
+        let Some((screen, dpi_scale)) = window_info::monitor_at(px, py) else { return };
+        (screen, Some(dpi_scale))
+    } else {
+        let Some(screen) = window_info::monitor_rect_at(px, py) else { return };
+        (screen, None)
+    };
+
+    if hot {
+        if let Some(corner) = state.hot_corners.on_move((px, py), &screen) {
+            if !any_button {
+                if let Some(window) = allowed_screen_target(state, raw) {
+                    let _ = state.events.send(InputEvent::HotCorner {
+                        corner,
+                        window,
+                        point,
+                        sent: Instant::now(),
+                        config_epoch: config_epoch(),
+                        pause_epoch: pause_epoch(),
+                    });
+                }
+            }
+        }
+    }
+    if !rub {
+        return;
+    }
+    if any_button {
+        state.rub_edges.reset();
+        return;
+    }
+    let Some(dpi_scale) = dpi_scale else { return };
     let now_ms = state.screen_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     if let Some(edge) = state.rub_edges.on_move(now_ms, (px, py), &screen, dpi_scale) {
-        if !blocked && !(state.disable_in_fullscreen && window_info::is_fullscreen()) {
-            let window = target_window(raw);
-            let _ = state.events.send(InputEvent::RubEdge { edge, window, point });
+        if let Some(window) = allowed_screen_target(state, raw) {
+            let _ = state.events.send(InputEvent::RubEdge {
+                edge,
+                window,
+                point,
+                sent: Instant::now(),
+                config_epoch: config_epoch(),
+                pause_epoch: pause_epoch(),
+            });
         }
     }
 }
@@ -701,12 +809,22 @@ mod tests {
     }
 
     #[test]
-    fn toggling_pause_flips_the_flag() {
+    fn toggling_pause_flips_the_flag_and_pause_epoch() {
         let before = is_paused();
+        let epoch = pause_epoch();
         assert_eq!(toggle_pause(), !before);
         assert_eq!(is_paused(), !before);
+        assert!(pause_epoch() > epoch, "暂停/继续切换必须推进暂停代际");
         assert_eq!(toggle_pause(), before);
         assert_eq!(is_paused(), before);
+    }
+
+    #[test]
+    fn screen_edge_guard_covers_all_five_mouse_buttons_including_x_buttons() {
+        let keys = screen_mouse_buttons();
+        for expected in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+            assert!(keys.contains(&expected), "缺少鼠标键 {expected:?}");
+        }
     }
 
     #[test]

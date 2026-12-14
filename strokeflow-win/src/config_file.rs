@@ -12,12 +12,18 @@ pub fn config_path() -> Option<PathBuf> {
     Some(PathBuf::from(appdata).join("strokeflow").join("config.toml"))
 }
 
-/// 读配置；文件不存在先写一份默认配置。读不到或解析失败就退回内置默认配置，保证手势仍然可用。
+/// 读配置；文件不存在先写一份安全默认配置。
+/// 文件存在但损坏/读不到时不覆盖它，写入 reload-error 伴随提示，并返回不含任何动作的安全空配置，
+/// 避免程序在配置无效时执行默认手势或边角动作；设置界面会显示可见的恢复入口。
 pub fn load_or_create() -> Config {
     let Some(path) = config_path() else {
-        eprintln!("strokeflow: 找不到 %APPDATA%，使用内置默认配置");
-        return defaults();
+        eprintln!("strokeflow: 找不到 %APPDATA%，当前以安全空配置运行");
+        return gesture_core::defaults::empty_config();
     };
+    load_or_create_at(&path)
+}
+
+fn load_or_create_at(path: &std::path::Path) -> Config {
     if !path.exists() {
         if let Some(dir) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(dir) {
@@ -26,24 +32,37 @@ pub fn load_or_create() -> Config {
         }
         // 落盘的默认配置也先迁移成场景形式：首次打开、重开与引擎看到同一份配置
         let initial = defaults();
-        match std::fs::write(&path, initial.to_toml()) {
+        match std::fs::write(path, initial.to_toml()) {
             Ok(()) => eprintln!("strokeflow: 已生成默认配置 {}", path.display()),
             Err(error) => eprintln!("strokeflow: 写默认配置失败（{error}）"),
         }
     }
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(text) => match Config::from_toml(&text) {
-            Ok(config) => config,
+            Ok(config) => {
+                let _ = std::fs::remove_file(reload_error_path(path));
+                config
+            }
             Err(error) => {
-                eprintln!("strokeflow: 配置解析失败（{error}），改用内置默认配置");
-                defaults()
+                let message = format!("配置解析失败（{error}）；损坏文件未被改动，当前以空配置运行");
+                eprintln!("strokeflow: {message}");
+                let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
+                gesture_core::defaults::empty_config()
             }
         },
         Err(error) => {
-            eprintln!("strokeflow: 读配置失败（{error}），改用内置默认配置");
-            defaults()
+            let message = format!("读配置失败（{error}）；配置文件未被改动，当前以空配置运行");
+            eprintln!("strokeflow: {message}");
+            let _ = std::fs::write(reload_error_path(path), format!("{message}\n"));
+            gesture_core::defaults::empty_config()
         }
     }
+}
+
+fn reload_error_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    name.push(".reload-error");
+    path.with_file_name(name)
 }
 
 fn defaults() -> Config {
@@ -104,27 +123,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("strokeflow-config-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("APPDATA", &dir);
-
-        let path = config_path().unwrap();
+        let path = dir.join("strokeflow").join("config.toml");
         assert!(!path.exists());
-        let first = load_or_create();
+        let first = load_or_create_at(&path);
         assert_eq!(first, defaults());
         // 首次创建立刻就是场景形式：66 条规则、3 个场景，和重开与界面一致
         assert_eq!(first.gestures.len(), 66);
         assert_eq!(first.scenes.len(), 3);
         assert_eq!(first.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 14);
         assert!(first.gestures.iter().all(|rule| rule.app.is_none()));
+        // 安全默认值：出厂摩擦边上/下什么也不做，不自动锁屏/关机
+        assert!(first.rub_edges.top.is_none());
+        assert!(first.rub_edges.bottom.is_none());
         let created = std::fs::read_to_string(&path).unwrap();
         let parsed = Config::from_toml(&created).unwrap();
         assert_eq!(parsed, first, "首次落盘内容必须和返回的配置一致");
-        assert_eq!(load_or_create(), first, "再次打开必须和首次一致");
+        assert_eq!(load_or_create_at(&path), first, "再次打开必须和首次一致");
 
         // 用户改过的配置不能被重新生成覆盖
         let mut edited = defaults();
         edited.gestures[0].stroke = vec![NW];
         std::fs::write(&path, edited.to_toml()).unwrap();
-        let second = load_or_create();
+        let second = load_or_create_at(&path);
         assert_ne!(second, defaults());
         assert_eq!(second.gestures[0].stroke, vec![NW]);
         assert_eq!(second.gestures.len(), 66);
@@ -142,7 +162,7 @@ app = { process = "one.exe" }
 action = { type = "window", op = "minimize" }
 "#;
         std::fs::write(&path, legacy).unwrap();
-        let loaded = load_or_create();
+        let loaded = load_or_create_at(&path);
         let two = WindowInfo { process: Some("two.exe".into()), ..Default::default() };
         assert!(loaded.lookup(&[E], &[], TriggerKey::Right, &two).is_none());
         assert_eq!(loaded.gestures.len(), 1);
@@ -150,9 +170,21 @@ action = { type = "window", op = "minimize" }
         assert_eq!(loaded.gestures[0].app.as_ref().and_then(|app| app.process.as_deref()), Some("one.exe"));
         assert!(loaded.gestures[0].scene.is_none());
 
-        // 坏掉的配置退回内置默认配置，而不是让手势整体失效
-        std::fs::write(&path, "这不是 TOML").unwrap();
-        assert_eq!(load_or_create(), defaults());
+        // 坏掉的配置：不改写损坏文件，不启用任何手势/边角动作，写入伴随错误文件供设置界面提示
+        let broken = "这不是 TOML";
+        std::fs::write(&path, broken).unwrap();
+        let fallback = load_or_create_at(&path);
+        assert_eq!(fallback, gesture_core::defaults::empty_config());
+        assert!(fallback.gestures.is_empty() && fallback.scenes.is_empty());
+        assert!(fallback.hot_corners.is_empty() && fallback.rub_edges.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "损坏文件必须原样保留");
+        let error_file = reload_error_path(&path);
+        assert!(std::fs::read_to_string(&error_file).unwrap().contains("配置解析失败"));
+        // 修好文件后读取成功并清掉旧的伴随错误文件
+        std::fs::write(&path, legacy).unwrap();
+        let fixed = load_or_create_at(&path);
+        assert_eq!(fixed.gestures.len(), 1);
+        assert!(!error_file.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

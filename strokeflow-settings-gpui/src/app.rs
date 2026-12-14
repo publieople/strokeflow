@@ -620,6 +620,8 @@ pub struct AppShell {
     pending_close: bool,
     confirm_restore: bool,
     confirm_screen_restore: bool,
+    load_error: Option<String>,
+    confirm_recover_default: bool,
     close_followup: CloseFollowup,
     overwrite_followup: Option<CloseFollowup>,
     disk_baseline: Option<Vec<u8>>,
@@ -1780,7 +1782,7 @@ impl AppShell {
         self.draft.restore_default_screen_actions();
         self.note_draft_changed();
         self.reload_screen_editor(window, cx);
-        self.set_status("已恢复默认触发角与摩擦边（8 个默认动作，总开关开启），尚未保存；可点「放弃修改」还原", StatusKind::Info);
+        self.set_status("已恢复默认触发角与摩擦边（6 个默认动作，上/下摩擦边什么也不做，总开关开启），尚未保存；可点「放弃修改」还原", StatusKind::Info);
         cx.notify();
     }
 
@@ -2242,7 +2244,8 @@ impl AppShell {
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let modal_open = self.confirm_restore
+        let modal_open = self.confirm_recover_default
+            || self.confirm_restore
             || self.confirm_screen_restore
             || self.confirm_overwrite_external
             || self.pending_close;
@@ -2250,7 +2253,10 @@ impl AppShell {
             let escape = key.eq_ignore_ascii_case("escape");
             let confirm = key.eq_ignore_ascii_case("enter");
             if escape {
-                if self.confirm_restore {
+                if self.confirm_recover_default {
+                    self.confirm_recover_default = false;
+                    self.set_status("已取消：损坏的配置文件保持原样", StatusKind::Info);
+                } else if self.confirm_restore {
                     self.confirm_restore = false;
                     self.set_status("已取消恢复默认", StatusKind::Info);
                 } else if self.confirm_screen_restore {
@@ -2262,7 +2268,9 @@ impl AppShell {
                     self.cancel_close(cx);
                 }
             } else if confirm {
-                if self.confirm_restore {
+                if self.confirm_recover_default {
+                    self.recover_defaults_action(window, cx);
+                } else if self.confirm_restore {
                     self.restore_default_action(window, cx);
                 } else if self.confirm_screen_restore {
                     self.restore_screen_defaults_action(window, cx);
@@ -2992,6 +3000,89 @@ impl AppShell {
     }
 
     // ── 自检与页面切换 ──────────────────────────────────────────
+
+    /// 配置读取失败后的恢复：重新读取磁盘文件；成功则替换空配置，失败保持损坏文件原样。
+    fn retry_load_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match model::load(self.config_override.as_deref()) {
+            Ok(config) => {
+                self.draft = Draft::new(config);
+                self.dirty_rules.clear();
+                self.opacity_error = None;
+                self.screen_pending.clear();
+                self.screen_slot = None;
+                self.screen_action = None;
+                self.load_error = None;
+                self.external_conflict = None;
+                self.confirm_overwrite_external = false;
+                self.overwrite_followup = None;
+                if let Some(path) = self.disk_config_path() {
+                    self.disk_baseline = std::fs::read(&path).ok();
+                    let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
+                }
+                self.note_draft_changed();
+                self.sync_inputs(window, cx);
+                self.clear_selection_if_hidden(window, cx);
+                self.set_status("已重新读取配置", StatusKind::Ok);
+                eprintln!("config_reloaded manual=1");
+            }
+            Err(message) => {
+                self.load_error = Some(message.clone());
+                self.set_status(format!("读取配置失败：{message}（文件未改动）"), StatusKind::Error);
+                eprintln!("config_reload_error=1");
+            }
+        }
+        cx.notify();
+    }
+
+    /// 显式用默认配置覆盖损坏/无法读取的配置：先由 save_to 备份原文件，再原子写盘。
+    fn recover_defaults_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_recover_default = false;
+        let path = match model::config_path(self.config_override.as_deref()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.load_error = Some(error.clone());
+                self.set_status(format!("无法定位配置文件：{error}"), StatusKind::Error);
+                cx.notify();
+                return;
+            }
+        };
+        let mut config = settings::default_config();
+        if let Some((auto_start, auto_start_elevated)) = settings::machine_autostart_now() {
+            config.general.auto_start = auto_start;
+            config.general.auto_start_elevated = auto_start_elevated;
+        }
+        match settings::save_to(&path, &config) {
+            Ok(()) => {
+                self.draft = Draft::new(config);
+                self.dirty_rules.clear();
+                self.opacity_error = None;
+                self.screen_pending.clear();
+                self.screen_slot = None;
+                self.screen_action = None;
+                self.load_error = None;
+                self.external_conflict = None;
+                self.confirm_overwrite_external = false;
+                self.overwrite_followup = None;
+                self.disk_baseline = std::fs::read(&path).ok();
+                let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
+                self.note_draft_changed();
+                self.sync_inputs(window, cx);
+                self.clear_selection_if_hidden(window, cx);
+                self.set_status(
+                    "已用默认配置覆盖（原文件已备份到 config.toml.bak；常驻进程会自动重新加载）",
+                    StatusKind::Ok,
+                );
+                eprintln!("config_recovered_default=1");
+            }
+            Err(issue) => {
+                let message = format!("{}（损坏文件未被覆盖）", issue.message);
+                self.load_error = Some(message.clone());
+                self.set_status(format!("恢复失败：{message}"), StatusKind::Error);
+                eprintln!("config_recover_failed=1");
+            }
+        }
+        cx.notify();
+    }
 
     pub fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.record_locked() && page != Page::Record {
@@ -5322,7 +5413,7 @@ impl AppShell {
 
         let mut edges = self
             .page_card(cx)
-            .child(self.card_heading("摩擦边", "默认：左边缘控制面板、上边缘锁屏、右边缘任务管理器、下边缘立即关机。点一行编辑。", cx));
+            .child(self.card_heading("摩擦边", "默认：左边缘控制面板、右边缘任务管理器；上/下摩擦边出厂设为「什么也不做」（安全差异，不自动锁屏/关机）。点一行编辑。", cx));
         for edge in ScreenEdge::ALL {
             edges = edges.child(self.screen_slot_row(view, ScreenSlot::Edge(edge), cx));
         }
@@ -5347,7 +5438,7 @@ impl AppShell {
             self.page_card(cx).child(self.setting_row(
                 "恢复默认",
                 restore,
-                Some("把 8 个槽位与两个总开关恢复为出厂默认，不改动手势、场景、选项和显示；确认后只进草稿，保存前可「放弃修改」还原。"),
+                Some("把 8 个槽位与两个总开关恢复为出厂默认（上/下摩擦边默认什么也不做，不会仅靠摩擦锁屏或关机），不改动手势、场景、选项和显示；确认后只进草稿，保存前可「放弃修改」还原。"),
                 None,
                 cx,
             )),
@@ -5946,7 +6037,7 @@ impl AppShell {
         let lines = [
             "strokeflow 是全局鼠标手势工具：按住起手鼠标键（默认右键）在屏幕上划出方向，松开即执行对应动作；常驻在托盘。",
             "第一次使用：托盘右键四项——暂停 / 继续（括号内是当前快捷键）、设置、快速入门、退出；左键双击托盘图标打开设置，单击不弹菜单。",
-            "托盘右键四项与左键双击经本地 IPC 热开本设置窗口（同目录 strokeflow-gpui.exe）：关闭窗口只隐藏不退出；常驻程序退出/重启会关闭设置窗口并在下次启动重新预热。点「快速入门」直接定位到本页。触发角（四角 2px 内触发、离开 40px 复位）与摩擦边（贴边来回摩擦 4 次）已实现，默认动作与 WGestures 出厂库一致；在「触发角与摩擦边」页可逐项改动作/关闭，或点「恢复默认触发角与摩擦边」。手势页「恢复默认」可恢复 66 条默认手势，确认后只写草稿仍可放弃。",
+            "托盘右键四项与左键双击经本地 IPC 热开本设置窗口（同目录 strokeflow-gpui.exe）：关闭窗口只隐藏不退出；常驻程序退出/重启会关闭设置窗口并在下次启动重新预热。点「快速入门」直接定位到本页。触发角（四角 2px 内触发、离开 40px 复位）与摩擦边（贴边来回摩擦 4 次）已实现，默认动作按 WGestures 出厂库并做了安全调整（上/下摩擦边默认什么也不做）；在「触发角与摩擦边」页可逐项改动作/关闭，或点「恢复默认触发角与摩擦边」。手势页「恢复默认」可恢复 66 条默认手势，确认后只写草稿仍可放弃。",
             "改配置的流程：改动先落在草稿里；底栏「保存」写盘，保存到正式配置后常驻进程会自动重新加载生效，「放弃修改」回到上次保存的内容。使用配置副本试用时保存只写副本，不会改动真实配置、常驻进程或系统自启。所有错误都内联显示，不弹窗报错。",
             "录制：在手势页点「新增」「重录这条」，或在录制页点「录制这条」「新建并录制」，点击即进入录制；按住实际鼠标键画、松开只预览，可直接连续画、最后一笔为准、不设超时；点「保存录制」才结束并把最后一笔写入草稿（仍由底栏「保存」写盘）；「取消录制」、关窗、或设置窗口有焦点时按 Esc 作废。录制中不能切页、换规则或增删规则。",
             "场景：同一场景可以挂多个程序/进程，单独启停，打开程序所在文件夹，或复制程序配置成带规则的新场景；复制出的新场景要先修改匹配条件或停用其中一个，否则保存会被冲突检查拦下。场景改动同样进草稿、由底栏保存落盘。跨场景命中同一窗口且起手键、修饰键、方向都相同时，保存会被现有校验拦下并提示（运行期并列不触发）。",
@@ -6587,6 +6678,54 @@ impl AppShell {
             )
     }
 
+    fn recover_default_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
+        let theme = cx.theme();
+        let view_confirm = view.clone();
+        let view_cancel = view.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .child(
+                div()
+                    .w(px(500.))
+                    .p_5()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_lg().font_semibold().child("用默认配置覆盖损坏的配置？"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "原配置文件会先整份备份到 config.toml.bak，再写入出厂默认配置：66 条手势、3 个默认场景、4 个触发角与左/右摩擦边；上/下摩擦边默认什么也不做。默认配置不改变已登记的开机自启选项；所有错误都内联显示。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Button::new("recover-default-confirm").small().primary().label("确认覆盖").on_click(move |_, window, cx| {
+                                view_confirm.update(cx, |this, cx| this.recover_defaults_action(window, cx));
+                            }))
+                            .child(Button::new("recover-default-cancel").small().ghost().label("取消").on_click(move |_, _window, cx| {
+                                view_cancel.update(cx, |this, cx| {
+                                    this.confirm_recover_default = false;
+                                    this.set_status("已取消：损坏的配置文件保持原样", StatusKind::Info);
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("键盘：Enter 确认覆盖，Esc 取消")),
+            )
+    }
+
     fn screen_restore_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
         let view_confirm = view.clone();
@@ -6613,7 +6752,7 @@ impl AppShell {
                     .gap_3()
                     .child(div().text_lg().font_semibold().child("恢复默认触发角与摩擦边"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "把四个触发角与四条摩擦边恢复为默认动作，并重新打开两个总开关；不会改动手势、场景、选项和显示。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
+                        "把四个触发角与四条摩擦边恢复为默认并重新打开两个总开关；上/下摩擦边默认什么也不做（安全差异，不会仅靠摩擦锁屏或关机）。不会改动手势、场景、选项和显示。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
                     ))
                     .child(
                         div()
@@ -6894,6 +7033,51 @@ impl Render for AppShell {
             )
             .child(self.bottom_bar(&view, cx));
         let mut page_column = div().size_full().flex().flex_col();
+        if let Some(error) = self.load_error.clone() {
+            let view_retry = view.clone();
+            let view_recover = view.clone();
+            let view_folder = view.clone();
+            page_column = page_column.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.muted)
+                    .border_t_1()
+                    .border_color(theme.danger)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .whitespace_normal()
+                            .child(format!(
+                                "配置读取失败：{error}\n损坏/无法读取的配置文件未被改动；当前以安全空配置运行，不会执行任何手势、触发角或摩擦边动作。可修复文件后重新读取，或用默认配置覆盖（原文件会先备份到 config.toml.bak）。"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(Button::new("config-retry").small().label("重新读取配置").on_click(move |_, window, cx| {
+                                view_retry.update(cx, |this, cx| this.retry_load_config(window, cx));
+                            }))
+                            .child(Button::new("config-recover-default").small().label("用默认配置覆盖（先备份）").on_click(move |_, _window, cx| {
+                                view_recover.update(cx, |this, cx| {
+                                    this.confirm_recover_default = true;
+                                    this.set_status("用默认配置覆盖损坏配置：确认后先备份原文件，再写入默认配置", StatusKind::Warn);
+                                    cx.notify();
+                                });
+                            }))
+                            .child(Button::new("config-open-folder").small().ghost().label("打开配置所在文件夹").on_click(move |_, _window, cx| {
+                                view_folder.update(cx, |this, cx| this.open_config_folder(cx));
+                            })),
+                    ),
+            );
+        }
         if let Some(error) = self.reload_error.clone() {
             page_column = page_column.child(
                 div()
@@ -6945,7 +7129,9 @@ impl Render for AppShell {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(page_column);
-        if self.confirm_restore {
+        if self.confirm_recover_default {
+            root.child(self.recover_default_dialog(&view, cx))
+        } else if self.confirm_restore {
             root.child(self.restore_default_dialog(&view, cx))
         } else if self.confirm_screen_restore {
             root.child(self.screen_restore_dialog(&view, cx))
@@ -7084,6 +7270,7 @@ pub fn mount(
     open_scene_manager: bool,
     open_detail: bool,
     resident: bool,
+    load_error: Option<String>,
     window: &mut Window,
     cx: &mut App,
 ) -> Mounted {
@@ -7185,6 +7372,8 @@ pub fn mount(
         pending_close: false,
         confirm_restore: false,
         confirm_screen_restore: false,
+        load_error,
+        confirm_recover_default: false,
         close_followup: CloseFollowup::HideOrDestroy,
         overwrite_followup: None,
         disk_baseline,

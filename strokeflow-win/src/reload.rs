@@ -89,8 +89,11 @@ fn read(path: &Path) -> Result<Config, String> {
 /// 把新配置分发给各线程。
 fn apply(shared: &engine::Shared, draw: &Sender<DrawCmd>, config: Config) {
     let gestures = config.gestures.len();
+    // 配置代际先递增：队列里旧代际的边角事件在引擎侧会被丢弃；新代际与新配置快照一起生效
+    let epoch = hook::begin_config_update();
     hook::reload(&config);
-    *shared.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(config.clone());
+    *shared.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        engine::ConfigSnapshot { config: Arc::new(config.clone()), epoch };
     let _ = draw.send(DrawCmd::Display(config.display.clone()));
     tray::set_hotkey(config.general.pause_resume_hotkey.clone());
     autostart::sync(config.general.auto_start, config.general.auto_start_elevated);
