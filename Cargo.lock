@@ -4267,9 +4267,18 @@ version = "0.1.0"
 dependencies = [
  "gesture-core",
  "serde",
- "strokeflow-win",
+ "strokeflow-settings-core",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "strokeflow-settings-core"
+version = "0.1.0"
+dependencies = [
+ "gesture-core",
+ "serde",
+ "strokeflow-win",
  "windows 0.62.2",
 ]
 

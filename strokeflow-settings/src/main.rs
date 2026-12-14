@@ -1,11 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! 设置界面入口：把前端的调用转给 strokeflow_settings，自身只负责窗口。
+//! 设置界面入口：把前端的调用转给 strokeflow_settings_core，自身只负责窗口。
 
 use gesture_core::config::{AppRule, Config, DisplayConfig, RecognizerConfig};
 use gesture_core::direction::Direction;
 use serde::Serialize;
-use strokeflow_settings::{self as settings, record, Issue, Page, Pick};
+use strokeflow_settings_core::{self as settings, record, Issue, Page, Pick};
 use tauri::{Emitter, Manager};
 
 #[derive(Serialize)]
