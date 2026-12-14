@@ -1,0 +1,10 @@
+[package]
+name = "strokeflow-settings-iced"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "strokeflow 设置界面 Iced 原生验证（spike）"
+
+[dependencies]
+gesture-core = { path = "../gesture-core" }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "crisp", "web-colors"] }
