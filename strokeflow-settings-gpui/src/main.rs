@@ -180,9 +180,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let config_path = match model::config_path(options.config.as_deref()) {
-        Ok(path) => path.display().to_string(),
-        Err(error) => format!("（未知：{error}）"),
+    let config_path_buf = model::config_path(options.config.as_deref()).ok();
+    let config_path = match &config_path_buf {
+        Some(path) => path.display().to_string(),
+        None => "（未知）".to_string(),
     };
     let initial_status = if load_error.is_some() {
         "配置读取失败：文件未改动，以安全空配置运行（详见顶部提示）".to_string()
@@ -200,6 +201,18 @@ fn main() -> ExitCode {
         && (options.resident_prewarm
             || std::env::var_os(strokeflow_settings_core::RESIDENT_EXE_ENV).is_some());
     let prewarm = options.resident_prewarm;
+    let onboarding_done = config_path_buf
+        .as_deref()
+        .is_some_and(strokeflow_settings_core::onboarding::is_done);
+    let onboarding_auto = strokeflow_settings_core::onboarding::should_auto_show(
+        options.config.is_some(),
+        options.self_test,
+        options.ui_test,
+        std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some(),
+        options.no_focus || std::env::var_os("STROKEFLOW_TEST_SETTINGS_NO_FOCUS").is_some(),
+        load_error.is_some(),
+        onboarding_done,
+    );
     let _primary = if single_instance {
         match strokeflow_settings_core::acquire() {
             strokeflow_settings_core::Instance::AlreadyRunning => {
@@ -279,8 +292,8 @@ fn main() -> ExitCode {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(840.), px(600.))),
                 titlebar: Some(TitlebarOptions { title: Some("strokeflow 设置".into()), ..Default::default() }),
-                focus: !no_focus && (!prewarm || show_on_load_error),
-                show: !prewarm || show_on_load_error,
+                focus: !no_focus && (!prewarm || show_on_load_error || onboarding_auto),
+                show: !prewarm || show_on_load_error || onboarding_auto,
                 ..Default::default()
             },
             move |window, cx| {
@@ -301,6 +314,10 @@ fn main() -> ExitCode {
                     window,
                     cx,
                 );
+                if onboarding_auto {
+                    eprintln!("onboarding_auto_show=1");
+                    mounted.shell.update(cx, |this, cx| this.start_onboarding(cx));
+                }
                 if ui_test {
                     mounted.shell.update(cx, |this, cx| this.start_ui_test(window, cx));
                 } else if self_test {

@@ -14,7 +14,7 @@ use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gesture_core::action::Action;
 use gesture_core::direction::Direction;
 use gpui::{
-    Animation, AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, canvas, point,
+    Animation, AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, canvas, point, ScrollHandle,
     IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy, SharedString, Styled as _, Subscription,
     Transformation, UniformListScrollHandle, Window, div, ease_out_quint, prelude::*, px, radians, rgb, rgba, svg, uniform_list,
 };
@@ -39,6 +39,24 @@ use crate::test_panel::{self, TestPanel};
 use crate::transfer::{self, Gate, TransferState};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const ONBOARDING_STEPS: usize = 7;
+
+/// 新手引导每步的标题与简短说明（图示由 onboarding_visual 提供，避免大段文字）。
+fn onboarding_meta(step: usize) -> (&'static str, &'static str) {
+    match step {
+        0 => ("鼠标手势怎么用", "按住鼠标右键划出方向，松开就会执行动作；默认在所有窗口生效。"),
+        1 => ("自带的手势", "出厂已带常用手势：向上复制、向下粘贴、先下再右关闭标签页，可在手势页调整。"),
+        2 => ("新增或录制", "手势页点「新增」或「重录这条」，在弹出的录制窗里画一笔：松开只预览，最后一笔为准；点「保存录制」写入草稿，底栏「保存」生效。"),
+        3 => ("按应用匹配：场景", "在「场景」页把若干程序归成一组；把手势挂到场景后，只有匹配这些程序时才触发。"),
+        4 => ("触发角与摩擦边", "屏幕四角各可绑定一个动作，指针进入角落 2px 内触发；贴着屏幕边缘来回摩擦 4 次也会触发，上/下边默认什么也不做。"),
+        5 => ("托盘与暂停", "托盘右键有暂停/继续、设置、快速入门、退出；左键双击打开设置。暂停快捷键默认 Ctrl-Shift-Alt-W，关闭设置窗口只是隐藏。"),
+        6 => ("基本操作与注意", "改动先写草稿，底栏「保存」才落盘；快捷键录入会临时接管键盘，Ctrl+Alt+Del 无法拦截；配置保存前自动备份为 .bak。"),
+        _ => ("新手引导", ""),
+    }
+}
+
+
 
 macro_rules! stroke_icon {
     ($name:ident, $body:literal) => {
@@ -1022,6 +1040,44 @@ enum SelectMenu {
 
 /// 按键录入的目标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalKind {
+    Onboarding,
+    Record,
+    Recover,
+    Restore,
+    ScreenRestore,
+    SceneDelete,
+    Overwrite,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalAction {
+    OnboardingComplete,
+    OnboardingSkip,
+    RecoverConfirm,
+    RecoverCancel,
+    RestoreConfirm,
+    RestoreCancel,
+    ScreenConfirm,
+    ScreenCancel,
+    SceneDeleteConfirm,
+    SceneDeleteCancel,
+    OverwriteConfirm,
+    OverwriteCancel,
+    CloseSave,
+    CloseDiscard,
+    CloseCancel,
+}
+
+/// 手势页 / 场景页列表的右键菜单：保存条目下标与点击位置（窗口坐标）。
+#[derive(Debug, Clone, PartialEq)]
+enum ContextMenu {
+    Gesture { raw: usize, x: f32, y: f32 },
+    Scene { index: usize, x: f32, y: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureTarget {
     RuleTrigger,
     TestTrigger,
@@ -1098,6 +1154,7 @@ pub struct AppShell {
     scope_process: Entity<InputState>,
     scope_title: Entity<InputState>,
     list_scroll: UniformListScrollHandle,
+    scene_list_scroll: ScrollHandle,
     inline_rename: Option<usize>,
     rename_original: String,
     rename_input: Entity<InputState>,
@@ -1126,6 +1183,9 @@ pub struct AppShell {
     confirm_restore: bool,
     confirm_screen_restore: bool,
     confirm_scene_delete: bool,
+    onboarding_open: bool,
+    onboarding_step: usize,
+    onboarding_prev_step: usize,
     load_error: Option<String>,
     recovery_backup: Option<Config>,
     confirm_recover_default: bool,
@@ -1144,9 +1204,16 @@ pub struct AppShell {
     open_select: Option<SelectMenu>,
     key_capture: Option<KeyCapture>,
     key_capture_session: Option<settings::key_input::KeyCaptureSession>,
+    context_menu: Option<ContextMenu>,
+    modal_closing: Option<(ModalKind, ModalAction)>,
+    row_flash: Option<(usize, u64)>,
+    row_flash_seq: u64,
+    scene_flash: Option<(usize, u64)>,
+    scene_flash_seq: u64,
     reload_error: Option<String>,
     resident: bool,
     window_width: f32,
+    window_height: f32,
     narrow_detail: bool,
     status_revision: u64,
     option_pulse_field: Option<SwitchField>,
@@ -1496,6 +1563,16 @@ impl AppShell {
         cx.notify();
     }
 
+    fn flash_rule_row(&mut self, raw: usize) {
+        self.row_flash_seq = self.row_flash_seq.wrapping_add(1);
+        self.row_flash = Some((raw, self.row_flash_seq));
+    }
+
+    fn flash_scene_row(&mut self, index: usize) {
+        self.scene_flash_seq = self.scene_flash_seq.wrapping_add(1);
+        self.scene_flash = Some((index, self.scene_flash_seq));
+    }
+
     fn mark_rule_dirty(&mut self, raw: usize) {
         let changed = match (self.draft.config.gestures.get(raw), self.draft.saved.gestures.get(raw)) {
             (Some(current), Some(saved)) => current != saved,
@@ -1581,6 +1658,7 @@ impl AppShell {
         let Some(new_index) = self.draft.copy_rule(raw) else { return };
         self.note_draft_changed();
         self.shift_dirty_for_insert(new_index);
+        self.flash_rule_row(new_index);
         self.draft.select(Some(new_index));
         self.sync_inputs(window, cx);
         self.clear_selection_if_hidden(window, cx);
@@ -1619,6 +1697,7 @@ impl AppShell {
         match neighbor {
             Some(neighbor) => {
                 self.draft.select(Some(neighbor));
+                self.flash_rule_row(neighbor);
                 self.sync_inputs(window, cx);
                 if let Some(item) = self.display_position(neighbor) {
                     self.list_scroll.scroll_to_item(item, ScrollStrategy::Center);
@@ -2325,6 +2404,7 @@ impl AppShell {
         if let Some(index) = self.draft.move_scene(self.scene_selected, delta) {
             self.scene_selected = index;
             self.scene_match_selected = 0;
+            self.flash_scene_row(index);
             self.note_draft_changed();
             self.sync_scene_inputs(window, cx);
             self.set_status(format!("场景已移到第 {} 位", index + 1), StatusKind::Info);
@@ -2407,6 +2487,9 @@ impl AppShell {
         let remaining = self.draft.config.scenes.len();
         self.scene_selected = if remaining == 0 { 0 } else { index.min(remaining - 1) };
         self.scene_match_selected = 0;
+        if remaining > 0 {
+            self.flash_scene_row(self.scene_selected);
+        }
         self.note_draft_changed();
         self.sync_inputs(window, cx);
         self.sync_scene_inputs(window, cx);
@@ -2506,6 +2589,7 @@ impl AppShell {
         if let Some(index) = self.draft.copy_scene(self.scene_selected) {
             self.scene_selected = index;
             self.scene_match_selected = 0;
+            self.flash_scene_row(index);
             self.note_draft_changed();
             self.sync_scene_inputs(window, cx);
             self.set_status(
@@ -2545,6 +2629,512 @@ impl AppShell {
         cx.notify();
     }
 
+
+    // ── 右键跨页跳转（手势 ↔ 场景）────────────────────────────────
+
+    // ── 新手引导 ──────────────────────────────────────────────
+
+    fn onboarding_config_file(&self) -> Option<PathBuf> {
+        model::config_path(self.config_override.as_deref()).ok()
+    }
+
+    /// 确认框/引导统一退场：非测试且允许动效时先播 120ms 淡出上移，再执行真正的关闭/确认动作。
+    fn start_modal_close(&mut self, kind: ModalKind, action: ModalAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_closing.is_some() {
+            return;
+        }
+        let anim = self.animations_enabled && !self.self_test && !cx.theme().motion.duration_fast.is_zero();
+        if !anim {
+            self.apply_modal_action(action, window, cx);
+            return;
+        }
+        self.modal_closing = Some((kind, action));
+        cx.notify();
+        cx.spawn_in(window, async move |this, async_cx| {
+            async_cx.background_executor().timer(Duration::from_millis(120)).await;
+            let _ = this.update_in(async_cx, |this, window, cx| {
+                this.modal_closing = None;
+                this.apply_modal_action(action, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_modal_action(&mut self, action: ModalAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            ModalAction::OnboardingComplete => {
+                self.finish_onboarding(settings::onboarding::Outcome::Completed, cx);
+            }
+            ModalAction::OnboardingSkip => {
+                self.finish_onboarding(settings::onboarding::Outcome::Skipped, cx);
+            }
+            ModalAction::RecoverConfirm => self.recover_defaults_action(window, cx),
+            ModalAction::RecoverCancel => {
+                self.confirm_recover_default = false;
+                self.set_status("已取消：损坏的配置文件保持原样", StatusKind::Info);
+                cx.notify();
+            }
+            ModalAction::RestoreConfirm => self.restore_default_action(window, cx),
+            ModalAction::RestoreCancel => {
+                self.confirm_restore = false;
+                self.set_status("已取消恢复默认", StatusKind::Info);
+                cx.notify();
+            }
+            ModalAction::ScreenConfirm => self.restore_screen_defaults_action(window, cx),
+            ModalAction::ScreenCancel => {
+                self.confirm_screen_restore = false;
+                self.set_status("已取消恢复默认", StatusKind::Info);
+                cx.notify();
+            }
+            ModalAction::SceneDeleteConfirm => self.confirm_scene_delete_action(window, cx),
+            ModalAction::SceneDeleteCancel => self.cancel_scene_delete(cx),
+            ModalAction::OverwriteConfirm => self.confirm_overwrite_action(window, cx),
+            ModalAction::OverwriteCancel => self.cancel_overwrite_action(cx),
+            ModalAction::CloseSave => self.save_and_close(window, cx),
+            ModalAction::CloseDiscard => self.discard_and_close(window, cx),
+            ModalAction::CloseCancel => self.cancel_close(cx),
+        }
+    }
+
+    pub fn start_onboarding(&mut self, cx: &mut Context<Self>) {
+        if self.record_locked() {
+            self.set_status("录制中不能打开新手引导：先点「保存录制」或「取消录制」", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        self.clear_key_capture();
+        self.context_menu = None;
+        self.open_select = None;
+        self.scene_menu_open = false;
+        self.detail_scene_menu_open = false;
+        self.onboarding_open = true;
+        self.onboarding_step = 0;
+        self.onboarding_prev_step = 0;
+        self.set_status(format!("新手引导：1 / {ONBOARDING_STEPS}"), StatusKind::Info);
+        cx.notify();
+    }
+
+    fn onboarding_step_to(&mut self, step: usize, cx: &mut Context<Self>) {
+        let next = step.min(ONBOARDING_STEPS - 1);
+        if next != self.onboarding_step {
+            self.onboarding_prev_step = self.onboarding_step;
+            self.onboarding_step = next;
+            self.set_status(format!("新手引导：{} / {ONBOARDING_STEPS}", next + 1), StatusKind::Info);
+            cx.notify();
+        }
+    }
+
+    fn onboarding_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding_step + 1 >= ONBOARDING_STEPS {
+            self.start_modal_close(ModalKind::Onboarding, ModalAction::OnboardingComplete, window, cx);
+        } else {
+            self.onboarding_step_to(self.onboarding_step + 1, cx);
+        }
+    }
+
+    fn onboarding_prev(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_step > 0 {
+            self.onboarding_step_to(self.onboarding_step - 1, cx);
+        }
+    }
+
+    fn skip_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_modal_close(ModalKind::Onboarding, ModalAction::OnboardingSkip, window, cx);
+    }
+
+    fn finish_onboarding(&mut self, outcome: settings::onboarding::Outcome, cx: &mut Context<Self>) {
+        self.onboarding_open = false;
+        let label = match outcome {
+            settings::onboarding::Outcome::Completed => "引导完成",
+            settings::onboarding::Outcome::Skipped => "已跳过引导",
+        };
+        let result = self
+            .onboarding_config_file()
+            .map(|path| settings::onboarding::mark_done(&path, outcome));
+        match result {
+            Some(Ok(_)) => self.set_status(format!("{label}；以后可在「快速入门」或「选项」里重新查看"), StatusKind::Info),
+            Some(Err(error)) => self.set_status(format!("{label}，但保存引导状态失败：{error}"), StatusKind::Warn),
+            None => self.set_status(label, StatusKind::Info),
+        }
+        cx.notify();
+    }
+
+    fn context_menu_blocked(&self) -> bool {
+        self.record_locked()
+            || self.onboarding_open
+            || self.confirm_recover_default
+            || self.confirm_restore
+            || self.confirm_screen_restore
+            || self.confirm_scene_delete
+            || self.confirm_overwrite_external
+            || self.pending_close
+    }
+
+    fn open_gesture_context_menu(&mut self, raw: usize, x: f32, y: f32, cx: &mut Context<Self>) {
+        if self.context_menu_blocked() || raw >= self.draft.config.gestures.len() {
+            return;
+        }
+        self.open_select = None;
+        self.scene_menu_open = false;
+        self.detail_scene_menu_open = false;
+        self.context_menu = Some(ContextMenu::Gesture { raw, x, y });
+        cx.notify();
+    }
+
+    fn open_scene_context_menu(&mut self, index: usize, x: f32, y: f32, cx: &mut Context<Self>) {
+        if self.context_menu_blocked() || index >= self.draft.config.scenes.len() {
+            return;
+        }
+        self.open_select = None;
+        self.scene_menu_open = false;
+        self.detail_scene_menu_open = false;
+        self.context_menu = Some(ContextMenu::Scene { index, x, y });
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 手势行右键：跳到场景页并定位到该手势所属场景/匹配位置；未绑定场景时给出明确说明。
+    fn jump_gesture_to_scene(&mut self, raw: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(rule) = self.draft.config.gestures.get(raw).cloned() else { return };
+        let Some(scene_id) = rule.scene.clone() else {
+            self.select_page(Page::Scenes, cx);
+            let scene_count = self.draft.config.scenes.len();
+            if scene_count == 0 {
+                self.scene_selected = 0;
+                self.scene_match_selected = 0;
+                self.set_status("该手势是全局手势，未绑定场景；当前还没有场景", StatusKind::Warn);
+            } else {
+                self.scene_selected = self.scene_selected.min(scene_count - 1);
+                let match_count = self.draft.config.scenes[self.scene_selected].matches.len();
+                self.scene_match_selected = self.scene_match_selected.min(match_count.saturating_sub(1));
+                self.sync_scene_inputs(window, cx);
+                self.set_status("该手势是全局手势，未绑定场景；已打开场景页", StatusKind::Info);
+            }
+            cx.notify();
+            return;
+        };
+        let Some(index) = self.draft.config.scenes.iter().position(|scene| scene.id == scene_id) else {
+            self.select_page(Page::Scenes, cx);
+            self.set_status(format!("该手势绑定的场景「{scene_id}」已不存在"), StatusKind::Warn);
+            cx.notify();
+            return;
+        };
+        let match_count = self.draft.config.scenes[index].matches.len();
+        let match_index = rule
+            .app
+            .as_ref()
+            .and_then(|app| self.draft.config.scenes[index].matches.iter().position(|item| item == app))
+            .unwrap_or(0)
+            .min(match_count.saturating_sub(1));
+        let name = {
+            let scene = &self.draft.config.scenes[index];
+            if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() }
+        };
+        self.select_page(Page::Scenes, cx);
+        self.scene_selected = index;
+        self.scene_match_selected = match_index;
+        self.sync_scene_inputs(window, cx);
+        self.scene_list_scroll.scroll_to_item(index);
+        self.set_status(
+            format!("已定位到场景「{name}」{}", if match_count > 0 { format!("（匹配 {} / {match_count}）", match_index + 1) } else { String::new() }),
+            StatusKind::Info,
+        );
+        cx.notify();
+    }
+
+    /// 场景行右键：跳到手势页，按该场景筛选并定位/选中第一条（或被当前搜索隐藏时给出提示）。
+    fn jump_scene_to_gestures(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(scene) = self.draft.config.scenes.get(index).cloned() else { return };
+        let scene_id = scene.id.clone();
+        let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
+        let total = self
+            .draft
+            .config
+            .gestures
+            .iter()
+            .filter(|rule| rule.scene.as_deref() == Some(scene_id.as_str()))
+            .count();
+        self.scene_filter = SceneFilter::Scene(scene_id.clone());
+        self.filter_revision = self.filter_revision.wrapping_add(1);
+        self.open_select = None;
+        self.scene_menu_open = false;
+        self.detail_scene_menu_open = false;
+        self.select_page(Page::Gestures, cx);
+        self.expanded_groups.insert(group_key(Some(&scene_id)));
+        if total == 0 {
+            self.set_status(format!("场景「{name}」下还没有手势"), StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let visible_scene: Vec<usize> = self
+            .visible()
+            .into_iter()
+            .filter(|raw| self.draft.config.gestures.get(*raw).is_some_and(|rule| rule.scene.as_deref() == Some(scene_id.as_str())))
+            .collect();
+        if visible_scene.is_empty() {
+            let query = self.draft.query.trim().to_string();
+            self.set_status(
+                format!("场景「{name}」有 {total} 条手势，但被当前搜索「{query}」隐藏"),
+                StatusKind::Warn,
+            );
+            cx.notify();
+            return;
+        }
+        let current = self
+            .active_selected()
+            .filter(|raw| visible_scene.contains(raw));
+        let (chosen, kept) = match current {
+            Some(raw) => (raw, true),
+            None => (visible_scene[0], false),
+        };
+        self.select_raw(chosen, window, cx);
+        if let Some(position) = self.display_position(chosen) {
+            self.list_scroll.scroll_to_item(position, ScrollStrategy::Center);
+        }
+        let ordinal = visible_scene.iter().position(|raw| *raw == chosen).unwrap_or(0) + 1;
+        self.set_status(
+            if kept {
+                format!("已按场景「{name}」筛选并保留选中的手势（共 {total} 条，当前第 {ordinal} 条）")
+            } else {
+                format!("已按场景「{name}」筛选并定位到第 1 条手势（共 {total} 条）")
+            },
+            StatusKind::Info,
+        );
+        cx.notify();
+    }
+
+    fn context_menu_layer(
+        &self,
+        menu: &ContextMenu,
+        view: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let card_w = 236.0;
+        let max_w = (self.window_width - 16.0 - card_w).max(8.0);
+        let max_h = (self.window_height - 16.0 - 110.0).max(8.0);
+        let (x, y) = match menu {
+            ContextMenu::Gesture { x, y, .. } | ContextMenu::Scene { x, y, .. } => (*x, *y),
+        };
+        let left = x.min(max_w).max(8.0);
+        let top = y.min(max_h).max(8.0);
+        let mut menu_card = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(card_w))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(crate::theme::border_strong(dark))
+            .bg(crate::theme::surface_alt(dark))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+
+        match menu {
+            ContextMenu::Gesture { raw, .. } => {
+                let rule = self.draft.config.gestures.get(*raw).cloned();
+                let scene_id = rule.as_ref().and_then(|rule| rule.scene.clone());
+                let scene = scene_id.as_ref().and_then(|id| {
+                    self.draft
+                        .config
+                        .scenes
+                        .iter()
+                        .find(|scene| &scene.id == id)
+                        .map(|scene| (scene.id.clone(), if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() }))
+                });
+                match (rule.as_ref(), scene_id.as_ref(), scene) {
+                    (Some(_), Some(_), Some((_, scene_name))) => {
+                        menu_card = menu_card.child(self.context_menu_header(format!("手势 · {}", rule.as_ref().and_then(|rule| rule.name.clone()).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "未命名".to_string())), cx));
+                        let view_jump = view.clone();
+                        let raw_index = *raw;
+                        menu_card = menu_card.child(self.probed(
+                            "context-goto-scene",
+                            div()
+                                .id("context-goto-scene")
+                                .role(Role::Button)
+                                .relative()
+                                .w_full()
+                                .h(px(32.))
+                                .px_3()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.5))
+                                .text_color(theme.foreground)
+                                .hover(move |style| style.bg(crate::theme::hover(dark)))
+                                .child(icon(ICON_SCENES, 14., theme.primary))
+                                .child(div().min_w(px(0.)).truncate().child(format!("在场景页定位「{scene_name}」")))
+                                .on_click(move |_, window, cx| {
+                                    view_jump.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
+                                }),
+                        ));
+                    }
+                    (Some(_), Some(missing), None) => {
+                        menu_card = menu_card.child(self.context_menu_header("手势".to_string(), cx));
+                        menu_card = menu_card.child(self.context_menu_disabled(format!("绑定的场景「{missing}」已不存在"), cx));
+                        let view_open = view.clone();
+                        let raw_index = *raw;
+                        menu_card = menu_card.child(self.probed(
+                            "context-open-scenes",
+                            div()
+                                .id("context-open-scenes")
+                                .role(Role::Button)
+                                .relative()
+                                .w_full()
+                                .h(px(32.))
+                                .px_3()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.5))
+                                .text_color(theme.foreground)
+                                .hover(move |style| style.bg(crate::theme::hover(dark)))
+                                .child(icon(ICON_SCENES, 14., theme.primary))
+                                .child("打开场景页")
+                                .on_click(move |_, window, cx| {
+                                    view_open.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
+                                }),
+                        ));
+                    }
+                    _ => {
+                        menu_card = menu_card.child(self.context_menu_header("手势".to_string(), cx));
+                        menu_card = menu_card.child(self.context_menu_disabled("全局手势 · 未绑定场景".to_string(), cx));
+                        let view_open = view.clone();
+                        let raw_index = *raw;
+                        menu_card = menu_card.child(self.probed(
+                            "context-open-scenes",
+                            div()
+                                .id("context-open-scenes")
+                                .role(Role::Button)
+                                .relative()
+                                .w_full()
+                                .h(px(32.))
+                                .px_3()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.5))
+                                .text_color(theme.foreground)
+                                .hover(move |style| style.bg(crate::theme::hover(dark)))
+                                .child(icon(ICON_SCENES, 14., theme.primary))
+                                .child("打开场景页")
+                                .on_click(move |_, window, cx| {
+                                    view_open.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
+                                }),
+                        ));
+                    }
+                }
+            }
+            ContextMenu::Scene { index, .. } => {
+                let scene = self.draft.config.scenes.get(*index).cloned();
+                let rules = scene
+                    .as_ref()
+                    .map(|scene| self.draft.config.gestures.iter().filter(|rule| rule.scene.as_deref() == Some(scene.id.as_str())).count())
+                    .unwrap_or(0);
+                let name = scene
+                    .as_ref()
+                    .map(|scene| if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() })
+                    .unwrap_or_else(|| "场景".to_string());
+                menu_card = menu_card.child(self.context_menu_header(format!("场景 · {name}"), cx));
+                let view_jump = view.clone();
+                let scene_index = *index;
+                menu_card = menu_card.child(self.probed(
+                    "context-goto-gestures",
+                    div()
+                        .id("context-goto-gestures")
+                        .role(Role::Button)
+                        .relative()
+                        .w_full()
+                        .h(px(32.))
+                        .px_3()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.5))
+                        .text_color(theme.foreground)
+                        .hover(move |style| style.bg(crate::theme::hover(dark)))
+                        .child(icon(ICON_GESTURES, 14., theme.primary))
+                        .child(div().min_w(px(0.)).truncate().child("在手势页查看此场景"))
+                        .on_click(move |_, window, cx| {
+                            view_jump.update(cx, |this, cx| this.jump_scene_to_gestures(scene_index, window, cx));
+                        }),
+                ));
+                menu_card = menu_card.child(self.context_menu_disabled(format!("{rules} 条手势"), cx));
+            }
+        }
+        let animated: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero() {
+            menu_card
+                .with_animation(
+                    "context-menu-enter",
+                    anim_fast(cx),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 4.0)),
+                )
+                .into_any_element()
+        } else {
+            menu_card.into_any_element()
+        };
+        let _ = window;
+        let backdrop = div()
+            .id("context-menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                this.close_context_menu(cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                this.close_context_menu(cx);
+            }))
+            .child(animated);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(backdrop)
+            .into_any_element()
+    }
+
+    fn context_menu_header(&self, text: String, cx: &App) -> Div {
+        div()
+            .px_3()
+            .py(px(5.))
+            .text_size(px(11.))
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(text)
+    }
+
+    fn context_menu_disabled(&self, text: String, cx: &App) -> Div {
+        div()
+            .px_3()
+            .py(px(5.))
+            .text_size(px(11.5))
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(text)
+    }
 
     // ── 按键 / 触发方式录入 ────────────────────────────────────
 
@@ -2927,6 +3517,7 @@ impl AppShell {
         let index = self.draft.add_scene();
         self.scene_selected = index;
         self.scene_match_selected = 0;
+        self.flash_scene_row(index);
         self.note_draft_changed();
         self.sync_scene_inputs(window, cx);
         self.set_status("已新建场景：先填写一条匹配的进程名、路径或窗口标题", StatusKind::Info);
@@ -3130,6 +3721,7 @@ impl AppShell {
         }
         self.record_new_rule = false;
         self.draft.select(Some(target));
+        self.flash_rule_row(target);
         self.mark_rule_dirty(target);
         self.note_draft_changed();
         self.record_last = None;
@@ -3163,6 +3755,9 @@ impl AppShell {
     // ── 关窗保护与键盘 ──────────────────────────────────────────
 
     fn close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.onboarding_open {
+            self.finish_onboarding(settings::onboarding::Outcome::Skipped, cx);
+        }
         if self.key_capture.is_some() {
             self.clear_key_capture();
         }
@@ -3202,6 +3797,9 @@ impl AppShell {
     /// 引擎要求退出/重启时调用：没有未保存草稿直接允许退出；有草稿则显示窗口并弹出保存/放弃/取消，
     /// 同时通知引擎“退出被暂缓”，用户取消时由 cancel_close 通知引擎继续运行。
     pub fn request_engine_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.onboarding_open {
+            self.finish_onboarding(settings::onboarding::Outcome::Skipped, cx);
+        }
         if self.key_capture.is_some() {
             self.clear_key_capture();
         }
@@ -3433,6 +4031,20 @@ impl AppShell {
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.onboarding_open {
+            if key.eq_ignore_ascii_case("escape") {
+                self.skip_onboarding(window, cx);
+            } else if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("right") {
+                self.onboarding_next(window, cx);
+            } else if key.eq_ignore_ascii_case("left") {
+                self.onboarding_prev(cx);
+            }
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") && self.context_menu.is_some() {
+            self.close_context_menu(cx);
+            return;
+        }
         if let Some(target) = self.key_capture.as_ref().map(|capture| capture.target) {
             if key.eq_ignore_ascii_case("escape") {
                 self.clear_key_capture();
@@ -3478,34 +4090,31 @@ impl AppShell {
             let confirm = key.eq_ignore_ascii_case("enter");
             if escape {
                 if self.confirm_recover_default {
-                    self.confirm_recover_default = false;
-                    self.set_status("已取消：损坏的配置文件保持原样", StatusKind::Info);
+                    self.start_modal_close(ModalKind::Recover, ModalAction::RecoverCancel, window, cx);
                 } else if self.confirm_restore {
-                    self.confirm_restore = false;
-                    self.set_status("已取消恢复默认", StatusKind::Info);
+                    self.start_modal_close(ModalKind::Restore, ModalAction::RestoreCancel, window, cx);
                 } else if self.confirm_screen_restore {
-                    self.confirm_screen_restore = false;
-                    self.set_status("已取消恢复默认", StatusKind::Info);
+                    self.start_modal_close(ModalKind::ScreenRestore, ModalAction::ScreenCancel, window, cx);
                 } else if self.confirm_scene_delete {
-                    self.cancel_scene_delete(cx);
+                    self.start_modal_close(ModalKind::SceneDelete, ModalAction::SceneDeleteCancel, window, cx);
                 } else if self.confirm_overwrite_external {
-                    self.cancel_overwrite_action(cx);
+                    self.start_modal_close(ModalKind::Overwrite, ModalAction::OverwriteCancel, window, cx);
                 } else if self.pending_close {
-                    self.cancel_close(cx);
+                    self.start_modal_close(ModalKind::Close, ModalAction::CloseCancel, window, cx);
                 }
             } else if confirm {
                 if self.confirm_recover_default {
-                    self.recover_defaults_action(window, cx);
+                    self.start_modal_close(ModalKind::Recover, ModalAction::RecoverConfirm, window, cx);
                 } else if self.confirm_restore {
-                    self.restore_default_action(window, cx);
+                    self.start_modal_close(ModalKind::Restore, ModalAction::RestoreConfirm, window, cx);
                 } else if self.confirm_screen_restore {
-                    self.restore_screen_defaults_action(window, cx);
+                    self.start_modal_close(ModalKind::ScreenRestore, ModalAction::ScreenConfirm, window, cx);
                 } else if self.confirm_scene_delete {
-                    self.confirm_scene_delete_action(window, cx);
+                    self.start_modal_close(ModalKind::SceneDelete, ModalAction::SceneDeleteConfirm, window, cx);
                 } else if self.confirm_overwrite_external {
-                    self.confirm_overwrite_action(window, cx);
+                    self.start_modal_close(ModalKind::Overwrite, ModalAction::OverwriteConfirm, window, cx);
                 } else if self.pending_close {
-                    self.save_and_close(window, cx);
+                    self.start_modal_close(ModalKind::Close, ModalAction::CloseSave, window, cx);
                 }
             }
             cx.notify();
@@ -4518,6 +5127,7 @@ impl AppShell {
             return;
         }
         self.open_select = None;
+        self.context_menu = None;
         self.clear_key_capture();
         if self.page == Page::Test && page != Page::Test && self.test_session.is_some() {
             self.cancel_test_session(cx);
@@ -5898,6 +6508,7 @@ impl AppShell {
         let theme = cx.theme();
         let dark = theme.is_dark();
         let open = self.open_select == Some(menu);
+        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
         let view_toggle = view.clone();
         let trigger = div()
             .id(format!("{id_prefix}-trigger"))
@@ -5925,7 +6536,26 @@ impl AppShell {
                     .text_color(theme.foreground)
                     .child(label(current)),
             )
-            .child(icon(ICON_CHEVRON, 14., theme.muted_foreground))
+            .child({
+                let chevron = icon(ICON_CHEVRON, 14., theme.muted_foreground);
+                if anim {
+                    let start = if open { 0.0 } else { std::f32::consts::PI };
+                    let end = if open { std::f32::consts::PI } else { 0.0 };
+                    chevron
+                        .with_animation(format!("{id_prefix}-chevron-{}", open as u8), anim_fast(cx), move |el, delta| {
+                            el.with_transformation(Transformation::rotate(radians(start + (end - start) * delta)))
+                        })
+                        .into_any_element()
+                } else {
+                    chevron
+                        .with_transformation(Transformation::rotate(radians(if open {
+                            std::f32::consts::PI
+                        } else {
+                            0.0
+                        })))
+                        .into_any_element()
+                }
+            })
             .child(self.probe_overlay(format!("{id_prefix}-trigger")))
             .on_click(move |_, _window, cx| {
                 view_toggle.update(cx, |this, cx| {
@@ -5983,6 +6613,14 @@ impl AppShell {
                         }),
                 );
             }
+            let list: gpui::AnyElement = if anim && open {
+                list.with_animation(format!("{id_prefix}-menu-open"), anim_fast(cx), |el, delta| {
+                    el.opacity(0.25 + 0.75 * delta).relative().top(px((1.0 - delta) * 4.0))
+                })
+                .into_any_element()
+            } else {
+                list.into_any_element()
+            };
             wrapper = wrapper.child(list);
         }
         wrapper
@@ -6629,6 +7267,7 @@ impl AppShell {
                                     };
                                     let aria = format!("{display_name}；{combo_label}；{scope}；{action}");
                                     let hover_bg = crate::theme::hover(dark);
+                                    let view_context = view.clone();
                                     let mut row_el = div()
                                         .id(format!("gesture-row-{raw}"))
                                         .role(Role::ListItem)
@@ -6645,6 +7284,7 @@ impl AppShell {
                                         .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
                                         .border_b_1()
                                         .border_color(theme.border.opacity(0.55))
+                                        .active(move |style| style.bg(theme.list_active))
                                         .on_hover(move |inside, _window, cx| {
                                             let inside = *inside;
                                             view_hover.update(cx, |this, cx| {
@@ -6657,6 +7297,12 @@ impl AppShell {
                                                 }
                                             });
                                         })
+                                        .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
+                                            let x = event.position.x.as_f32();
+                                            let y = event.position.y.as_f32();
+                                            view_context.update(cx, |this, cx| this.open_gesture_context_menu(raw, x, y, cx));
+                                        })
+                                        .child(this.probe_overlay(format!("gesture-row-{raw}")))
                                         .on_click(move |event, window, cx| {
                                             if event.click_count() >= 2 {
                                                 view_name.update(cx, |this, cx| this.begin_inline_rename(raw, window, cx));
@@ -7009,7 +7655,20 @@ impl AppShell {
                                                         }),
                                                 ),
                                         );
-                                    if let Some(version) = group_ver {
+                                    let flash_seq = this.row_flash.filter(|(flash_raw, _)| *flash_raw == raw).map(|(_, seq)| seq);
+                                    if let Some(seq) = flash_seq {
+                                        if anim {
+                                            Some(
+                                                row_el
+                                                    .with_animation(format!("row-flash-{raw}-{seq}"), anim_normal(cx), |el, delta| {
+                                                        el.opacity(0.45 + 0.55 * delta).relative().left(px((1.0 - delta) * 8.0))
+                                                    })
+                                                    .into_any_element(),
+                                            )
+                                        } else {
+                                            Some(row_el.into_any_element())
+                                        }
+                                    } else if let Some(version) = group_ver {
                                         if anim {
                                             Some(
                                                 row_el
@@ -7648,16 +8307,27 @@ impl AppShell {
                                 }),
                         );
                     }
-                    scene_group = scene_group.child(
-                        div()
-                            .w_full()
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(crate::theme::border_strong(dark))
-                            .bg(theme.muted)
-                            .p(px(6.))
-                            .child(options),
-                    );
+                    let panel = div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(crate::theme::border_strong(dark))
+                        .bg(theme.muted)
+                        .p(px(6.))
+                        .child(options);
+                    let panel: gpui::AnyElement = if self.animations_enabled
+                        && !self.self_test
+                        && !theme.motion.duration_fast.is_zero()
+                    {
+                        panel
+                            .with_animation("detail-scene-menu-open", anim_fast(cx), |el, delta| {
+                                el.opacity(0.3 + 0.7 * delta).relative().top(px((1.0 - delta) * 4.0))
+                            })
+                            .into_any_element()
+                    } else {
+                        panel.into_any_element()
+                    };
+                    scene_group = scene_group.child(panel);
                 }
                 scope_section = scope_section.child(scene_group).child(self.hint_line("在左侧「场景」里编辑匹配规则。", cx));
             }
@@ -7897,6 +8567,7 @@ impl AppShell {
         let selected = self.scene_selected.min(scene_count - 1);
         let mut scene_list = div()
             .id("scene-list")
+            .track_scroll(&self.scene_list_scroll)
             .size_full()
             .overflow_x_hidden()
             .overflow_y_scrollbar()
@@ -7923,43 +8594,61 @@ impl AppShell {
             );
             let is_selected = index == selected;
             let ink = scene_color(&scene.id, cx);
-            scene_list = scene_list.child(
-                div()
-                    .id(format!("scene-select-{index}"))
-                    .role(Role::Button)
-                    .aria_label(aria)
-                    .relative()
-                    .w_full()
-                    .min_h(px(36.))
-                    .px_3()
-                    .py(px(7.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .bg(if is_selected { theme.list_active } else { gpui::transparent_black() })
-                    .hover(move |style| style.bg(if is_selected { theme.list_active } else { hover_bg }))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_none().size(px(7.)).rounded_full().bg(if scene.enabled { ink } else { theme.muted_foreground }))
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .when(is_selected, |text| text.font_semibold())
-                            .text_color(if scene.enabled { theme.foreground } else { theme.muted_foreground })
-                            .child(if name.trim().is_empty() { scene.id.clone() } else { name }),
-                    )
-                    .when(!scene.enabled, |this| {
-                        this.child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child("停用"))
+            let view_context = view.clone();
+            let row = div()
+                .id(format!("scene-select-{index}"))
+                .role(Role::Button)
+                .aria_label(aria)
+                .relative()
+                .w_full()
+                .min_h(px(36.))
+                .px_3()
+                .py(px(7.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .bg(if is_selected { theme.list_active } else { gpui::transparent_black() })
+                .hover(move |style| style.bg(if is_selected { theme.list_active } else { hover_bg }))
+                .active(move |style| style.bg(theme.list_active))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().size(px(7.)).rounded_full().bg(if scene.enabled { ink } else { theme.muted_foreground }))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .when(is_selected, |text| text.font_semibold())
+                        .text_color(if scene.enabled { theme.foreground } else { theme.muted_foreground })
+                        .child(if name.trim().is_empty() { scene.id.clone() } else { name }),
+                )
+                .when(!scene.enabled, |this| {
+                    this.child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child("停用"))
+                })
+                .child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child(meta))
+                .child(self.probe_overlay(format!("scene-select-{index}")))
+                .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
+                    let x = event.position.x.as_f32();
+                    let y = event.position.y.as_f32();
+                    view_context.update(cx, |this, cx| this.open_scene_context_menu(index, x, y, cx));
+                })
+                .on_click(move |_, window, cx| {
+                    view_select.update(cx, |this, cx| this.select_scene(index, window, cx));
+                });
+            let row: gpui::AnyElement = if let Some((flash_index, seq)) = self.scene_flash {
+                if flash_index == index && anim {
+                    row.with_animation(format!("scene-flash-{index}-{seq}"), anim_normal(cx), |el, delta| {
+                        el.opacity(0.4 + 0.6 * delta).relative().left(px((1.0 - delta) * 8.0))
                     })
-                    .child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child(meta))
-                    .child(self.probe_overlay(format!("scene-select-{index}")))
-                    .on_click(move |_, window, cx| {
-                        view_select.update(cx, |this, cx| this.select_scene(index, window, cx));
-                    }),
-            );
+                    .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            } else {
+                row.into_any_element()
+            };
+            scene_list = scene_list.child(row);
         }
         left = left.child(
             div()
@@ -8809,6 +9498,22 @@ impl AppShell {
                 None,
                 cx,
             ));
+        let view_onboarding = view.clone();
+        general_card = general_card.child(self.setting_row(
+            "新手引导",
+            div().flex().items_center().child(self.probed(
+                "opt-onboarding",
+                Button::new("opt-onboarding")
+                    .small()
+                    .label("重新查看引导")
+                    .on_click(move |_, _window, cx| {
+                        view_onboarding.update(cx, |this, cx| this.start_onboarding(cx));
+                    }),
+            )),
+            None,
+            None,
+            cx,
+        ));
 
         for field in [TextField::PauseHotkey, TextField::DisabledApps] {
             let input = self.option_input(field).clone();
@@ -9117,9 +9822,10 @@ impl AppShell {
             .child(div().flex_1().min_w(px(0.)).child(control))
     }
 
-    fn quick_start_page(&self, cx: &App) -> impl IntoElement {
+    fn quick_start_page(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
+        let view_onboarding = view.clone();
         let steps = [
             ("画一笔", "按住起手键（默认右键）划出方向，松开执行。"),
             ("托盘与设置", "左键双击托盘打开设置；关闭设置窗口只隐藏。"),
@@ -9164,10 +9870,27 @@ impl AppShell {
                     ),
             );
         }
+        let header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(div().text_size(px(13.5)).font_semibold().text_color(theme.foreground).child("6 步上手"))
+            .child(self.probed(
+                "quickstart-onboarding",
+                Button::new("quickstart-onboarding")
+                    .small()
+                    .primary()
+                    .label("打开新手引导")
+                    .on_click(move |_, _window, cx| {
+                        view_onboarding.update(cx, |this, cx| this.start_onboarding(cx));
+                    }),
+            ));
         div().flex_1().min_h(px(0.)).flex().flex_col().child(
             div().id("quickstart-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(
                 div().pb_4().child(
-                    self.page_card(cx).child(rows),
+                    self.page_card(cx).child(header).child(rows),
                 ),
             ),
         )
@@ -9340,6 +10063,558 @@ impl AppShell {
             .flex_col()
             .child(div().id("test-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
             .child(self.probe_overlay("test-viewport"))
+    }
+
+    // ── 渲染：新手引导向导 ──────────────────────────────────────
+
+    fn onboarding_dialog(&self, view: &Entity<Self>, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let step = self.onboarding_step.min(ONBOARDING_STEPS - 1);
+        let (title, body) = onboarding_meta(step);
+        let last = step + 1 >= ONBOARDING_STEPS;
+        let view_prev = view.clone();
+        let view_next = view.clone();
+        let view_skip = view.clone();
+
+        let prev = self.onboarding_prev_step.min(ONBOARDING_STEPS - 1);
+        let start_f = (prev + 1) as f32 / ONBOARDING_STEPS as f32;
+        let end_f = (step + 1) as f32 / ONBOARDING_STEPS as f32;
+        let animate_progress = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
+        let fill_base = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .h_full()
+            .rounded_full()
+            .bg(theme.primary)
+            .w(px(120.0 * if animate_progress { start_f } else { end_f }));
+        let fill: gpui::AnyElement = if animate_progress && (start_f - end_f).abs() > 0.001 {
+            fill_base
+                .with_animation(format!("onboarding-progress-{prev}-{step}"), anim_normal(cx), move |el, delta| {
+                    el.w(px(120.0 * (start_f + (end_f - start_f) * delta)))
+                })
+                .into_any_element()
+        } else {
+            fill_base.into_any_element()
+        };
+        let progress = div()
+            .relative()
+            .w(px(120.))
+            .h(px(3.))
+            .rounded_full()
+            .bg(crate::theme::border_strong(dark).opacity(0.5))
+            .overflow_hidden()
+            .child(fill);
+
+        let direction = if step >= self.onboarding_prev_step { 1.0f32 } else { -1.0f32 };
+        let step_body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.onboarding_visual(step, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(18.)).font_semibold().text_color(theme.foreground).child(title))
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .text_color(theme.secondary_foreground)
+                            .child(body),
+                    ),
+            );
+        let step_el: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+            step_body
+                .with_animation(
+                    format!("onboarding-step-{step}-{}", (direction * 10.0) as i32),
+                    anim_normal(cx),
+                    move |el, delta| {
+                        el.opacity(0.15 + 0.85 * delta)
+                            .relative()
+                            .left(px(direction * (1.0 - delta) * 14.0))
+                    },
+                )
+                .into_any_element()
+        } else {
+            step_body.into_any_element()
+        };
+
+        let card = div()
+            .w(px(640.))
+            .max_w(px(680.))
+            .p(px(24.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(crate::theme::border_strong(dark))
+            .bg(crate::theme::surface_alt(dark))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(brand_logo(self.brand_logo_small.as_ref(), theme.primary, 20.))
+                    .child(div().text_size(px(14.)).font_semibold().text_color(theme.foreground).child("快速上手 strokeflow"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} / {ONBOARDING_STEPS}", step + 1)),
+                    )
+                    .child(progress),
+            )
+            .child(div().w_full().min_h(px(250.)).child(step_el))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.probed(
+                        "onboarding-skip",
+                        Button::new("onboarding-skip")
+                            .small()
+                            .ghost()
+                            .label("跳过引导")
+                            .on_click(move |_, window, cx| {
+                                view_skip.update(cx, |this, cx| this.skip_onboarding(window, cx));
+                            }),
+                    ))
+                    .child(div().flex_1())
+                    .child(self.probed(
+                        "onboarding-prev",
+                        Button::new("onboarding-prev")
+                            .small()
+                            .ghost()
+                            .label("上一步")
+                            .disabled(step == 0)
+                            .on_click(move |_, _window, cx| {
+                                view_prev.update(cx, |this, cx| this.onboarding_prev(cx));
+                            }),
+                    ))
+                    .child(self.probed(
+                        "onboarding-next",
+                        Button::new("onboarding-next")
+                            .small()
+                            .primary()
+                            .label(if last { "完成" } else { "下一步" })
+                            .on_click(move |_, window, cx| {
+                                view_next.update(cx, |this, cx| this.onboarding_next(window, cx));
+                            }),
+                    )),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(crate::theme::scrim(dark))
+            .child(self.probed("onboarding-dialog", card))
+    }
+
+    fn onboarding_chip(&self, label: &str, height: f32, accent: bool, cx: &App) -> Div {
+        let theme = cx.theme();
+        div()
+            .h(px(height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if accent { theme.primary.opacity(0.45) } else { theme.border.opacity(0.85) })
+            .bg(crate::theme::surface_alt(theme.is_dark()))
+            .text_size(px(10.))
+            .text_color(if accent { theme.accent_foreground } else { theme.secondary_foreground })
+            .child(label.to_string())
+    }
+
+    fn onboarding_visual(&self, step: usize, cx: &App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let primary_ink: Hsla = if dark { rgb(0x0B1018).into() } else { rgb(0xFFFFFF).into() };
+        let frame = |child: gpui::AnyElement| {
+            div()
+                .w_full()
+                .h(px(150.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.border.opacity(0.7))
+                .bg(crate::theme::inset(dark))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(child)
+                .into_any_element()
+        };
+        match step {
+            0 => {
+                let pill = |label: &str, color: Hsla| {
+                    div()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(color.opacity(0.16))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .text_color(color)
+                        .child(label.to_string())
+                };
+                let stroke = [Direction::E, Direction::S, Direction::E, Direction::N];
+                let traj = trajectory_view(&stroke, 170., 72., theme.primary)
+                    .map(|svg| svg.into_any_element())
+                    .unwrap_or_else(|| div().into_any_element());
+                frame(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(pill("按住右键", trigger_color(TriggerKey::Right, cx)))
+                        .child(div().text_size(px(16.)).text_color(theme.muted_foreground).child("→"))
+                        .child(traj)
+                        .child(div().text_size(px(16.)).text_color(theme.muted_foreground).child("→"))
+                        .child(pill("松开执行", theme.primary))
+                        .into_any_element(),
+                )
+            }
+            1 => {
+                let examples: [(&[Direction], &str, &str); 3] = [
+                    (&[Direction::N], "复制", "ctrl+c"),
+                    (&[Direction::S], "粘贴", "ctrl+v"),
+                    (&[Direction::S, Direction::E], "关闭", "ctrl+w"),
+                ];
+                let mut row = div().w_full().px_5().flex().items_stretch().gap_3();
+                for (stroke, name, action) in examples {
+                    let traj = trajectory_view(stroke, 64., 30., theme.primary)
+                        .map(|svg| svg.into_any_element())
+                        .unwrap_or_else(|| div().into_any_element());
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(theme.border.opacity(0.8))
+                            .bg(crate::theme::surface_alt(dark))
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(traj)
+                            .child(div().text_size(px(12.5)).font_semibold().text_color(theme.foreground).child(name))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_family("Consolas")
+                                    .text_color(theme.muted_foreground)
+                                    .child(action),
+                            ),
+                    );
+                }
+                frame(row.into_any_element())
+            }
+            2 => {
+                let mock = div()
+                    .w(px(340.))
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.4))
+                    .bg(crate::theme::surface_alt(dark))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(theme.warning))
+                            .child(div().text_size(px(12.)).font_semibold().text_color(theme.foreground).child("正在录制手势")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                trajectory_view(&[Direction::S, Direction::E, Direction::N], 128., 54., theme.primary)
+                                    .map(|svg| svg.into_any_element())
+                                    .unwrap_or_else(|| div().into_any_element()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_semibold()
+                                    .text_color(theme.primary)
+                                    .child(direction_glyphs(&[Direction::S, Direction::E, Direction::N])),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(theme.primary)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .font_semibold()
+                                    .text_color(primary_ink)
+                                    .child("保存录制"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .text_color(theme.secondary_foreground)
+                                    .child("取消"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("松开预览 · 最后一笔为准"),
+                            ),
+                    );
+                frame(mock.into_any_element())
+            }
+            3 => {
+                let mock = div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .bg(theme.primary.opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(theme.accent_foreground)
+                            .child("手势"),
+                    )
+                    .child(div().text_size(px(16.)).text_color(theme.muted_foreground).child("→"))
+                    .child(
+                        div()
+                            .w(px(250.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme.border.opacity(0.85))
+                            .bg(crate::theme::surface_alt(dark))
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(7.)).rounded_full().bg(scene_color("browser", cx)))
+                                    .child(div().text_size(px(12.5)).font_semibold().text_color(theme.foreground).child("场景 · 浏览器"))
+                                    .child(div().flex_1())
+                                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("3 条手势")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .h(px(22.))
+                                            .px(px(7.))
+                                            .rounded(px(5.))
+                                            .bg(crate::theme::inset(dark))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.secondary_foreground)
+                                            .child("msedge.exe"),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(22.))
+                                            .px(px(7.))
+                                            .rounded(px(5.))
+                                            .bg(crate::theme::inset(dark))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.secondary_foreground)
+                                            .child("chrome.exe"),
+                                    ),
+                            ),
+                    );
+                frame(mock.into_any_element())
+            }
+            4 => {
+                let grid = div()
+                    .w(px(304.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(div().w(px(62.)).child(self.onboarding_chip("左上角", 24., true, cx)))
+                            .child(div().flex_1().child(self.onboarding_chip("上边", 24., false, cx)))
+                            .child(div().w(px(62.)).child(self.onboarding_chip("右上角", 24., true, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(div().w(px(62.)).child(self.onboarding_chip("左边", 54., false, cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(54.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(crate::theme::border_strong(dark))
+                                    .bg(crate::theme::surface_alt(dark))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("屏幕"),
+                            )
+                            .child(div().w(px(62.)).child(self.onboarding_chip("右边", 54., false, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(div().w(px(62.)).child(self.onboarding_chip("左下角", 24., true, cx)))
+                            .child(div().flex_1().child(self.onboarding_chip("下边", 24., false, cx)))
+                            .child(div().w(px(62.)).child(self.onboarding_chip("右下角", 24., true, cx))),
+                    );
+                frame(grid.into_any_element())
+            }
+            5 => {
+                let item = |label: &str, hotkey: Option<&str>| {
+                    div()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(px(10.5))
+                        .text_color(theme.foreground)
+                        .child(label.to_string())
+                        .when(hotkey.is_some(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family("Consolas")
+                                    .text_color(theme.muted_foreground)
+                                    .child(hotkey.unwrap_or("").to_string()),
+                            )
+                        })
+                };
+                let menu = div()
+                    .w(px(220.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(theme.border.opacity(0.85))
+                    .bg(crate::theme::surface_alt(dark))
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .child(item("暂停", Some("Ctrl-Shift-Alt + W")))
+                    .child(item("设置", None))
+                    .child(item("快速入门", None))
+                    .child(item("退出", None));
+                let mock = div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(brand_logo(self.brand_logo_small.as_ref(), theme.primary, 34.))
+                            .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("左键双击打开设置")),
+                    )
+                    .child(menu);
+                frame(mock.into_any_element())
+            }
+            _ => {
+                let rows: [(&str, &str); 3] = [
+                    ("草稿", "底栏「保存」才写入配置，「放弃修改」可还原"),
+                    ("录入", "快捷键录入临时接管键盘；Ctrl+Alt+Del 无法拦截"),
+                    ("配置", "%APPDATA%\\strokeflow\\config.toml，保存前备份 .bak"),
+                ];
+                let mut list = div().w_full().px_6().flex().flex_col().gap_2();
+                for (label, text) in rows {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(42.))
+                                    .h(px(22.))
+                                    .rounded(px(5.))
+                                    .bg(theme.primary.opacity(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_semibold()
+                                    .text_color(theme.accent_foreground)
+                                    .child(label),
+                            )
+                            .child(div().min_w(px(0.)).truncate().text_size(px(11.5)).text_color(theme.secondary_foreground).child(text)),
+                    );
+                }
+                frame(list.into_any_element())
+            }
+        }
     }
 
     // ── 渲染：录制页 ────────────────────────────────────────────
@@ -9801,7 +11076,9 @@ impl AppShell {
                                     .danger()
                                     .label("确认删除")
                                     .on_click(move |_, window, cx| {
-                                        view_confirm.update(cx, |this, cx| this.confirm_scene_delete_action(window, cx));
+                                        view_confirm.update(cx, |this, cx| {
+                                            this.start_modal_close(ModalKind::SceneDelete, ModalAction::SceneDeleteConfirm, window, cx)
+                                        });
                                     }),
                             ))
                             .child(self.probed(
@@ -9810,8 +11087,10 @@ impl AppShell {
                                     .small()
                                     .ghost()
                                     .label("取消")
-                                    .on_click(move |_, _window, cx| {
-                                        view_cancel.update(cx, |this, cx| this.cancel_scene_delete(cx));
+                                    .on_click(move |_, window, cx| {
+                                        view_cancel.update(cx, |this, cx| {
+                                            this.start_modal_close(ModalKind::SceneDelete, ModalAction::SceneDeleteCancel, window, cx)
+                                        });
                                     }),
                             )),
                     ),
@@ -9854,15 +11133,15 @@ impl AppShell {
                             .gap_2()
                             .child(Button::new("restore-confirm").small().primary().label("确认恢复").on_click(
                                 move |_, window, cx| {
-                                    view_confirm.update(cx, |this, cx| this.restore_default_action(window, cx));
+                                    view_confirm.update(cx, |this, cx| {
+                                        this.start_modal_close(ModalKind::Restore, ModalAction::RestoreConfirm, window, cx)
+                                    });
                                 },
                             ))
                             .child(Button::new("restore-cancel").small().ghost().label("取消").on_click(
-                                move |_, _window, cx| {
+                                move |_, window, cx| {
                                     view_cancel.update(cx, |this, cx| {
-                                        this.confirm_restore = false;
-                                        this.set_status("已取消恢复默认", StatusKind::Info);
-                                        cx.notify();
+                                        this.start_modal_close(ModalKind::Restore, ModalAction::RestoreCancel, window, cx)
                                     });
                                 },
                             )),
@@ -9905,13 +11184,13 @@ impl AppShell {
                             .items_center()
                             .gap_2()
                             .child(Button::new("recover-default-confirm").small().primary().label("确认覆盖").on_click(move |_, window, cx| {
-                                view_confirm.update(cx, |this, cx| this.recover_defaults_action(window, cx));
+                                view_confirm.update(cx, |this, cx| {
+                                    this.start_modal_close(ModalKind::Recover, ModalAction::RecoverConfirm, window, cx)
+                                });
                             }))
-                            .child(Button::new("recover-default-cancel").small().ghost().label("取消").on_click(move |_, _window, cx| {
+                            .child(Button::new("recover-default-cancel").small().ghost().label("取消").on_click(move |_, window, cx| {
                                 view_cancel.update(cx, |this, cx| {
-                                    this.confirm_recover_default = false;
-                                    this.set_status("已取消：损坏的配置文件保持原样", StatusKind::Info);
-                                    cx.notify();
+                                    this.start_modal_close(ModalKind::Recover, ModalAction::RecoverCancel, window, cx)
                                 });
                             })),
                     )
@@ -9955,15 +11234,15 @@ impl AppShell {
                             .gap_2()
                             .child(Button::new("screen-restore-confirm").small().primary().label("确认恢复").on_click(
                                 move |_, window, cx| {
-                                    view_confirm.update(cx, |this, cx| this.restore_screen_defaults_action(window, cx));
+                                    view_confirm.update(cx, |this, cx| {
+                                        this.start_modal_close(ModalKind::ScreenRestore, ModalAction::ScreenConfirm, window, cx)
+                                    });
                                 },
                             ))
                             .child(Button::new("screen-restore-cancel").small().ghost().label("取消").on_click(
-                                move |_, _window, cx| {
+                                move |_, window, cx| {
                                     view_cancel.update(cx, |this, cx| {
-                                        this.confirm_screen_restore = false;
-                                        this.set_status("已取消恢复默认", StatusKind::Info);
-                                        cx.notify();
+                                        this.start_modal_close(ModalKind::ScreenRestore, ModalAction::ScreenCancel, window, cx)
                                     });
                                 },
                             )),
@@ -10012,13 +11291,19 @@ impl AppShell {
                             .items_center()
                             .gap_2()
                             .child(Button::new("close-save").small().primary().label(format!("保存并{}", followup.verb())).on_click(move |_, window, cx| {
-                                view_save.update(cx, |this, cx| this.save_and_close(window, cx));
+                                view_save.update(cx, |this, cx| {
+                                    this.start_modal_close(ModalKind::Close, ModalAction::CloseSave, window, cx)
+                                });
                             }))
                             .child(Button::new("close-discard").small().label(format!("放弃并{}", followup.verb())).on_click(move |_, window, cx| {
-                                view_discard.update(cx, |this, cx| this.discard_and_close(window, cx));
+                                view_discard.update(cx, |this, cx| {
+                                    this.start_modal_close(ModalKind::Close, ModalAction::CloseDiscard, window, cx)
+                                });
                             }))
-                            .child(Button::new("close-cancel").small().ghost().label("取消").on_click(move |_, _window, cx| {
-                                view_cancel.update(cx, |this, cx| this.cancel_close(cx));
+                            .child(Button::new("close-cancel").small().ghost().label("取消").on_click(move |_, window, cx| {
+                                view_cancel.update(cx, |this, cx| {
+                                    this.start_modal_close(ModalKind::Close, ModalAction::CloseCancel, window, cx)
+                                });
                             })),
                     )
                     .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("键盘：Enter 保存并继续，Esc 取消")),
@@ -10060,10 +11345,14 @@ impl AppShell {
                             .items_center()
                             .gap_2()
                             .child(Button::new("overwrite-confirm").small().primary().label("覆盖保存").on_click(move |_, window, cx| {
-                                view_confirm.update(cx, |this, cx| this.confirm_overwrite_action(window, cx));
+                                view_confirm.update(cx, |this, cx| {
+                                    this.start_modal_close(ModalKind::Overwrite, ModalAction::OverwriteConfirm, window, cx)
+                                });
                             }))
-                            .child(Button::new("overwrite-cancel").small().ghost().label("取消").on_click(move |_, _window, cx| {
-                                view_cancel.update(cx, |this, cx| this.cancel_overwrite_action(cx));
+                            .child(Button::new("overwrite-cancel").small().ghost().label("取消").on_click(move |_, window, cx| {
+                                view_cancel.update(cx, |this, cx| {
+                                    this.start_modal_close(ModalKind::Overwrite, ModalAction::OverwriteCancel, window, cx)
+                                });
                             })),
                     )
                     .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("键盘：Enter 覆盖保存，Esc 取消")),
@@ -10300,12 +11589,22 @@ impl AppShell {
         cx.notify();
     }
 
-    fn dialog_layer(&self, dialog: Div, id: &'static str, cx: &App) -> gpui::AnyElement {
+    fn dialog_layer(&self, dialog: Div, id: &'static str, closing: bool, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme();
         if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
-            dialog
-                .with_animation(id, anim_normal(cx), |el, delta| el.opacity(0.25 + 0.75 * delta))
-                .into_any_element()
+            if closing && !theme.motion.duration_fast.is_zero() {
+                dialog
+                    .with_animation(format!("{id}-out"), anim_fast(cx), |el, delta| {
+                        el.opacity(1.0 - 0.85 * delta).relative().top(px(delta * 6.0))
+                    })
+                    .into_any_element()
+            } else {
+                dialog
+                    .with_animation(id, anim_normal(cx), |el, delta| {
+                        el.opacity(0.2 + 0.8 * delta).relative().top(px((1.0 - delta) * 8.0))
+                    })
+                    .into_any_element()
+            }
         } else {
             dialog.into_any_element()
         }
@@ -10404,7 +11703,7 @@ impl AppShell {
             if !duration.is_zero() {
                 return bar
                     .with_animation(("status", self.status_revision), anim_normal(cx), |el, delta| {
-                        el.opacity(0.5 + 0.5 * delta)
+                        el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 3.0))
                     })
                     .into_any_element();
             }
@@ -11216,6 +12515,7 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_width = window.viewport_size().width.as_f32();
+        self.window_height = window.viewport_size().height.as_f32();
         let keyboard_focus_on_list = self.focus_handle.is_focused(window) && window.last_input_was_keyboard();
         if self.first_frame_ms.is_none() {
             let elapsed = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -11265,14 +12565,32 @@ impl Render for AppShell {
             Page::ScreenEdges => self.screen_edges_page(&view, cx).into_any_element(),
             Page::Options => self.options_page(&view, cx).into_any_element(),
             Page::About => self.about_page(&view, cx).into_any_element(),
-            Page::QuickStart => self.quick_start_page(cx).into_any_element(),
+            Page::QuickStart => self.quick_start_page(&view, cx).into_any_element(),
             Page::Test => self.test_page(&view, cx).into_any_element(),
             Page::Transfer => self.transfer_page(&view, cx).into_any_element(),
             Page::Scenes => self.scenes_page(&view, cx).into_any_element(),
         };
-        // 动效：换页 180ms 淡入 + 6px 上移，ease-out-quint；自检与减少动态效果时跳过
-        // 页面切换不再套动画包装层：UniformList（手势列表）在动画层里会不绘制行，
-        // 保留其它局部动效（侧栏、筛选、场景面板、录制预览、状态条）。
+        // 动效：换页 180ms 淡入 + 6px 上移，ease-out-quint；手势页含 UniformList，不套动画层（会不绘制行），
+        // 其余页面统一走页级转场，页头标题单独做轻量入场。
+        let content: gpui::AnyElement = if self.page != Page::Gestures
+            && self.animations_enabled
+            && !self.self_test
+            && !theme.motion.duration_normal.is_zero()
+        {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .child(content)
+                .with_animation(format!("page-enter-{}", self.page.index()), anim_normal(cx), |el, delta| {
+                    el.opacity(0.25 + 0.75 * delta).relative().top(px((1.0 - delta) * 6.0))
+                })
+                .into_any_element()
+        } else {
+            content
+        };
         let main = div()
             .size_full()
             .flex()
@@ -11412,25 +12730,73 @@ impl Render for AppShell {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(page_column);
-        let root = if self.record_locked() {
-            root.child(self.dialog_layer(self.record_dialog(&view, cx), "dialog-record", cx))
+        let closing_kind = self.modal_closing.map(|(kind, _)| kind);
+        let root = if self.onboarding_open {
+            root.child(self.dialog_layer(
+                self.onboarding_dialog(&view, cx),
+                "dialog-onboarding",
+                closing_kind == Some(ModalKind::Onboarding),
+                cx,
+            ))
+        } else if self.record_locked() {
+            root.child(self.dialog_layer(
+                self.record_dialog(&view, cx),
+                "dialog-record",
+                closing_kind == Some(ModalKind::Record),
+                cx,
+            ))
         } else if self.confirm_recover_default {
-            root.child(self.dialog_layer(self.recover_default_dialog(&view, cx), "dialog-recover", cx))
+            root.child(self.dialog_layer(
+                self.recover_default_dialog(&view, cx),
+                "dialog-recover",
+                closing_kind == Some(ModalKind::Recover),
+                cx,
+            ))
         } else if self.confirm_restore {
-            root.child(self.dialog_layer(self.restore_default_dialog(&view, cx), "dialog-restore", cx))
+            root.child(self.dialog_layer(
+                self.restore_default_dialog(&view, cx),
+                "dialog-restore",
+                closing_kind == Some(ModalKind::Restore),
+                cx,
+            ))
         } else if self.confirm_screen_restore {
-            root.child(self.dialog_layer(self.screen_restore_dialog(&view, cx), "dialog-screen-restore", cx))
+            root.child(self.dialog_layer(
+                self.screen_restore_dialog(&view, cx),
+                "dialog-screen-restore",
+                closing_kind == Some(ModalKind::ScreenRestore),
+                cx,
+            ))
         } else if self.confirm_scene_delete {
-            root.child(self.dialog_layer(self.scene_delete_dialog(&view, cx), "dialog-scene-delete", cx))
+            root.child(self.dialog_layer(
+                self.scene_delete_dialog(&view, cx),
+                "dialog-scene-delete",
+                closing_kind == Some(ModalKind::SceneDelete),
+                cx,
+            ))
         } else if self.confirm_overwrite_external {
-            root.child(self.dialog_layer(self.overwrite_external_dialog(&view, cx), "dialog-overwrite", cx))
+            root.child(self.dialog_layer(
+                self.overwrite_external_dialog(&view, cx),
+                "dialog-overwrite",
+                closing_kind == Some(ModalKind::Overwrite),
+                cx,
+            ))
         } else if self.pending_close {
-            root.child(self.dialog_layer(self.close_dialog(&view, cx), "dialog-close", cx))
+            root.child(self.dialog_layer(
+                self.close_dialog(&view, cx),
+                "dialog-close",
+                closing_kind == Some(ModalKind::Close),
+                cx,
+            ))
         } else {
             root
         };
-        if self.key_capture.is_some() {
+        let root = if self.key_capture.is_some() {
             root.child(self.capture_overlay(cx))
+        } else {
+            root
+        };
+        if let Some(menu) = self.context_menu.clone() {
+            root.child(self.context_menu_layer(&menu, &view, window, cx))
         } else {
             root
         }
@@ -11466,7 +12832,7 @@ impl AppShell {
         let theme = cx.theme();
         let dark = theme.is_dark();
         let compact = self.is_narrow();
-        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
+        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
         let mut brand = div()
             .flex()
             .items_center()
@@ -11506,34 +12872,47 @@ impl AppShell {
         if !compact {
             column = column.child(div().h(px(1.)).mx(px(10.)).mb(px(8.)).bg(theme.border.opacity(0.55)));
         }
+
+        // 选中指示条在导航项容器里滑动：同一时间只有一条指示底与竖条，避免逐个条目淡入造成跳动
+        let item_h = 34.0f32;
+        let item_gap = 2.0f32;
+        let start_top = self.previous_page.index() as f32 * (item_h + item_gap);
+        let end_top = self.page.index() as f32 * (item_h + item_gap);
+        let indicator_base = div()
+            .absolute()
+            .left_0()
+            .top(px(if anim { start_top } else { end_top }))
+            .w_full()
+            .h(px(item_h))
+            .rounded(px(7.))
+            .bg(theme.sidebar_primary)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px((item_h - 15.) / 2.))
+                    .w(px(2.))
+                    .h(px(15.))
+                    .rounded_full()
+                    .bg(theme.primary),
+            );
+        let indicator: gpui::AnyElement = if anim && (start_top - end_top).abs() > 0.01 {
+            indicator_base
+                .with_animation(
+                    format!("nav-indicator-{}-{}", self.previous_page.index(), self.page.index()),
+                    anim_normal(cx),
+                    move |el, delta| el.top(px(start_top + (end_top - start_top) * delta)),
+                )
+                .into_any_element()
+        } else {
+            indicator_base.into_any_element()
+        };
+
         let hover_bg = crate::theme::hover(dark);
+        let mut items = div().relative().w_full().flex().flex_col().gap(px(item_gap)).child(indicator);
         for page in Page::ALL {
             let active = self.page == page;
             let view = view.clone();
-            let active_bg: gpui::AnyElement = if active {
-                let bg = div().absolute().top_0().left_0().size_full().rounded(px(7.)).bg(theme.sidebar_primary);
-                if anim {
-                    bg.with_animation(format!("nav-active-{}", page.index()), anim_normal(cx), |el, delta| el.opacity(delta))
-                        .into_any_element()
-                } else {
-                    bg.into_any_element()
-                }
-            } else {
-                div().into_any_element()
-            };
-            let rail: gpui::AnyElement = if active {
-                let bar = div().w(px(2.)).h(px(15.)).rounded_full().bg(theme.primary);
-                if anim {
-                    bar.with_animation(format!("nav-rail-{}", page.index()), anim_normal(cx), |el, delta| {
-                        el.opacity(delta).h(px(15. * delta))
-                    })
-                    .into_any_element()
-                } else {
-                    bar.into_any_element()
-                }
-            } else {
-                div().w(px(2.)).into_any_element()
-            };
             let item = div()
                 .id(format!("nav-{}", page.id()))
                 .role(Role::Button)
@@ -11544,14 +12923,14 @@ impl AppShell {
                 .items_center()
                 .when(compact, |this| this.justify_center())
                 .when(!compact, |this| this.gap(px(9.)).px(px(10.)))
-                .h(px(34.))
+                .h(px(item_h))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .text_color(if active { theme.foreground } else { theme.sidebar_foreground })
                 .hover(move |style| style.bg(if active { gpui::transparent_black() } else { hover_bg }))
-                .child(active_bg)
-                .when(!compact, |this| this.child(rail))
+                .active(move |style| style.bg(if active { gpui::transparent_black() } else { theme.sidebar_primary }))
+                .when(!compact, |this| this.child(div().w(px(2.)).flex_none()))
                 .child(
                     div().relative().flex_none().w(px(17.)).flex().items_center().justify_center().child(
                         svg()
@@ -11580,20 +12959,33 @@ impl AppShell {
                         window.focus(&focus, cx);
                     });
                 });
-            column = column.child(item);
+            items = items.child(item);
         }
-        column
+        column.child(items)
     }
 
     fn header(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
+        let title = div().text_size(px(19.)).font_semibold().text_color(theme.foreground).child(self.page.label());
+        let title: gpui::AnyElement = if self.animations_enabled
+            && !self.self_test
+            && !theme.motion.duration_fast.is_zero()
+        {
+            title
+                .with_animation(format!("page-title-{}", self.page.index()), anim_fast(cx), |el, delta| {
+                    el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 3.0))
+                })
+                .into_any_element()
+        } else {
+            title.into_any_element()
+        };
         div()
             .px_5()
             .pt_5()
             .pb_3()
             .flex()
             .items_center()
-            .child(div().text_size(px(19.)).font_semibold().text_color(theme.foreground).child(self.page.label()))
+            .child(title)
     }
 }
 
@@ -11724,6 +13116,7 @@ pub fn mount(
         scope_process: scope_process.clone(),
         scope_title: scope_title.clone(),
         list_scroll: UniformListScrollHandle::new(),
+        scene_list_scroll: ScrollHandle::new(),
         inline_rename: None,
         rename_original: String::new(),
         rename_input: rename_input.clone(),
@@ -11752,6 +13145,9 @@ pub fn mount(
         confirm_restore: false,
         confirm_screen_restore: false,
         confirm_scene_delete: false,
+        onboarding_open: false,
+        onboarding_step: 0,
+        onboarding_prev_step: 0,
         load_error,
         recovery_backup,
         confirm_recover_default: false,
@@ -11770,9 +13166,16 @@ pub fn mount(
         open_select: None,
         key_capture: None,
         key_capture_session: None,
+        context_menu: None,
+        modal_closing: None,
+        row_flash: None,
+        row_flash_seq: 0,
+        scene_flash: None,
+        scene_flash_seq: 0,
         reload_error: initial_reload_error,
         resident,
         window_width: 1200.0,
+        window_height: 780.0,
         narrow_detail: false,
         status_revision: 0,
         option_pulse_field: None,

@@ -32,6 +32,21 @@ fn scene_fixture() -> String {
     toml
 }
 
+
+fn context_fixture(extra_globals: usize) -> String {
+    let mut toml = String::from(
+        "[[scenes]]\nid = \"s2\"\nname = \"浏览器\"\nmatch = [{ process = \"s2a.exe\" }, { process = \"s2b.exe\" }]\n\n[[scenes]]\nid = \"s10\"\nname = \"空场景\"\nmatch = [{ process = \"s10.exe\" }]\n\n",
+    );
+    toml.push_str("[[gestures]]\nstroke = [\"N\"]\nname = \"全局复制\"\naction = { type = \"keys\", sequence = [\"ctrl\", \"c\"] }\n\n");
+    for index in 0..extra_globals {
+        toml.push_str(&format!(
+            "[[gestures]]\nstroke = [\"W\"]\nname = \"全局{index}\"\naction = {{ type = \"keys\", sequence = [\"ctrl\", \"c\"] }}\n\n"
+        ));
+    }
+    toml.push_str("[[gestures]]\nstroke = [\"S\"]\nscene = \"s2\"\nname = \"场景粘贴\"\naction = { type = \"keys\", sequence = [\"ctrl\", \"v\"] }\n");
+    toml
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -325,6 +340,29 @@ impl Harness {
         self.draw(1);
         self.cx.simulate_event(MouseUpEvent { position: pos, button, modifiers, click_count: 1 });
         self.draw(2);
+    }
+
+    fn right_click(&mut self, key: &str) -> Result<(), String> {
+        let bounds = self.bounds(key).ok_or_else(|| format!("缺少可右键目标 {key}"))?;
+        let pos = bounds.center();
+        self.cx.simulate_mouse_move(pos, None, Modifiers::none());
+        self.draw(1);
+        self.cx.simulate_event(MouseDownEvent {
+            position: pos,
+            button: MouseButton::Right,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        self.draw(1);
+        self.cx.simulate_event(MouseUpEvent {
+            position: pos,
+            button: MouseButton::Right,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        self.draw(2);
+        Ok(())
     }
 
     fn open_scene_manager(&mut self) {
@@ -802,7 +840,7 @@ async fn brand_icons_render_in_color_with_tail_and_cursor_cutout(cx: &mut TestAp
         }
     }
     while let Some((x, y)) = stack.pop() {
-        let mut visit = |nx: usize, ny: usize, outside: &mut Vec<bool>, stack: &mut Vec<(usize, usize)>| {
+        let visit = |nx: usize, ny: usize, outside: &mut Vec<bool>, stack: &mut Vec<(usize, usize)>| {
             let index = ny * width + nx;
             if !outside[index] && alpha_at(nx, ny) < 128 {
                 outside[index] = true;
@@ -929,4 +967,197 @@ action = { type = "keys", sequence = ["alt", "left"] }
         assert_eq!(shell.scene_name_input.read(cx).value().as_ref(), expected, "场景名输入框应同步到新选中项");
         assert!(!shell.is_dirty(), "自动重载后不应处于未保存状态");
     });
+}
+
+#[gpui::test]
+async fn context_menu_gesture_jumps_to_scene_and_handles_global_and_recording(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., context_fixture(0)).await;
+    // 草稿里制造一处未保存改动，并设置搜索词：跨页跳转必须保留
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.config.gestures[0].name = Some("改过的全局".to_string());
+            this.draft.query = "场景".to_string();
+            this.draft.refresh();
+            this.search.update(cx, |state, cx| state.set_value("场景", window, cx));
+            this.select_raw(1, window, cx);
+            this.note_draft_changed();
+            cx.notify();
+        });
+    });
+    h.draw(2);
+    h.right_click("gesture-row-1").expect("右键场景手势");
+    h.cx.update(|_, cx| {
+        assert!(matches!(h.shell.read(cx).context_menu, Some(ContextMenu::Gesture { raw: 1, .. })), "应弹出手势右键菜单");
+    });
+    h.click("context-goto-scene").expect("点击定位到场景");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes, "应跳到场景页");
+        assert_eq!(shell.scene_selected, 0, "应选中手势所属场景");
+        assert_eq!(shell.scene_match_selected, 0, "应选中该场景第一条匹配");
+        assert!(shell.status.contains("已定位到场景"), "缺少状态提示：{}", shell.status);
+        assert_eq!(shell.draft.query, "场景", "搜索词应保留");
+        assert_eq!(shell.draft.selected(), Some(1), "手势选择应保留");
+        assert!(shell.is_dirty(), "未保存草稿应保留");
+        assert_eq!(shell.draft.config.gestures[0].name.as_deref(), Some("改过的全局"), "草稿改动不能丢");
+        assert!(shell.context_menu.is_none(), "跳转后菜单应关闭");
+    });
+    assert_eq!(h.process_input(), "s2a.exe", "场景详情应同步到选中匹配");
+
+    // 清掉搜索词，让全局手势重新显示；草稿改动与选择仍保留
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.query.clear();
+            this.draft.refresh();
+            this.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            cx.notify();
+        });
+    });
+    h.draw(2);
+
+    // 未绑定场景的全局手势：明确说明并打开场景页
+    h.click("nav-gestures").expect("回到手势页");
+    h.right_click("gesture-row-0").expect("右键全局手势");
+    assert!(h.bounds("context-open-scenes").is_some(), "全局手势菜单应提供打开场景页入口");
+    h.click("context-open-scenes").expect("点击打开场景页");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert!(shell.status.contains("未绑定场景"), "缺少明确处理提示：{}", shell.status);
+        assert!(shell.is_dirty(), "草稿仍未保存");
+    });
+
+    // Esc 关闭右键菜单
+    h.click("nav-gestures").expect("回到手势页");
+    h.right_click("gesture-row-1").expect("再次右键");
+    h.cx.simulate_keystrokes("escape");
+    h.draw(2);
+    h.cx.update(|_, cx| assert!(h.shell.read(cx).context_menu.is_none(), "Esc 应关闭右键菜单"));
+
+    // 录制期间右键不弹菜单，不与录制冲突
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| this.demo_record_preview(true, vec![Direction::N], cx));
+    });
+    h.draw(2);
+    h.right_click("gesture-row-1").expect("录制中右键");
+    h.cx.update(|_, cx| {
+        assert!(h.shell.read(cx).context_menu.is_none(), "录制期间不应弹右键菜单");
+        h.shell.update(cx, |this, cx| this.cancel_recording(cx));
+    });
+}
+
+#[gpui::test]
+async fn context_menu_scene_jumps_to_gestures_with_filter_scroll_empty_and_search_states(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 600., context_fixture(18)).await;
+    let scene_rule = 19usize;
+    h.click("nav-scenes").expect("切到场景页");
+    h.right_click("scene-select-0").expect("右键有手势的场景");
+    assert!(h.bounds("context-goto-gestures").is_some());
+    h.click("context-goto-gestures").expect("点击在手势页查看");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Gestures, "应跳到手势页");
+        assert_eq!(shell.scene_filter, SceneFilter::Scene("s2".to_string()), "应按该场景筛选");
+        assert_eq!(shell.draft.selected(), Some(scene_rule), "应选中该场景的手势");
+        assert!(shell.status.contains("已按场景"), "缺少定位提示：{}", shell.status);
+        assert!(shell.context_menu.is_none());
+    });
+    let pane = h.bounds("gestures-list-pane").expect("缺少手势列表视口");
+    let row = h.bounds(&format!("gesture-row-{scene_rule}")).expect("目标手势行应被滚入渲染范围");
+    assert!(row.center().y >= pane.top() - px(1.) && row.center().y <= pane.bottom() + px(1.), "目标手势应滚动到可见区域");
+
+    // 无手势场景：切到该场景筛选并提示没有手势，保留原选中
+    h.click("nav-scenes").expect("回到场景页");
+    h.right_click("scene-select-1").expect("右键空场景");
+    h.click("context-goto-gestures").expect("查看空场景");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Gestures);
+        assert_eq!(shell.scene_filter, SceneFilter::Scene("s10".to_string()));
+        assert!(shell.status.contains("还没有手势"), "空场景提示不对：{}", shell.status);
+        assert_eq!(shell.draft.selected(), Some(scene_rule), "空场景跳转应保留之前的选择");
+    });
+
+    // 当前搜索隐藏该场景手势：保留搜索并明确提示，不静默清空
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.query = "不存在的搜索".to_string();
+            this.draft.refresh();
+            this.search.update(cx, |state, cx| state.set_value("不存在的搜索", window, cx));
+            cx.notify();
+        });
+    });
+    h.click("nav-scenes").expect("回到场景页");
+    h.right_click("scene-select-0").expect("再次右键有手势场景");
+    h.click("context-goto-gestures").expect("再次查看有手势场景");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.query, "不存在的搜索", "搜索词应保留");
+        assert_eq!(shell.scene_filter, SceneFilter::Scene("s2".to_string()));
+        assert!(shell.status.contains("被当前搜索"), "缺少搜索隐藏提示：{}", shell.status);
+    });
+}
+
+#[gpui::test]
+async fn onboarding_wizard_navigates_persists_and_reopens_from_quickstart_and_options(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.cx.update(|_, cx| assert!(!h.shell.read(cx).onboarding_open, "界面测试模式不应自动弹向导"));
+    h.click("nav-quickstart").expect("切到快速入门");
+    h.click("quickstart-onboarding").expect("从快速入门重开向导");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.onboarding_open && shell.onboarding_step == 0, "向导应从第一步打开");
+    });
+    for key in ["onboarding-dialog", "onboarding-prev", "onboarding-next", "onboarding-skip"] {
+        assert!(h.bounds(key).is_some(), "向导缺少控件 {key}");
+    }
+    h.click("onboarding-next").expect("下一步");
+    h.click("onboarding-next").expect("下一步");
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).onboarding_step), 2);
+    h.click("onboarding-prev").expect("上一步");
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).onboarding_step), 1);
+    while h.cx.update(|_, cx| h.shell.read(cx).onboarding_step) + 1 < ONBOARDING_STEPS {
+        h.click("onboarding-next").expect("继续下一步");
+    }
+    h.click("onboarding-next").expect("完成向导");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.onboarding_open, "完成后向导应关闭");
+        assert!(shell.status.contains("引导完成"), "缺少完成反馈：{}", shell.status);
+    });
+    assert!(settings::onboarding::is_done(&h.config_path), "完成状态应持久化到配置文件旁");
+    assert!(std::fs::read_to_string(settings::onboarding::path_for_config(&h.config_path)).unwrap().contains("status=completed"));
+
+    // 选项页也能重看，并可从那里跳过
+    h.click("nav-options").expect("切到选项页");
+    h.click("opt-onboarding").expect("从选项页重开向导");
+    h.cx.update(|_, cx| assert!(h.shell.read(cx).onboarding_open));
+    h.click("onboarding-skip").expect("跳过引导");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.onboarding_open, "跳过后向导应关闭");
+        assert!(shell.status.contains("已跳过引导"), "缺少跳过反馈：{}", shell.status);
+    });
+    assert!(settings::onboarding::is_done(&h.config_path), "已有完成标记时重看后跳过仍保持已完成状态");
+
+    // 新用户直接跳过也要落盘，避免下次再弹
+    let mut fresh = Harness::new_with_fixture(cx, 1200., 780., scene_fixture()).await;
+    assert!(!settings::onboarding::is_done(&fresh.config_path));
+    fresh.click("nav-quickstart").expect("切到快速入门");
+    fresh.click("quickstart-onboarding").expect("打开向导");
+    fresh.click("onboarding-skip").expect("直接跳过");
+    assert!(settings::onboarding::is_done(&fresh.config_path), "跳过状态应持久化");
+    assert!(std::fs::read_to_string(settings::onboarding::path_for_config(&fresh.config_path)).unwrap().contains("status=skipped"));
+
+    // 关窗时若向导还开着，按跳过持久化，避免下次再弹
+    let mut closed = Harness::new_with_fixture(cx, 1200., 780., scene_fixture()).await;
+    closed.click("nav-quickstart").expect("切到快速入门");
+    closed.click("quickstart-onboarding").expect("打开向导");
+    closed.cx.update(|_, cx| {
+        closed.shell.update(cx, |this, cx| {
+            let _ = this.close_requested(cx);
+        });
+    });
+    closed.cx.update(|_, cx| assert!(!closed.shell.read(cx).onboarding_open));
+    assert!(settings::onboarding::is_done(&closed.config_path), "关窗关闭向导应按跳过持久化");
 }

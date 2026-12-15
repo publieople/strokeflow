@@ -5,6 +5,7 @@ pub mod conflict;
 pub mod dialogs;
 pub mod key_input;
 pub mod matching;
+pub mod onboarding;
 pub mod portable;
 pub mod record;
 pub mod update;
