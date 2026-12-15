@@ -264,6 +264,22 @@ impl Harness {
         })
     }
 
+    fn screen_slot(&mut self) -> Option<ScreenSlot> {
+        self.cx.update(|_, cx| self.shell.read(cx).screen_slot)
+    }
+
+    fn screen_action(&mut self, slot: ScreenSlot) -> Option<ScreenAction> {
+        self.cx.update(|_, cx| self.shell.read(cx).draft.config.screen_action(slot).cloned())
+    }
+
+    fn enable_hot_corners(&mut self) -> bool {
+        self.cx.update(|_, cx| self.shell.read(cx).draft.config.recognizer.enable_hot_corners)
+    }
+
+    fn enable_rub_edges(&mut self) -> bool {
+        self.cx.update(|_, cx| self.shell.read(cx).draft.config.recognizer.enable_rub_edges)
+    }
+
     fn open_scene_manager(&mut self) {
         self.click("scene-manager-toggle").expect("点击场景管理");
         let open = self.cx.update(|_, cx| self.shell.read(cx).scene_manager_open);
@@ -376,3 +392,124 @@ async fn empty_scene_match_blocks_save_without_touching_file(cx: &mut TestAppCon
     let after = std::fs::read(&h.config_path).expect("读取保存后副本");
     assert_eq!(before, after, "校验失败仍改写了配置副本");
 }
+
+#[gpui::test]
+async fn screen_edges_edit_inline_in_row_and_persist_in_narrow_window(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 860., 760.).await;
+    h.click("nav-screen-edges").expect("切到触发角与摩擦边页");
+    h.draw(2);
+    let viewport = h.bounds("screen-edges-viewport").expect("缺少页面视口");
+    assert!(viewport.right() <= px(860.5), "窄窗下页面超出窗口：{viewport:?}");
+
+    let corner = ScreenSlot::Corner(ScreenCorner::LeftTop);
+    let corner_key = "screen-slot-left_top";
+    assert!(h.screen_action(corner).is_none(), "隔离配置初始应为什么也不做");
+    h.scroll_into_view("screen-edges-viewport", corner_key).expect("滚动到左上角条目");
+    h.click(corner_key).expect("点击左上角条目");
+    assert_eq!(h.screen_slot(), Some(corner), "点击条目应选中该槽位");
+
+    let header = h.bounds(corner_key).expect("缺少条目头");
+    let card = h.bounds("screen-slot-card-left_top").expect("缺少条目容器");
+    let editor = h.bounds("screen-editor-left_top").expect("点击后应在条目内展开编辑器");
+    assert!(editor.top() >= header.bottom() - px(0.5), "编辑器应紧接在条目头下方：{editor:?} / {header:?}");
+    assert!(editor.top() >= card.top() && editor.bottom() <= card.bottom() + px(0.5), "编辑器不在条目容器内");
+    assert!(card.left() >= viewport.left() - px(0.5) && card.right() <= viewport.right() + px(0.5), "条目超出窄窗可用宽度");
+
+    // 什么也不做可以清空动作，再选「发送文本」并填写名称和文本。
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-none").expect("滚动到什么也不做");
+    h.click("screen-action-kind-none").expect("点击什么也不做");
+    assert!(h.screen_action(corner).is_none(), "什么也不做未清空动作");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-1").expect("滚动到发送文本");
+    h.click("screen-action-kind-1").expect("点击发送文本");
+    assert!(matches!(h.screen_action(corner), Some(ScreenAction { action: Action::SendText { .. }, .. })), "选择动作类型未写入草稿");
+    h.scroll_into_view("screen-edges-viewport", "screen-input-name").expect("滚动到名称输入框");
+    h.click("screen-input-name").expect("点击名称输入框");
+    h.cx.simulate_input("corner");
+    h.draw(2);
+    h.scroll_into_view("screen-edges-viewport", "screen-input-action").expect("滚动到动作输入框");
+    h.click("screen-input-action").expect("点击动作输入框");
+    h.cx.simulate_input("abc");
+    h.draw(2);
+    match h.screen_action(corner) {
+        Some(ScreenAction { name: Some(name), action: Action::SendText { text } }) => {
+            assert_eq!(name, "corner", "名称未写入草稿");
+            assert_eq!(text, "abc", "文本未写入草稿");
+        }
+        other => panic!("左上角动作不对：{other:?}"),
+    }
+
+    // 顶部总开关可以切换。
+    h.scroll_into_view("screen-edges-viewport", "screen-enable-hot").expect("滚动到启用触发角开关");
+    h.click("screen-enable-hot").expect("点击启用触发角开关");
+    assert!(!h.enable_hot_corners(), "启用触发角开关未关掉");
+    h.click("screen-enable-hot").expect("再次点击启用触发角开关");
+    assert!(h.enable_hot_corners(), "启用触发角开关未恢复");
+    h.scroll_into_view("screen-edges-viewport", "screen-enable-rub").expect("滚动到启用摩擦边开关");
+    h.click("screen-enable-rub").expect("点击启用摩擦边开关");
+    assert!(!h.enable_rub_edges(), "启用摩擦边开关未关掉");
+
+    // 再点同一行收起，点另一条边缘则在另一行内就地展开。
+    h.scroll_into_view("screen-edges-viewport", corner_key).expect("滚回左上角条目");
+    h.click(corner_key).expect("再次点击左上角条目");
+    assert_eq!(h.screen_slot(), None, "再次点击应收起编辑器");
+    assert!(matches!(h.screen_action(corner), Some(ScreenAction { action: Action::SendText { .. }, .. })), "收起后动作草稿不应丢失");
+
+    let edge = ScreenSlot::Edge(ScreenEdge::Left);
+    h.scroll_into_view("screen-edges-viewport", "screen-slot-left").expect("滚动到左边缘条目");
+    h.click("screen-slot-left").expect("点击左边缘条目");
+    assert_eq!(h.screen_slot(), Some(edge), "点击边缘条目应选中该槽位");
+    let edge_header = h.bounds("screen-slot-left").expect("缺少左边缘条目头");
+    let edge_card = h.bounds("screen-slot-card-left").expect("缺少左边缘条目容器");
+    let edge_editor = h.bounds("screen-editor-left").expect("点击后应在左边缘条目内展开编辑器");
+    assert!(edge_editor.top() >= edge_header.bottom() - px(0.5), "边缘编辑器应紧接在条目头下方");
+    assert!(edge_editor.bottom() <= edge_card.bottom() + px(0.5), "边缘编辑器不在条目容器内");
+
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-2").expect("滚动到命令行动作类型");
+    h.click("screen-action-kind-2").expect("点击命令行");
+    h.scroll_into_view("screen-edges-viewport", "screen-input-action").expect("滚动到命令输入框");
+    h.click("screen-input-action").expect("点击命令输入框");
+    h.cx.simulate_input("echo hi");
+    h.draw(2);
+    h.scroll_into_view("screen-edges-viewport", "screen-shell-show").expect("滚动到显示命令行窗口开关");
+    h.click("screen-shell-show").expect("点击显示命令行窗口开关");
+    match h.screen_action(edge) {
+        Some(ScreenAction { action: Action::Shell { command, show_window, auto_set_working_dir }, .. }) => {
+            assert_eq!(command, "echo hi", "命令未写入草稿");
+            assert!(show_window, "显示命令行窗口开关未写入草稿");
+            assert!(!auto_set_working_dir, "工作目录开关不应被误改");
+        }
+        other => panic!("左边缘动作不对：{other:?}"),
+    }
+
+    // 保存到隔离副本并重读核对。
+    let before_disk = std::fs::read(&h.config_path).expect("读取保存前副本");
+    h.click("save").expect("点击保存");
+    let (dirty, kind, status) = h.status();
+    assert!(!dirty, "保存后仍为未保存：{status}");
+    assert_eq!(kind, StatusKind::Ok, "保存状态不是成功：{status}");
+    let after_disk = std::fs::read(&h.config_path).expect("读取保存后副本");
+    assert_ne!(before_disk, after_disk, "保存未写盘");
+    let reread = std::str::from_utf8(&after_disk)
+        .ok()
+        .and_then(|text| Config::from_toml(text).ok())
+        .expect("重读保存后的配置失败");
+    let draft = h.cx.update(|_, cx| h.shell.read(cx).draft.config.clone());
+    assert_eq!(reread, draft, "重读配置与草稿不一致");
+    assert!(reread.recognizer.enable_hot_corners, "启用触发角开关未保存");
+    assert!(!reread.recognizer.enable_rub_edges, "启用摩擦边开关未保存");
+    match reread.screen_action(corner) {
+        Some(ScreenAction { name: Some(name), action: Action::SendText { text } }) => {
+            assert_eq!(name, "corner");
+            assert_eq!(text, "abc");
+        }
+        other => panic!("保存后的左上角动作不对：{other:?}"),
+    }
+    match reread.screen_action(edge) {
+        Some(ScreenAction { action: Action::Shell { command, show_window, .. }, .. }) => {
+            assert_eq!(command, "echo hi");
+            assert!(show_window);
+        }
+        other => panic!("保存后的左边缘动作不对：{other:?}"),
+    }
+}
+

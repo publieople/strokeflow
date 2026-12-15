@@ -2293,6 +2293,16 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 点击条目：展开该槽位的就地编辑器；再点同一行收起。
+    fn toggle_screen_slot(&mut self, slot: ScreenSlot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen_slot == Some(slot) {
+            self.screen_slot = None;
+            cx.notify();
+            return;
+        }
+        self.select_screen_slot(slot, window, cx);
+    }
+
     fn apply_screen_action_draft(&mut self, action: ActionDraft, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slot) = self.screen_slot else { return };
         match action.to_action() {
@@ -7532,23 +7542,35 @@ impl AppShell {
         }
 
         let view_hot = view.clone();
-        let hot_switch = self.switch_control(
-            "screen-enable-hot".into(),
-            self.draft.config.recognizer.enable_hot_corners,
-            false,
-            move |checked, _window, cx| {
-                view_hot.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableHotCorners, checked, cx));
-            },
-        );
+        let hot_switch = self
+            .probed(
+                "screen-enable-hot",
+                div().w(px(46.)).h(px(28.)).flex().items_center().child(self.switch_control(
+                    "screen-enable-hot".into(),
+                    self.draft.config.recognizer.enable_hot_corners,
+                    false,
+                    move |checked, _window, cx| {
+                        view_hot.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableHotCorners, checked, cx));
+                    },
+                )),
+            )
+            .w(px(46.))
+            .h(px(28.));
         let view_rub = view.clone();
-        let rub_switch = self.switch_control(
-            "screen-enable-rub".into(),
-            self.draft.config.recognizer.enable_rub_edges,
-            false,
-            move |checked, _window, cx| {
-                view_rub.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableRubEdges, checked, cx));
-            },
-        );
+        let rub_switch = self
+            .probed(
+                "screen-enable-rub",
+                div().w(px(46.)).h(px(28.)).flex().items_center().child(self.switch_control(
+                    "screen-enable-rub".into(),
+                    self.draft.config.recognizer.enable_rub_edges,
+                    false,
+                    move |checked, _window, cx| {
+                        view_rub.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableRubEdges, checked, cx));
+                    },
+                )),
+            )
+            .w(px(46.))
+            .h(px(28.));
         let intro = self
             .page_card(cx)
             .child(self.setting_row(
@@ -7580,10 +7602,6 @@ impl AppShell {
         }
         content = content.child(edges);
 
-        if let Some(slot) = self.screen_slot {
-            content = content.child(self.screen_editor_card(view, slot, cx));
-        }
-
         let view_restore = view.clone();
         let restore = Button::new("screen-restore-defaults")
             .small()
@@ -7605,9 +7623,16 @@ impl AppShell {
             )),
         );
 
-        div().flex_1().min_h(px(0.)).flex().flex_col().child(
-            div().id("screen-edges-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content),
-        )
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div().id("screen-edges-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content),
+            )
+            .child(self.probe_overlay("screen-edges-viewport"))
     }
 
     fn screen_slot_row(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> impl IntoElement {
@@ -7626,27 +7651,23 @@ impl AppShell {
         } else {
             "什么也不做".to_string()
         };
-        let view_click = view.clone();
+        let view_toggle = view.clone();
         let dark = theme.is_dark();
         let hover_bg = crate::theme::hover(dark);
-        div()
+        let header = div()
             .id(format!("screen-slot-{}", slot.key()))
+            .role(Role::Button)
+            .aria_label(format!("{}：{}", slot.label(), summary))
             .relative()
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
             .px_3()
             .py(px(9.))
-            .rounded(px(8.))
             .cursor_pointer()
-            .bg(if selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.5) })
-            .border_1()
-            .border_color(if selected { theme.primary.opacity(0.65) } else { theme.border.opacity(0.65) })
-            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
-            .when(selected, |this| {
-                this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
-            })
+            .hover(move |style| style.bg(if selected { gpui::transparent_black() } else { hover_bg }))
             .child(
                 div()
                     .flex_1()
@@ -7664,68 +7685,140 @@ impl AppShell {
                     ),
             )
             .child(
-                Button::new(format!("screen-slot-edit-{}", slot.key()))
-                    .xsmall()
-                    .custom(soft_variant(selected, cx))
-                    .label(if selected { "正在编辑" } else { "编辑" })
-                    .on_click(move |_, window, cx| {
-                        view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
-                    }),
+                div()
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .text_size(px(11.5))
+                    .bg(if selected { theme.primary.opacity(0.24) } else { theme.secondary })
+                    .text_color(if selected { theme.accent_foreground } else { theme.foreground.opacity(0.82) })
+                    .child(if selected { "收起" } else { "编辑" }),
             )
+            .child(self.probe_overlay(format!("screen-slot-{}", slot.key())))
+            .on_click(move |_, window, cx| {
+                view_toggle.update(cx, |this, cx| this.toggle_screen_slot(slot, window, cx));
+            });
+        div()
+            .relative()
+            .w_full()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(if selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.5) })
+            .border_1()
+            .border_color(if selected { theme.primary.opacity(0.65) } else { theme.border.opacity(0.65) })
+            .when(selected, |this| {
+                this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
+            })
+            .child(header)
+            .when(selected, |this| {
+                this.child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7))).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(self.screen_slot_editor(view, slot, cx))
+                        .child(self.probe_overlay(format!("screen-editor-{}", slot.key()))),
+                )
+            })
+            .child(self.probe_overlay(format!("screen-slot-card-{}", slot.key())))
     }
 
-    fn screen_editor_card(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> Div {
+    fn screen_slot_editor(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> Div {
         let theme = cx.theme();
-        let heading = format!("编辑：{}", slot.label());
-        let mut card = self.page_card(cx).child(self.section_heading(&heading, cx));
         let current_kind = self.screen_action.as_ref().map(|action| action.kind());
+        let mut body = div().w_full().flex().flex_col().gap_2().px_3().pb_3().pt_2();
+
         let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
         let view_none = view.clone();
-        let none_button = Button::new("screen-action-kind-none")
-            .small()
-            .custom(soft_variant(current_kind.is_none(), cx))
-            .label("什么也不做");
-        kind_row = kind_row.child(none_button.on_click(move |_, window, cx| {
-            view_none.update(cx, |this, cx| this.clear_screen_action(window, cx));
-        }));
+        let none_button = soft_button("screen-action-kind-none", "什么也不做", current_kind.is_none(), cx);
+        kind_row = kind_row.child(self.probed(
+            "screen-action-kind-none",
+            none_button.on_click(move |_, window, cx| {
+                view_none.update(cx, |this, cx| this.clear_screen_action(window, cx));
+            }),
+        ));
         for (index, kind) in ActionKind::ALL.iter().enumerate() {
             let kind = *kind;
             let view_kind = view.clone();
             let button = soft_button(format!("screen-action-kind-{index}"), kind.label(), current_kind == Some(kind), cx);
-            kind_row = kind_row.child(button.on_click(move |_, window, cx| {
-                view_kind.update(cx, |this, cx| this.set_screen_action_kind(kind, window, cx));
-            }));
+            kind_row = kind_row.child(self.probed(
+                format!("screen-action-kind-{index}"),
+                button.on_click(move |_, window, cx| {
+                    view_kind.update(cx, |this, cx| this.set_screen_action_kind(kind, window, cx));
+                }),
+            ));
         }
-        card = card.child(div().text_sm().child("动作类型")).child(kind_row);
+        body = body.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .pt(px(5.))
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child("动作"),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(kind_row)),
+        );
 
         if let Some(action) = &self.screen_action {
-            let name_control = self.text_input_control(&self.screen_name_input);
-            card = card.child(self.setting_row("名称", name_control, None, None, cx));
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child("名称"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.probed("screen-input-name", Input::new(&self.screen_name_input).cleanable(true).w_full())),
+                    ),
+            );
             let kind = action.kind();
-            if let Some(field) = action_field(kind) {
-                let label = match kind {
-                    ActionKind::Keys => "按键序列",
-                    ActionKind::SendText => "要发送的文本",
-                    ActionKind::Shell | ActionKind::Launch => "命令",
-                    ActionKind::WebSearch => "搜索地址模板",
-                    ActionKind::Volume => "每次滚动的步进",
-                    _ => "内容",
+            if action_field(kind).is_some() {
+                let (label, hint) = match kind {
+                    ActionKind::Keys => ("按键序列", "组合键用 +，多段用 → 或逗号。"),
+                    ActionKind::SendText => ("文本", "支持 {sleep 毫秒} 延时。"),
+                    ActionKind::Shell => ("命令", "由系统 shell 执行。"),
+                    ActionKind::Launch => ("路径", "程序或文件路径。"),
+                    ActionKind::WebSearch => ("模板", "{query} 替换为输入内容。"),
+                    ActionKind::Volume => ("步进", "填 0 或正整数。"),
+                    _ => ("内容", ""),
                 };
-                let _ = field;
-                let hint = match kind {
-                    ActionKind::Keys => "组合键用 +，多段用 → 或逗号。",
-                    ActionKind::SendText => "支持 {sleep 毫秒} 延时。",
-                    ActionKind::Shell => "由系统 shell 执行。",
-                    ActionKind::Launch => "程序或文件路径。",
-                    ActionKind::WebSearch => "{query} 替换为输入内容。",
-                    ActionKind::Volume => "填 0 或正整数。",
-                    _ => "",
-                };
-                card = card
-                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(label))
-                    .child(Input::new(&self.screen_action_input).cleanable(true).w_full());
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.probed("screen-input-action", Input::new(&self.screen_action_input).cleanable(true).w_full())),
+                        ),
+                );
                 if !hint.is_empty() {
-                    card = card.child(self.hint_line(hint, cx));
+                    body = body.child(div().pl(px(72.)).child(self.hint_line(hint, cx)));
                 }
             }
             match action {
@@ -7734,19 +7827,23 @@ impl AppShell {
                     let view_workdir = view.clone();
                     let show_flag = *show_window;
                     let workdir_flag = *auto_set_working_dir;
-                    card = card.child(
+                    body = body.child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1()
+                            .pl(px(72.))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_sm().child("显示命令行窗口"))
-                                    .child(
+                                    .gap_2()
+                                    .child(div().text_size(px(12.5)).text_color(theme.foreground).child("显示命令行窗口"))
+                                    .child(self.probed(
+                                        "screen-shell-show",
                                         Switch::new("screen-shell-show")
+                                            .small()
                                             .checked(show_flag)
                                             .on_change(move |checked, window, cx| {
                                                 let checked = *checked;
@@ -7754,16 +7851,19 @@ impl AppShell {
                                                     this.toggle_screen_action_flag(ActionFlag::ShowWindow, checked, window, cx)
                                                 });
                                             }),
-                                    ),
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_sm().child("自动把工作目录切到窗口所在目录"))
-                                    .child(
+                                    .gap_2()
+                                    .child(div().text_size(px(12.5)).text_color(theme.foreground).child("自动把工作目录切到窗口所在目录"))
+                                    .child(self.probed(
+                                        "screen-shell-workdir",
                                         Switch::new("screen-shell-workdir")
+                                            .small()
                                             .checked(workdir_flag)
                                             .on_change(move |checked, window, cx| {
                                                 let checked = *checked;
@@ -7771,7 +7871,7 @@ impl AppShell {
                                                     this.toggle_screen_action_flag(ActionFlag::AutoSetWorkingDir, checked, window, cx)
                                                 });
                                             }),
-                                    ),
+                                    )),
                             ),
                     );
                 }
@@ -7782,21 +7882,41 @@ impl AppShell {
                         let op = *op;
                         let view_op = view.clone();
                         let button = soft_button(format!("screen-window-op-{index}"), model::window_op_text(op), current == op, cx);
-                        ops_row = ops_row.child(button.on_click(move |_, window, cx| {
-                            view_op.update(cx, |this, cx| this.set_screen_window_op(op, window, cx));
-                        }));
+                        ops_row = ops_row.child(self.probed(
+                            format!("screen-window-op-{index}"),
+                            button.on_click(move |_, window, cx| {
+                                view_op.update(cx, |this, cx| this.set_screen_window_op(op, window, cx));
+                            }),
+                        ));
                     }
-                    card = card.child(ops_row);
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex_none()
+                                    .pt(px(5.))
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted_foreground)
+                                    .child("窗口"),
+                            )
+                            .child(div().flex_1().min_w(px(0.)).child(ops_row)),
+                    );
                 }
                 ActionDraft::TaskSwitcher => {}
                 _ => {}
             }
             if let Some((_, message)) = self.screen_pending.get(&slot) {
-                card = card.child(self.notice_box(format!("动作草稿错误：{message}"), theme.danger, cx));
+                body = body.child(self.notice_box(format!("动作草稿错误：{message}"), theme.danger, cx));
             }
         }
-        card
+        body
     }
+
+
 
     // ── 渲染：选项页 ────────────────────────────────────────────
 
