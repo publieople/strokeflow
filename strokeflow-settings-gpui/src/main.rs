@@ -37,6 +37,8 @@ const USAGE: &str = r#"用法：strokeflow-gpui [选项]
   --open-detail          窄窗截图时直接进入选中规则的编辑页（自测/截图用）
   --hold-ms N            N 毫秒后自动退出（截图用）
   --self-test            跑一遍导航渲染与手势列表回归自检后退出（必须配 --config）
+  --ui-test              隔离窗口内用真实事件跑命中测试后退出（必须配 --config）
+  --allow-visible-window --self-test/--ui-test/--demo 会打开可见窗口，必须显式授权
   --demo 名称            隔离截图演示：gestures|scene|options|record|nav（必须配 --config）
   --help                 显示这段说明"#;
 
@@ -48,6 +50,7 @@ struct Options {
     hold_ms: Option<u64>,
     self_test: bool,
     ui_test: bool,
+    allow_visible_window: bool,
     select_row: Option<usize>,
     scene_manager: bool,
     resident_prewarm: bool,
@@ -65,6 +68,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         hold_ms: None,
         self_test: false,
         ui_test: false,
+        allow_visible_window: false,
         select_row: None,
         scene_manager: false,
         resident_prewarm: false,
@@ -82,6 +86,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--no-focus" => options.no_focus = true,
             "--self-test" => options.self_test = true,
             "--ui-test" => options.ui_test = true,
+            "--allow-visible-window" => options.allow_visible_window = true,
             "--page" => {
                 let value = iter.next().ok_or("--page 后面要跟一个页名")?;
                 options.page = app::Page::from_id(value).ok_or_else(|| format!("不认识的页名：{value}"))?;
@@ -149,6 +154,10 @@ fn main() -> ExitCode {
     };
     if (options.self_test || options.ui_test) && options.config.is_none() {
         eprintln!("--self-test / --ui-test 必须配 --config（用配置副本，避免动真实配置）");
+        return ExitCode::from(2);
+    }
+    if (options.self_test || options.ui_test || options.demo.is_some()) && !options.allow_visible_window {
+        eprintln!("--self-test / --ui-test / --demo 需要真实窗口渲染，默认不打开可见窗口；确认本机可见窗口测试后加 --allow-visible-window（无窗口回归用 cargo test -p strokeflow-settings-gpui headless）");
         return ExitCode::from(2);
     }
     if options.ui_test {
@@ -555,6 +564,9 @@ mod tests {
         assert_eq!(parse(&["--config=a.toml"]).unwrap().config, Some(PathBuf::from("a.toml")));
         assert_eq!(parse(&["--hold-ms", "1500", "--no-focus", "--self-test"]).unwrap().hold_ms, Some(1500));
         assert!(parse(&["--self-test"]).unwrap().self_test);
+        let gated = parse(&["--self-test", "--allow-visible-window"]).unwrap();
+        assert!(!parse(&["--self-test"]).unwrap().allow_visible_window);
+        assert!(gated.allow_visible_window);
         assert_eq!(parse(&["--config", "a.toml", "--demo", "gestures"]).unwrap().demo.as_deref(), Some("gestures"));
         assert!(parse(&["--demo"]).is_err());
     }

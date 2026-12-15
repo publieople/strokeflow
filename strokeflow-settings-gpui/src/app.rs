@@ -11308,3 +11308,6 @@ action = { type = "window", op = "close" }
         assert!(resolve_save_path(Some(input), true, None).is_err());
     }
 }
+
+#[cfg(test)]
+mod headless_ui_tests;

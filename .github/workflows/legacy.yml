@@ -1,0 +1,46 @@
+name: Legacy settings regression
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'gesture-core/**'
+      - 'strokeflow-win/**'
+      - 'strokeflow-settings-core/**'
+      - 'strokeflow-settings/**'
+      - 'strokeflow-settings-iced/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/legacy.yml'
+  pull_request:
+    paths:
+      - 'gesture-core/**'
+      - 'strokeflow-win/**'
+      - 'strokeflow-settings-core/**'
+      - 'strokeflow-settings/**'
+      - 'strokeflow-settings-iced/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/legacy.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  legacy:
+    name: 共享 crate 变更回归旧版设置界面
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test（Tauri / Iced）
+        env:
+          STROKEFLOW_TEST_ISOLATED: '1'
+        run: cargo test --locked -p strokeflow-settings -p strokeflow-settings-iced

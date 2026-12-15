@@ -15,12 +15,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build
-        run: cargo build --workspace --locked
-      - name: cargo test
+      - name: cargo test（发布路径四个包）
         env:
           STROKEFLOW_TEST_ISOLATED: '1'
-        run: cargo test --workspace --locked
+        run: cargo test --locked -p gesture-core -p strokeflow-win -p strokeflow-settings-core -p strokeflow-settings-gpui
 
   publish:
     name: 打包并发布
@@ -43,6 +41,19 @@ jobs:
       - name: GPUI 便携 zip
         shell: pwsh
         run: ./scripts/package-gpui.ps1 -Version ${{ steps.version.outputs.version }}
+      - name: PE 导入检查
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/check-pe-imports.ps1 -Path target/release/strokeflow-gpui.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/check-pe-imports.ps1 -Path target/release/strokeflow-win.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 发布版加载冒烟
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'target/release/strokeflow-gpui.exe' -ArgumentList '--help' -PassThru
+          if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch {}; throw 'strokeflow-gpui --help 超时' }
+          if ($p.ExitCode -ne 0) { throw "strokeflow-gpui --help 退出码 $($p.ExitCode)" }
       - name: 隔离下载 Inno Setup 6.7.4
         shell: pwsh
         run: |

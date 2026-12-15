@@ -22,25 +22,23 @@ jobs:
           args: -color
 
   build:
-    name: build & test
+    name: build & test（发布路径）
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build
-        run: cargo build --workspace --locked
-      - name: cargo test
+      - name: cargo test（发布路径四个包）
         env:
           STROKEFLOW_TEST_ISOLATED: '1'
-        run: cargo test --workspace --locked
+        run: cargo test --locked -p gesture-core -p strokeflow-win -p strokeflow-settings-core -p strokeflow-settings-gpui
       - name: 设置界面脚本语法检查
         shell: pwsh
         run: node --check strokeflow-settings/ui/app.js
       - name: 打包脚本语法检查
         shell: pwsh
         run: |
-          foreach ($script in @('scripts/package-portable.ps1', 'scripts/package-gpui.ps1', 'strokeflow-settings-gpui/scripts/capture.ps1')) {
+          foreach ($script in @('scripts/package-portable.ps1', 'scripts/package-gpui.ps1', 'scripts/check-pe-imports.ps1', 'strokeflow-settings-gpui/scripts/capture.ps1')) {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors)
             if ($errors) { $errors | ForEach-Object { Write-Error ($script + ': ' + $_.Message) }; exit 1 }
