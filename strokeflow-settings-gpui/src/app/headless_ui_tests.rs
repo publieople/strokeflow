@@ -47,6 +47,17 @@ fn context_fixture(extra_globals: usize) -> String {
     toml
 }
 
+fn assert_bounds_stable(before: Bounds<Pixels>, after: Bounds<Pixels>, label: &str) {
+    let close = |a: gpui::Pixels, b: gpui::Pixels| (a.as_f32() - b.as_f32()).abs() <= 0.75;
+    assert!(
+        close(before.left(), after.left())
+            && close(before.top(), after.top())
+            && close(before.size.width, after.size.width)
+            && close(before.size.height, after.size.height),
+        "{label} 位置/尺寸发生变化：{before:?} -> {after:?}"
+    );
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -365,9 +376,7 @@ impl Harness {
         self.cx.update(|_, cx| handle.update(cx, |view, window, cx| update(view, window, cx)).expect("更新引导窗口失败"))
     }
 
-    fn right_click(&mut self, key: &str) -> Result<(), String> {
-        let bounds = self.bounds(key).ok_or_else(|| format!("缺少可右键目标 {key}"))?;
-        let pos = bounds.center();
+    fn right_click_at(&mut self, pos: Point<Pixels>) {
         self.cx.simulate_mouse_move(pos, None, Modifiers::none());
         self.draw(1);
         self.cx.simulate_event(MouseDownEvent {
@@ -385,6 +394,11 @@ impl Harness {
             click_count: 1,
         });
         self.draw(2);
+    }
+
+    fn right_click(&mut self, key: &str) -> Result<(), String> {
+        let bounds = self.bounds(key).ok_or_else(|| format!("缺少可右键目标 {key}"))?;
+        self.right_click_at(bounds.center());
         Ok(())
     }
 
@@ -720,7 +734,7 @@ async fn screen_edges_schematic_edit_capture_and_persist_in_narrow_window(cx: &m
     h.scroll_into_view("screen-edges-viewport", "screen-shell-show").expect("滚动到显示命令行窗口开关");
     h.click("screen-shell-show").expect("点击显示命令行窗口开关");
     match h.screen_action(edge) {
-        Some(ScreenAction { action: Action::Shell { command, show_window, auto_set_working_dir }, .. }) => {
+        Some(ScreenAction { action: Action::Shell { command, show_window, auto_set_working_dir, .. }, .. }) => {
             assert_eq!(command, "echo hi", "命令未写入草稿");
             assert!(show_window, "显示命令行窗口开关未写入草稿");
             assert!(!auto_set_working_dir, "工作目录开关不应被误改");
@@ -1320,6 +1334,385 @@ async fn context_menu_scene_jumps_to_gestures_with_filter_scroll_empty_and_searc
         assert_eq!(shell.draft.query, "不存在的搜索", "搜索词应保留");
         assert_eq!(shell.scene_filter, SceneFilter::Scene("s2".to_string()));
         assert!(shell.status.contains("被当前搜索"), "缺少搜索隐藏提示：{}", shell.status);
+    });
+}
+
+#[gpui::test]
+async fn dropdown_open_keeps_label_columns_page_width_and_constrains_menu(cx: &mut TestAppContext) {
+    for (width, height) in [(1200.0f32, 780.0f32), (860.0, 760.0), (1500.0, 900.0)] {
+        let mut h = Harness::new(cx, width, height).await;
+        h.click("nav-screen-edges").expect("切到触发角与摩擦边页");
+        h.scroll_into_view("screen-edges-viewport", "screen-slot-right").expect("滚到右边缘");
+        h.click("screen-slot-right").expect("选中右边缘");
+        h.cx.update(|window, cx| {
+            h.shell.update(cx, |this, cx| {
+                this.draft.set_screen_action(
+                    ScreenSlot::Edge(ScreenEdge::Right),
+                    Some(ScreenAction {
+                        name: Some("非常长的动作名称用于验证标签列与字段列不受长文本影响".to_string()),
+                        action: Action::Launch {
+                            command: "C:\\Program Files\\Very Long Application Name\\very-long-program-name.exe".to_string(),
+                        },
+                    }),
+                );
+                this.reload_screen_editor(window, cx);
+                cx.notify();
+            });
+        });
+        h.draw(2);
+        h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚到动作下拉");
+        h.draw(2);
+        let keys = [
+            "screen-label-action",
+            "screen-label-name",
+            "screen-field-action",
+            "screen-action-kind-trigger",
+            "screen-editor-right",
+            "screen-edge-panel",
+            "screen-edges-viewport",
+        ];
+        let before: Vec<(&str, Bounds<Pixels>)> = keys
+            .iter()
+            .map(|key| (*key, h.bounds(key).unwrap_or_else(|| panic!("{width}x{height} 缺少 {key}"))))
+            .collect();
+        let label_action = h.bounds("screen-label-action").unwrap();
+        let label_name = h.bounds("screen-label-name").unwrap();
+        let field_action = h.bounds("screen-field-action").unwrap();
+        assert!((label_action.left().as_f32() - label_name.left().as_f32()).abs() <= 0.75, "动作/名称标签列未左对齐");
+        assert!(
+            (field_action.left().as_f32() - label_action.left().as_f32() - FORM_FIELD_OFFSET).abs() <= 1.0,
+            "字段列起点应固定在标签列右侧 {FORM_FIELD_OFFSET}px：label={} field={}",
+            label_action.left().as_f32(),
+            field_action.left().as_f32()
+        );
+
+        h.click("screen-action-kind-trigger").expect("展开动作下拉");
+        h.draw(2);
+        for (key, previous) in &before {
+            assert_bounds_stable(*previous, h.bounds(key).unwrap_or_else(|| panic!("展开后缺少 {key}")), key);
+        }
+        let option = h.bounds("screen-action-kind-option-0").expect("下拉选项应位于窗口图层");
+        assert!(option.left() >= px(0.) && option.right() <= px(width + 0.5), "下拉菜单超出窗口：{option:?}");
+        assert!(
+            option.size.width.as_f32() <= POPUP_WIDTH_MAX + 1.0,
+            "下拉菜单自身宽度应受约束，实际 {}",
+            option.size.width.as_f32()
+        );
+        h.click("screen-action-kind-trigger").expect("收起动作下拉");
+        h.draw(2);
+        for (key, previous) in &before {
+            assert_bounds_stable(*previous, h.bounds(key).unwrap_or_else(|| panic!("收起后缺少 {key}")), key);
+        }
+    }
+}
+
+#[gpui::test]
+async fn gesture_detail_dropdown_and_scene_filter_popup_do_not_shift_form_or_list(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.select_rule(0);
+    h.scroll_into_view("detail-viewport", "detail-action-kind-trigger").expect("滚到动作类型下拉");
+    h.draw(2);
+    let detail_before = h.bounds("detail-viewport").expect("缺少详情视口");
+    let trigger_before = h.bounds("detail-action-kind-trigger").expect("缺少动作类型下拉");
+    h.click("detail-action-kind-trigger").expect("展开手势动作类型下拉");
+    h.draw(2);
+    assert_bounds_stable(detail_before, h.bounds("detail-viewport").unwrap(), "手势详情视口");
+    assert_bounds_stable(trigger_before, h.bounds("detail-action-kind-trigger").unwrap(), "手势动作类型下拉");
+    let option = h.bounds("detail-action-kind-option-0").expect("下拉选项应可见");
+    assert!(option.left() >= px(0.) && option.right() <= px(1200.5), "手势页下拉超出窗口");
+    assert!(option.size.width.as_f32() <= POPUP_WIDTH_MAX + 1.0, "手势页下拉宽度未受约束");
+    h.click("detail-action-kind-trigger").expect("收起手势动作类型下拉");
+    h.draw(2);
+    assert_bounds_stable(detail_before, h.bounds("detail-viewport").unwrap(), "收起后详情视口");
+
+    // 场景筛选菜单同样以弹出层显示，不把工具栏/列表向下推。
+    let pane_before = h.bounds("gestures-list-pane").expect("缺少手势列表视口");
+    let button_before = h.bounds("scene-filter-button").expect("缺少场景筛选按钮");
+    h.click("scene-filter-button").expect("打开场景筛选");
+    h.draw(2);
+    assert_bounds_stable(pane_before, h.bounds("gestures-list-pane").unwrap(), "场景筛选打开后的手势列表");
+    assert_bounds_stable(button_before, h.bounds("scene-filter-button").unwrap(), "场景筛选按钮");
+    let menu = h.bounds("scene-filter-menu").expect("场景筛选弹出层应可见");
+    assert!(menu.left() >= px(0.) && menu.right() <= px(1200.5), "场景筛选菜单超出窗口：{menu:?}");
+    h.click("scene-filter-button").expect("收起场景筛选");
+    h.draw(2);
+    assert_bounds_stable(pane_before, h.bounds("gestures-list-pane").unwrap(), "场景筛选收起后的手势列表");
+}
+
+#[gpui::test]
+async fn titlebar_controls_are_visible_sized_and_right_aligned(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    let bar = h.bounds("titlebar").expect("缺少自绘标题栏");
+    assert!((bar.size.height.as_f32() - TITLEBAR_HEIGHT).abs() <= 0.75, "标题栏高度不对：{:?}", bar.size.height);
+    let minimize = h.bounds("titlebar-minimize").expect("缺少最小化按钮");
+    let maximize = h.bounds("titlebar-maximize").expect("缺少最大化/还原按钮");
+    let close = h.bounds("titlebar-close").expect("缺少关闭按钮");
+    let drag = h.bounds("titlebar-drag").expect("缺少标题栏拖动区");
+    for (name, bounds) in [("最小化", minimize), ("最大化", maximize), ("关闭", close)] {
+        assert!(
+            (bounds.size.width.as_f32() - TITLEBAR_CONTROL_WIDTH).abs() <= 0.75,
+            "{name}按钮宽度应充足：{:?}",
+            bounds.size.width
+        );
+        assert!((bounds.size.height.as_f32() - TITLEBAR_HEIGHT).abs() <= 0.75, "{name}按钮高度不对");
+        assert!(bounds.top() >= bar.top() - px(0.5) && bounds.bottom() <= bar.bottom() + px(0.5), "{name}按钮不在标题栏内");
+    }
+    assert!(minimize.right() <= maximize.left() + px(0.5), "最小化/最大化按钮重叠");
+    assert!(maximize.right() <= close.left() + px(0.5), "最大化/关闭按钮重叠");
+    assert!((close.right().as_f32() - 1200.0).abs() <= 1.0, "关闭按钮应贴窗口最右上角：{}", close.right().as_f32());
+    assert!(drag.right() <= minimize.left() + px(0.5), "拖动区与窗口控件冲突");
+    assert!((drag.left().as_f32()).abs() <= 0.5, "拖动区应从标题栏左侧开始");
+    assert!((drag.size.height.as_f32() - TITLEBAR_HEIGHT).abs() <= 0.75);
+
+    let (restore_label, restore_icon) = titlebar_maximize_control(true);
+    let (maximize_label, maximize_icon) = titlebar_maximize_control(false);
+    assert_eq!(restore_label, "还原");
+    assert_eq!(maximize_label, "最大化");
+    assert_ne!(restore_icon, maximize_icon, "最大化/还原应使用不同图标");
+
+    h.cx.update(|_, cx| {
+        let renderer = cx.svg_renderer();
+        for (name, icon) in [
+            ("最小化", ICON_TITLEBAR_MINIMIZE),
+            ("最大化", ICON_TITLEBAR_MAXIMIZE),
+            ("还原", ICON_TITLEBAR_RESTORE),
+            ("关闭", ICON_TITLEBAR_CLOSE),
+        ] {
+            let image = renderer.render_single_frame(icon, 1.0).unwrap_or_else(|error| panic!("{name} 图标栅格化失败：{error}"));
+            let size = image.size(0);
+            assert!(size.width.0 >= 16 && size.height.0 >= 16, "{name} 图标尺寸过小：{size:?}");
+            let bytes = image.as_bytes(0).expect("缺少像素");
+            let visible = bytes.chunks_exact(4).filter(|pixel| pixel[3] > 8).count();
+            assert!(visible > 20, "{name} 图标渲染为空白（仅 {visible} 个可见像素）");
+        }
+    });
+}
+
+#[gpui::test]
+async fn path_picker_results_fill_fields_and_suggest_names_without_dialogs(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 900.).await;
+    h.select_rule(0);
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.set_name(String::new());
+            this.sync_inputs(window, cx);
+            this.set_rule_action_kind(ActionKind::Launch, window, cx);
+            assert!(this.apply_rule_action_program("C:\\Apps\\Notepad.exe", window, cx));
+            let rule = &this.draft.config.gestures[0];
+            assert_eq!(rule.action, Action::Launch { command: "C:\\Apps\\Notepad.exe".to_string() });
+            assert_eq!(rule.name.as_deref(), Some("Notepad"), "名称为空时应按所选程序建议名称");
+            assert_eq!(this.name.read(cx).value().as_ref(), "Notepad");
+            assert_eq!(this.action_input.read(cx).value().as_ref(), "C:\\Apps\\Notepad.exe");
+
+            // 用户已填名称时不覆盖
+            this.draft.set_name("已有名字".to_string());
+            assert!(this.apply_rule_action_program("D:\\Apps\\Other.exe", window, cx));
+            assert_eq!(this.draft.config.gestures[0].name.as_deref(), Some("已有名字"));
+
+            // 取消（空路径）保持原值
+            let before = this.draft.config.gestures[0].action.clone();
+            assert!(!this.apply_rule_action_program("   ", window, cx));
+            assert_eq!(this.draft.config.gestures[0].action, before);
+
+            // 命令行：程序路径加引号、工作目录回填
+            this.set_rule_action_kind(ActionKind::Shell, window, cx);
+            assert!(this.apply_rule_action_program("C:\\Program Files\\My App\\run.bat", window, cx));
+            assert!(this.apply_rule_working_dir("D:\\Work\\Dir", window, cx));
+            let Action::Shell { command, working_dir, .. } = &this.draft.config.gestures[0].action else {
+                panic!("应为命令行动作");
+            };
+            assert_eq!(command, "\"C:\\Program Files\\My App\\run.bat\"");
+            assert_eq!(working_dir.as_deref(), Some("D:\\Work\\Dir"));
+            assert_eq!(this.action_workdir_input.read(cx).value().as_ref(), "D:\\Work\\Dir");
+            assert!(this.is_dirty());
+        });
+    });
+
+    // 触发角与摩擦边槽位动作同样支持回填与名称建议
+    h.click("nav-screen-edges").expect("切到触发角页");
+    h.click("screen-slot-right").expect("选中右边缘");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            let slot = ScreenSlot::Edge(ScreenEdge::Right);
+            this.draft.set_screen_action(slot, None);
+            this.reload_screen_editor(window, cx);
+            this.set_screen_action_kind(ActionKind::Launch, window, cx);
+            assert!(this.apply_screen_action_program("C:\\Apps\\Calc.exe", window, cx));
+            let binding = this.draft.config.screen_action(slot).cloned().expect("槽位动作缺失");
+            assert_eq!(binding.action, Action::Launch { command: "C:\\Apps\\Calc.exe".to_string() });
+            assert_eq!(binding.name.as_deref(), Some("Calc"), "槽位名称为空时建议程序名");
+            assert_eq!(this.screen_name_input.read(cx).value().as_ref(), "Calc");
+            this.set_screen_action_kind(ActionKind::Shell, window, cx);
+            assert!(this.apply_screen_working_dir("C:\\Work", window, cx));
+            let binding = this.draft.config.screen_action(slot).cloned().expect("槽位命令行动作缺失");
+            let Action::Shell { working_dir, .. } = &binding.action else { panic!("应为命令行动作") };
+            assert_eq!(working_dir.as_deref(), Some("C:\\Work"));
+            assert_eq!(this.screen_workdir_input.read(cx).value().as_ref(), "C:\\Work");
+        });
+    });
+
+    // 场景匹配路径回填；进程名为空才补，已有进程名不覆盖
+    h.click("nav-scenes").expect("切到场景页");
+    h.click_scene_row(2).expect("选中双匹配场景");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.scene_match_selected = 1;
+            this.draft.set_scene_match_field(2, 1, ScopeField::Process, String::new());
+            assert!(this.apply_scene_match_path_at(2, 1, "E:\\Tools\\helper.exe", window, cx));
+            let matcher = &this.draft.config.scenes[2].matches[1];
+            assert_eq!(matcher.path.as_deref(), Some("E:\\Tools\\helper.exe"));
+            assert_eq!(matcher.process.as_deref(), Some("helper.exe"));
+            assert!(this.apply_scene_match_path_at(2, 0, "E:\\Tools\\other.exe", window, cx));
+            let matcher = &this.draft.config.scenes[2].matches[0];
+            assert_eq!(matcher.path.as_deref(), Some("E:\\Tools\\other.exe"));
+            assert_eq!(matcher.process.as_deref(), Some("s2a.exe"), "已有进程名不应被覆盖");
+        });
+    });
+    h.draw(2);
+    let browse_path = h.bounds("scene-browse-path").expect("场景匹配路径缺少浏览按钮");
+    let detail = h.bounds("scene-detail").expect("缺少场景详情视口");
+    assert!(browse_path.right() <= detail.right() + px(0.5), "场景路径浏览按钮超出详情区：{browse_path:?}");
+
+    // 黑名单从程序选择框回填进程名；重复项不重复加
+    h.click("scene-blacklist").expect("选中黑名单场景");
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            assert_eq!(this.apply_blacklist_program("C:\\Games\\Hades.exe", cx), 1);
+            assert_eq!(this.apply_blacklist_program("C:\\Games\\HADES.EXE", cx), 0);
+            assert!(this.draft.blacklist().contains(&"Hades.exe".to_string()));
+            assert_eq!(this.apply_blacklist_program("C:\\Games\\Other.exe", cx), 1);
+        });
+    });
+    assert!(h.bounds("scene-blacklist-browse").is_some(), "黑名单缺少选择程序按钮");
+
+    // 测试页模拟路径回填
+    h.click("nav-test").expect("切到测试页");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            assert!(this.apply_test_path("C:\\Apps\\Mock.exe", window, cx));
+            assert_eq!(this.test_path.read(cx).value().as_ref(), "C:\\Apps\\Mock.exe");
+        });
+    });
+}
+
+#[gpui::test]
+async fn blacklist_long_process_names_stay_inside_narrow_detail(cx: &mut TestAppContext) {
+    let long_name = "very-long-process-name-for-a-browser-helper-component-with-many-words.exe";
+    let mut fixture = scene_fixture();
+    fixture.push_str(&format!("\n[general]\ndisabled_apps = [\"{long_name}\", \"java.exe\"]\n"));
+    let mut h = Harness::new_with_fixture(cx, 860., 760., fixture).await;
+    h.click("nav-scenes").expect("切到场景页");
+    h.click("scene-blacklist").expect("打开黑名单场景");
+    h.draw(2);
+    let detail = h.bounds("scene-detail").expect("缺少场景详情视口");
+    let chip = h.bounds("scene-blacklist-chip-0").expect("缺少第一个名单项");
+    assert!(chip.left() >= detail.left() - px(0.5) && chip.right() <= detail.right() + px(0.5), "长进程名溢出详情区：{chip:?} vs {detail:?}");
+    assert!(chip.size.width.as_f32() <= 321.0, "长进程名标签应受最大宽度约束");
+    for key in ["scene-blacklist-input", "scene-blacklist-browse", "scene-blacklist-add"] {
+        let bounds = h.bounds(key).unwrap_or_else(|| panic!("缺少 {key}"));
+        assert!(bounds.left() >= detail.left() - px(0.5) && bounds.right() <= detail.right() + px(0.5), "{key} 超出窄窗详情区");
+    }
+    let input = h.bounds("scene-blacklist-input").unwrap();
+    let browse = h.bounds("scene-blacklist-browse").unwrap();
+    let add = h.bounds("scene-blacklist-add").unwrap();
+    assert!(input.right() <= browse.left() + px(0.5) && browse.right() <= add.left() + px(0.5), "黑名单添加区控件重叠");
+    h.click_detail("scene-blacklist-remove-0").expect("删除长进程名");
+    h.draw(2);
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).draft.blacklist().to_vec()), vec!["java.exe".to_string()]);
+    assert!(h.bounds("scene-blacklist-chip-0").is_some());
+}
+
+#[gpui::test]
+async fn gesture_right_click_works_across_whole_row_and_locates_scenes(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., context_fixture(0)).await;
+    // 保留搜索、选中和未保存草稿，右键不得破坏
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.config.gestures[0].name = Some("改过的全局".to_string());
+            this.draft.query = "场景".to_string();
+            this.draft.refresh();
+            this.search.update(cx, |state, cx| state.set_value("场景", window, cx));
+            this.select_raw(1, window, cx);
+            this.note_draft_changed();
+            cx.notify();
+        });
+    });
+    h.draw(2);
+    let row = h.bounds("gesture-row-1").expect("缺少场景手势行");
+    for fraction in [0.02f32, 0.12, 0.30, 0.55, 0.72, 0.88, 0.985] {
+        let pos = point(
+            px(row.left().as_f32() + row.size.width.as_f32() * fraction),
+            row.center().y,
+        );
+        h.right_click_at(pos);
+        h.cx.update(|_, cx| {
+            let shell = h.shell.read(cx);
+            assert!(matches!(shell.context_menu, Some(ContextMenu::Gesture { raw: 1, .. })), "行内 {fraction} 处右键未弹出手势菜单");
+            assert_eq!(shell.draft.selected(), Some(1), "右键不应改变选中");
+            assert_eq!(shell.draft.query, "场景", "右键不应清掉搜索");
+            assert!(shell.is_dirty(), "右键不应清掉未保存草稿");
+            assert_eq!(shell.draft.config.gestures[0].name.as_deref(), Some("改过的全局"));
+        });
+        assert!(h.bounds("context-goto-scene").is_some(), "绑定场景的手势菜单应有定位场景入口");
+        h.cx.simulate_keystrokes("escape");
+        h.draw(2);
+    }
+    // 真正点击菜单项跳转场景
+    h.right_click("gesture-row-1").expect("再次右键场景手势");
+    h.click("context-goto-scene").expect("点击定位场景");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert_eq!(shell.scene_selected, 0, "应选中 s2 场景");
+        assert_eq!(shell.draft.selected(), Some(1), "跳转后手势选中保留");
+        assert_eq!(shell.draft.query, "场景", "搜索保留");
+        assert!(shell.is_dirty());
+        assert!(shell.status.contains("已定位到场景"), "缺少定位反馈：{}", shell.status);
+        assert!(shell.context_menu.is_none());
+    });
+    assert_eq!(h.process_input(), "s2a.exe");
+
+    // 全局手势：不静默，菜单明确提示并打开场景页说明未绑定
+    h.click("nav-gestures").expect("回到手势页");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.query.clear();
+            this.draft.refresh();
+            this.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            cx.notify();
+        });
+    });
+    h.draw(2);
+    let row0 = h.bounds("gesture-row-0").expect("缺少全局手势行");
+    // 右击最右侧启用开关所在区域也必须弹出菜单
+    let right_pos = point(px(row0.right().as_f32() - 15.0), row0.center().y);
+    h.right_click_at(right_pos);
+    h.cx.update(|_, cx| {
+        assert!(matches!(h.shell.read(cx).context_menu, Some(ContextMenu::Gesture { raw: 0, .. })));
+    });
+    assert!(h.bounds("context-open-scenes").is_some());
+    h.click("context-open-scenes").expect("打开场景页");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert!(shell.status.contains("未绑定场景"), "缺少未绑定提示：{}", shell.status);
+        assert!(shell.status.contains("全局手势"), "应说明全局手势：{}", shell.status);
+    });
+
+    // 无显式 scene、但按应用范围匹配到场景的手势：定位匹配场景，并说明多场景取首个
+    let app_fixture = String::from(
+        "[[scenes]]\nid = \"s2\"\nname = \"浏览器\"\nmatch = [{ process = \"s2a.exe\" }]\n\n[[scenes]]\nid = \"s20\"\nname = \"备用浏览器\"\nmatch = [{ process = \"s2a.exe\" }]\n\n[[gestures]]\nstroke = [\"E\"]\nname = \"按应用启动\"\napp = { process = \"s2a.exe\" }\naction = { type = \"keys\", sequence = [\"ctrl\", \"x\"] }\n",
+    );
+    let mut app = Harness::new_with_fixture(cx, 1200., 780., app_fixture).await;
+    app.right_click("gesture-row-0").expect("右键按应用手势");
+    assert!(app.bounds("context-goto-scene").is_some(), "按应用匹配到场景时应提供定位入口");
+    app.click("context-goto-scene").expect("定位匹配场景");
+    app.cx.update(|_, cx| {
+        let shell = app.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert_eq!(shell.scene_selected, 0, "多个匹配场景应按顺序定位首个");
+        assert!(shell.status.contains("匹配的场景"), "缺少按应用匹配说明：{}", shell.status);
+        assert!(shell.status.contains("共 2 个匹配场景"), "多场景应说明取首个：{}", shell.status);
     });
 }
 

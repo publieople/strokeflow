@@ -117,6 +117,40 @@ fn isolated_test_env() -> bool {
     std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some()
 }
 
+
+/// 自绘标题栏窗口控件的配色：深/浅主题、激活/失焦、普通/关闭按钮。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitlebarColors {
+    pub background: Hsla,
+    pub foreground: Hsla,
+    pub hover_foreground: Hsla,
+    pub hover_background: Hsla,
+    pub active_background: Hsla,
+}
+
+pub fn titlebar_colors(dark: bool, active: bool, is_close: bool) -> TitlebarColors {
+    let p = palette(dark);
+    let foreground = if active { p.text_secondary } else { p.text_muted };
+    let on_filled: Hsla = if dark { rgb(0x0B1018).into() } else { rgb(0xFFFFFF).into() };
+    if is_close {
+        TitlebarColors {
+            background: p.sidebar,
+            foreground,
+            hover_foreground: on_filled,
+            hover_background: p.danger,
+            active_background: p.danger.opacity(0.85),
+        }
+    } else {
+        TitlebarColors {
+            background: p.sidebar,
+            foreground,
+            hover_foreground: p.text,
+            hover_background: p.hover,
+            active_background: p.selection,
+        }
+    }
+}
+
 /// 减少动态效果：正常只跟随系统；隔离测试可用 STROKEFLOW_TEST_REDUCE_MOTION 模拟，不改系统设置。
 pub fn motion_enabled() -> bool {
     if isolated_test_env() && std::env::var_os("STROKEFLOW_TEST_REDUCE_MOTION").is_some() {

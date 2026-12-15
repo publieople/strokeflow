@@ -14,10 +14,13 @@ use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gesture_core::action::Action;
 use gesture_core::direction::Direction;
 use gpui::{
-    Animation, AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, canvas, point, ScrollHandle,
-    IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy, SharedString, Styled as _, Subscription,
-    Size, TitlebarOptions, Transformation, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div,
-    ease_out_quint, prelude::*, px, radians, rgb, rgba, size, svg, uniform_list,
+    Anchor, Animation, AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity,
+    FocusHandle, Focusable as _, Hsla, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Render, Role, ScrollDelta, ScrollEvent,
+    ScrollHandle, ScrollSource, ScrollStrategy, SharedString, Size, Styled as _, Subscription, TitlebarOptions,
+    TouchPhase, Transformation, UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions,
+    anchored, canvas, deferred, div, ease_out_quint, point, prelude::*, px, radians, rgb, rgba, size, svg,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Root, Sizable, StyledExt as _,
@@ -25,7 +28,6 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
     switch::Switch,
-    TitleBar,
 };
 
 use strokeflow_settings_core as settings;
@@ -122,34 +124,133 @@ fn brand_logo(image: Option<&Arc<gpui::RenderImage>>, fallback_color: Hsla, size
         .into_any_element()
 }
 
-/// 无边框窗口的自定义标题栏：品牌图标 + 标题在左，最小化/最大化(还原)/关闭由 TitleBar 画在右。
-/// Windows 上拖动、双击最大化/还原、边缘缩放和按钮命中都走原生命中测试与窗口消息。
+/// 自绘标题栏用的矢量图标（不依赖资产源或字体图标，纯 alpha 蒙版上色）。
+const ICON_TITLEBAR_MINIMIZE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><rect x="2.5" y="7.25" width="11" height="1.5" rx="0.75" fill="#000"/></svg>"##;
+const ICON_TITLEBAR_MAXIMIZE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><rect x="2.75" y="2.75" width="10.5" height="10.5" rx="1.2" fill="none" stroke="#000" stroke-width="1.5"/></svg>"##;
+const ICON_TITLEBAR_RESTORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M5.25 3.25h7.25v7.25" fill="none" stroke="#000" stroke-width="1.5" stroke-linejoin="round"/><rect x="3" y="5.25" width="8" height="8" rx="1.1" fill="none" stroke="#000" stroke-width="1.5"/></svg>"##;
+const ICON_TITLEBAR_CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"/></svg>"##;
+
+/// 最大化/还原按钮根据窗口状态切换文案与图标。
+fn titlebar_maximize_control(maximized: bool) -> (&'static str, &'static [u8]) {
+    if maximized {
+        ("还原", ICON_TITLEBAR_RESTORE)
+    } else {
+        ("最大化", ICON_TITLEBAR_MAXIMIZE)
+    }
+}
+
+/// 无边框窗口的自定义标题栏：品牌图标 + 标题在左，右侧自绘最小化/最大化(还原)/关闭。
+/// 图标用内嵌 SVG，不依赖资产源；Windows 上拖动、双击最大化/还原、边缘缩放和按钮命中
+/// 都通过窗口命中区域走系统原生消息。
 fn window_title_bar(
     logo: Option<&Arc<gpui::RenderImage>>,
     title: &'static str,
+    window: &Window,
     cx: &App,
+    probe: Option<&Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>>>,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    TitleBar::new()
-        .bg(theme.sidebar)
-        .border_color(theme.border)
+    let dark = theme.is_dark();
+    let active = window.is_window_active();
+    let maximized = window.is_maximized();
+    let title_ink = if active { theme.foreground } else { theme.muted_foreground };
+    let probe_map = probe.and_then(|map| map.clone());
+    let bar_colors = crate::theme::titlebar_colors(dark, active, false);
+
+    let drag = div()
+        .id("titlebar-drag")
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .window_control_area(WindowControlArea::Drag)
+        .child(brand_logo(logo, theme.primary, 17.))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
                 .min_w(px(0.))
-                .child(brand_logo(logo, theme.primary, 17.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child(title),
-                ),
+                .truncate()
+                .text_size(px(12.5))
+                .font_semibold()
+                .text_color(title_ink)
+                .child(title),
         )
+        .child(probe_overlay_for(&probe_map, "titlebar-drag"));
+    #[cfg(not(target_os = "windows"))]
+    let drag = drag.on_double_click(|_, window, _| window.zoom_window());
+
+    let mut controls = div().flex().flex_none().items_center().h_full();
+    let buttons: [(&'static str, &'static str, &'static [u8], WindowControlArea, bool); 3] = [
+        ("titlebar-minimize", "最小化", ICON_TITLEBAR_MINIMIZE, WindowControlArea::Min, false),
+        (
+            "titlebar-maximize",
+            titlebar_maximize_control(maximized).0,
+            titlebar_maximize_control(maximized).1,
+            WindowControlArea::Max,
+            false,
+        ),
+        ("titlebar-close", "关闭", ICON_TITLEBAR_CLOSE, WindowControlArea::Close, true),
+    ];
+    for (id, label, icon_bytes, area, is_close) in buttons {
+        let colors = crate::theme::titlebar_colors(dark, active, is_close);
+        let fg = colors.foreground;
+        let hover_fg = colors.hover_foreground;
+        let hover_bg = colors.hover_background;
+        let active_bg = colors.active_background;
+        let group: SharedString = format!("{id}-group").into();
+        let icon_group = group.clone();
+        let btn = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .relative()
+            .group(group)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(TITLEBAR_CONTROL_WIDTH))
+            .h_full()
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+            .active(move |style| style.bg(active_bg).text_color(hover_fg))
+            .child(
+                svg()
+                    .data(icon_bytes)
+                    .size(px(14.))
+                    .text_color(fg)
+                    .group_hover(icon_group, move |style| style.text_color(hover_fg)),
+            )
+            .child(probe_overlay_for(&probe_map, id))
+            .window_control_area(area);
+        #[cfg(not(target_os = "windows"))]
+        let btn = btn.on_click(move |_, window, _| match area {
+            WindowControlArea::Min => window.minimize_window(),
+            WindowControlArea::Max => window.zoom_window(),
+            WindowControlArea::Close => window.remove_window(),
+            WindowControlArea::Drag => {}
+        });
+        controls = controls.child(btn);
+    }
+
+    div()
+        .id("window-titlebar")
+        .relative()
+        .w_full()
+        .h(px(TITLEBAR_HEIGHT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .bg(bar_colors.background)
+        .text_color(title_ink)
+        .child(drag)
+        .child(controls)
+        .child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(theme.border))
+        .child(probe_overlay_for(&probe_map, "titlebar"))
 }
 
 fn tone(dark: bool, dark_color: u32, light_color: u32) -> Hsla {
@@ -471,6 +572,16 @@ fn anim_normal(cx: &App) -> Animation {
 }
 
 const ELEVATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 自绘无边框标题栏与窗口控件尺寸（逻辑像素）。
+const TITLEBAR_HEIGHT: f32 = 34.0;
+const TITLEBAR_CONTROL_WIDTH: f32 = 46.0;
+/// 表单行左侧标签列的固定宽度与字段起点，保证下拉/按钮展开不推动标签列。
+const FORM_LABEL_WIDTH: f32 = 64.0;
+const FORM_LABEL_GAP: f32 = 8.0;
+const FORM_FIELD_OFFSET: f32 = FORM_LABEL_WIDTH + FORM_LABEL_GAP;
+/// 下拉弹出层自身宽度的上下限，与触发控件宽度解耦但跟随其位置。
+const POPUP_WIDTH_MIN: f32 = 180.0;
+const POPUP_WIDTH_MAX: f32 = 360.0;
 static TEST_RECORD_LOCK: Mutex<()> = Mutex::new(());
 static TEST_RECORD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -1295,6 +1406,9 @@ pub struct AppShell {
     scene_name_input: Entity<InputState>,
     scene_inputs: Vec<(ScopeField, Entity<InputState>)>,
     blacklist_input: Entity<InputState>,
+    action_workdir_input: Entity<InputState>,
+    screen_workdir_input: Entity<InputState>,
+    popover_anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     test: TestPanel,
     test_process: Entity<InputState>,
     test_path: Entity<InputState>,
@@ -1414,6 +1528,41 @@ fn probe_overlay_for(
     .top_0()
     .left_0()
     .size_full()
+    .into_any_element()
+}
+
+/// 启动应用选择文件后建议的动作名：取文件名去掉扩展名；没有文件名就用原文。
+fn launch_suggestion_name(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name).trim();
+    if stem.is_empty() { name.to_string() } else { stem.to_string() }
+}
+
+/// 命令行动作里填入程序路径时加引号，避免带空格的路径被 cmd 拆开。
+fn shell_program_command(path: &str) -> String {
+    format!("\"{}\"", path.trim().trim_matches('"'))
+}
+
+/// 下拉菜单宽度只由自身约束决定：跟随触发控件宽度上下限，不反过来撑开父容器。
+fn popup_menu_width(anchor_width: f32) -> f32 {
+    anchor_width.clamp(POPUP_WIDTH_MIN, POPUP_WIDTH_MAX)
+}
+
+/// 把弹出层延迟绘制到窗口层并用锚点定位；不占文档流、不被滚动容器裁切。
+fn anchored_popup(anchor: Option<Bounds<Pixels>>, width: Pixels, child: impl IntoElement) -> gpui::AnyElement {
+    let Some(target) = anchor else {
+        return div().into_any_element();
+    };
+    deferred(
+        anchored()
+            .anchor(Anchor::TopLeft)
+            .attach(target, Anchor::BottomLeft)
+            .offset(point(px(0.), px(3.)))
+            .snap_to_window_with_margin(px(8.))
+            .child(div().w(width).child(child)),
+    )
+    .with_priority(gpui_base::POPUP_PRIORITY)
     .into_any_element()
 }
 
@@ -1610,21 +1759,23 @@ impl AppShell {
 
     /// 选中规则或切换动作/范围种类后，把编辑器的表单值同步回输入框。
     fn sync_rule_editor_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let (action_text, action_editable, path, process, title) = match self.draft.editor.as_ref() {
+        let (action_text, action_editable, workdir, path, process, title) = match self.draft.editor.as_ref() {
             Some(editor) => {
                 let field = action_field(editor.action.kind());
                 (
                     field.map(|field| editor.action.text(field).to_string()).unwrap_or_default(),
                     field.is_some(),
+                    editor.action.working_dir().to_string(),
                     editor.scope.field(ScopeField::Path).to_string(),
                     editor.scope.field(ScopeField::Process).to_string(),
                     editor.scope.field(ScopeField::Title).to_string(),
                 )
             }
-            None => (String::new(), false, String::new(), String::new(), String::new()),
+            None => (String::new(), false, String::new(), String::new(), String::new(), String::new()),
         };
         let _ = action_editable;
         self.action_input.update(cx, |state, cx| state.set_value(action_text, window, cx));
+        self.action_workdir_input.update(cx, |state, cx| state.set_value(workdir, window, cx));
         self.scope_path.update(cx, |state, cx| state.set_value(path, window, cx));
         self.scope_process.update(cx, |state, cx| state.set_value(process, window, cx));
         self.scope_title.update(cx, |state, cx| state.set_value(title, window, cx));
@@ -1635,7 +1786,7 @@ impl AppShell {
     }
 
     fn clear_action_editor_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in [&self.action_input, &self.scope_path, &self.scope_process, &self.scope_title] {
+        for input in [&self.action_input, &self.action_workdir_input, &self.scope_path, &self.scope_process, &self.scope_title] {
             input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
     }
@@ -1969,6 +2120,34 @@ impl AppShell {
         cx.notify();
     }
 
+    fn on_action_workdir_change(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.draft.editor.clone() else { return };
+        if editor.action.kind() != ActionKind::Shell {
+            return;
+        }
+        let value = self.action_workdir_input.read(cx).value().to_string();
+        let action = editor.action.with_working_dir(value);
+        self.draft.set_action(action);
+        if let Some(raw) = self.active_selected() {
+            self.mark_rule_dirty(raw);
+        }
+        self.note_draft_changed();
+        match self.draft.editor.as_ref().and_then(|editor| editor.action_error.clone()) {
+            Some(error) => self.set_status(format!("动作还没写好：{error}"), StatusKind::Error),
+            None => self.set_status("有未保存的改动", StatusKind::Info),
+        }
+        cx.notify();
+    }
+
+    fn on_screen_workdir_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.screen_action.clone() else { return };
+        if action.kind() != ActionKind::Shell {
+            return;
+        }
+        let value = self.screen_workdir_input.read(cx).value().to_string();
+        self.apply_screen_action_draft(action.with_working_dir(value), window, cx);
+    }
+
     fn set_rule_action_kind(&mut self, kind: ActionKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.draft.editor.as_ref() else { return };
         if editor.action.kind() == kind {
@@ -2049,6 +2228,276 @@ impl AppShell {
                 }
                 Ok(None) => this.set_status("没有选择文件", StatusKind::Info),
                 Err(error) => this.set_status(format!("浏览失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    // ── 原生文件/目录选择回填（对话框由 run_async 在后台线程打开，测试直接调 apply_*） ──
+
+    fn apply_rule_action_program(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let Some(editor) = self.draft.editor.clone() else { return false };
+        let Some(raw) = self.active_selected() else { return false };
+        let kind = editor.action.kind();
+        let (updated, suggested_name) = match kind {
+            ActionKind::Launch => (editor.action.with_text(ActionField::Command, path.to_string()), Some(launch_suggestion_name(path))),
+            ActionKind::Shell => (editor.action.with_text(ActionField::Command, shell_program_command(path)), None),
+            _ => return false,
+        };
+        self.draft.set_action(updated);
+        if let Some(name) = suggested_name.filter(|name| !name.is_empty()) {
+            let empty = self
+                .draft
+                .config
+                .gestures
+                .get(raw)
+                .and_then(|rule| rule.name.clone())
+                .is_none_or(|current| current.trim().is_empty());
+            if empty {
+                self.draft.set_name(name.clone());
+                self.name.update(cx, |state, cx| state.set_value(name, window, cx));
+            }
+        }
+        self.mark_rule_dirty(raw);
+        self.note_draft_changed();
+        self.sync_rule_editor_inputs(window, cx);
+        self.set_status(
+            if kind == ActionKind::Launch { "已填入所选程序" } else { "已填入所选程序（原命令已替换，可继续补充参数）" },
+            StatusKind::Ok,
+        );
+        cx.notify();
+        true
+    }
+
+    fn apply_rule_working_dir(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let Some(editor) = self.draft.editor.clone() else { return false };
+        if editor.action.kind() != ActionKind::Shell {
+            return false;
+        }
+        let Some(raw) = self.active_selected() else { return false };
+        self.draft.set_action(editor.action.with_working_dir(path.to_string()));
+        self.mark_rule_dirty(raw);
+        self.note_draft_changed();
+        self.sync_rule_editor_inputs(window, cx);
+        self.set_status("已填入命令行工作目录", StatusKind::Ok);
+        cx.notify();
+        true
+    }
+
+    fn apply_screen_action_program(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let Some(slot) = self.screen_slot else { return false };
+        let Some(action) = self.screen_action.clone() else { return false };
+        let kind = action.kind();
+        let (updated, suggested) = match kind {
+            ActionKind::Launch => (action.with_text(ActionField::Command, path.to_string()), Some(launch_suggestion_name(path))),
+            ActionKind::Shell => (action.with_text(ActionField::Command, shell_program_command(path)), None),
+            _ => return false,
+        };
+        let name_empty = self.screen_name_input.read(cx).value().trim().is_empty();
+        self.apply_screen_action_draft(updated, window, cx);
+        if let Some(name) = suggested.filter(|name| !name.is_empty()).filter(|_| name_empty) {
+            if let Some(binding) = self.draft.config.screen_action(slot).cloned() {
+                self.draft.set_screen_action(slot, Some(ScreenAction { name: Some(name.clone()), action: binding.action }));
+                self.screen_name_input.update(cx, |state, cx| state.set_value(name, window, cx));
+                self.note_draft_changed();
+                self.sync_screen_action_input(window, cx);
+            }
+        }
+        self.set_status(
+            if kind == ActionKind::Launch { "已填入所选程序" } else { "已填入所选程序（原命令已替换，可继续补充参数）" },
+            StatusKind::Ok,
+        );
+        cx.notify();
+        true
+    }
+
+    fn apply_screen_working_dir(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let Some(action) = self.screen_action.clone() else { return false };
+        if action.kind() != ActionKind::Shell {
+            return false;
+        }
+        self.apply_screen_action_draft(action.with_working_dir(path.to_string()), window, cx);
+        self.set_status("已填入命令行工作目录", StatusKind::Ok);
+        cx.notify();
+        true
+    }
+
+    fn apply_scene_match_path_at(
+        &mut self,
+        scene_index: usize,
+        match_index: usize,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let Some(matcher) = self
+            .draft
+            .config
+            .scenes
+            .get(scene_index)
+            .and_then(|scene| scene.matches.get(match_index))
+        else {
+            return false;
+        };
+        let fill_process = matcher.process.as_deref().is_none_or(|process| process.trim().is_empty());
+        self.draft.set_scene_match_field(scene_index, match_index, ScopeField::Path, path.to_string());
+        if fill_process {
+            let process = model::process_of(path);
+            if !process.is_empty() {
+                self.draft.set_scene_match_field(scene_index, match_index, ScopeField::Process, process);
+            }
+        }
+        self.note_draft_changed();
+        if self.scene_selected == scene_index && self.scene_match_selected == match_index {
+            self.sync_scene_inputs(window, cx);
+        }
+        self.set_status("已填入所选程序路径", StatusKind::Ok);
+        cx.notify();
+        true
+    }
+
+    /// 黑名单从程序选择框回填进程名，保留手动输入多进程名的能力。
+    fn apply_blacklist_program(&mut self, path: &str, cx: &mut Context<Self>) -> usize {
+        let name = model::process_of(path.trim().trim_matches('"'));
+        if name.is_empty() {
+            return 0;
+        }
+        let added = self.draft.add_disabled_apps(&name);
+        if added > 0 {
+            self.note_draft_changed();
+            self.set_status(format!("黑名单场景已加入 {name}（底栏「保存」后生效）"), StatusKind::Info);
+        } else {
+            self.set_status(format!("名单里已经有 {name}"), StatusKind::Warn);
+        }
+        cx.notify();
+        added
+    }
+
+    fn apply_test_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        self.test_path.update(cx, |state, cx| state.set_value(path.to_string(), window, cx));
+        self.on_test_window_change(TestWindowField::Path, cx);
+        true
+    }
+
+    fn browse_rule_action_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.draft.editor.as_ref().map(|editor| editor.action.kind()) else { return };
+        if !matches!(kind, ActionKind::Launch | ActionKind::Shell) {
+            return;
+        }
+        self.run_async(window, cx, settings::browse_program, |this, result, window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_rule_action_program(&path, window, cx);
+                }
+                Ok(None) => this.set_status("没有选择程序（已保留原内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择程序失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn browse_rule_working_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_async(window, cx, settings::browse_folder, |this, result, window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_rule_working_dir(&path, window, cx);
+                }
+                Ok(None) => this.set_status("没有选择目录（已保留原内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择目录失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn browse_screen_action_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.screen_action.as_ref().map(|action| action.kind()) else { return };
+        if !matches!(kind, ActionKind::Launch | ActionKind::Shell) {
+            return;
+        }
+        self.run_async(window, cx, settings::browse_program, |this, result, window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_screen_action_program(&path, window, cx);
+                }
+                Ok(None) => this.set_status("没有选择程序（已保留原内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择程序失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn browse_screen_working_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_async(window, cx, settings::browse_folder, |this, result, window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_screen_working_dir(&path, window, cx);
+                }
+                Ok(None) => this.set_status("没有选择目录（已保留原内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择目录失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn browse_scene_match_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (scene_index, match_index) = (self.scene_selected, self.scene_match_selected);
+        self.run_async(window, cx, settings::browse_program, move |this, result, window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_scene_match_path_at(scene_index, match_index, &path, window, cx);
+                }
+                Ok(None) => this.set_status("没有选择程序（已保留原内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择程序失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn browse_blacklist_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_async(window, cx, settings::browse_program, |this, result, _window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_blacklist_program(&path, cx);
+                }
+                Ok(None) => this.set_status("没有选择程序（已保留输入框内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择程序失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    fn browse_test_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_async(window, cx, settings::browse_program, |this, result, window, cx| {
+            match result {
+                Ok(Some(path)) => {
+                    this.apply_test_path(&path, window, cx);
+                }
+                Ok(None) => this.set_status("没有选择程序（已保留原内容）", StatusKind::Info),
+                Err(error) => this.set_status(format!("选择程序失败：{error}"), StatusKind::Error),
             }
             cx.notify();
         });
@@ -2825,7 +3274,9 @@ impl AppShell {
             .as_ref()
             .and_then(|action| action_field(action.kind()).map(|field| action.text(field).to_string()))
             .unwrap_or_default();
+        let workdir = self.screen_action.as_ref().map(|action| action.working_dir().to_string()).unwrap_or_default();
         self.screen_action_input.update(cx, |state, cx| state.set_value(text, window, cx));
+        self.screen_workdir_input.update(cx, |state, cx| state.set_value(workdir, window, cx));
     }
 
     /// 从草稿配置（或该槽位尚未解决的非法草稿）重新装填右侧的动作编辑区。
@@ -2961,8 +3412,10 @@ impl AppShell {
         let task = App::open_window(cx, options, move |window, cx| {
             let view = cx.new(|cx| OnboardingWindow::new(config, config_path, logo, animations, cx));
             let bounds_subscription = view.update(cx, |_, cx| cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+            let activation_subscription = view.update(cx, |_, cx| cx.observe_window_activation(window, |_, _, cx| cx.notify()));
             view.update(cx, |this, cx| {
                 this._bounds_subscription = Some(bounds_subscription);
+                this._activation_subscription = Some(activation_subscription);
                 cx.notify();
             });
             let weak = view.downgrade();
@@ -3027,54 +3480,92 @@ impl AppShell {
         }
     }
 
-    /// 手势行右键：跳到场景页并定位到该手势所属场景/匹配位置；未绑定场景时给出明确说明。
+    /// 找出手势对应的场景与匹配下标：优先显式绑定场景；未绑定时按手势的按应用范围
+    /// 找匹配的场景（多条命中时按配置顺序返回，调用方定位首个并说明）。
+    fn gesture_scene_targets(&self, rule: &GestureRule) -> Vec<(usize, usize)> {
+        let scenes = &self.draft.config.scenes;
+        if let Some(id) = &rule.scene {
+            return scenes
+                .iter()
+                .position(|scene| &scene.id == id)
+                .map(|index| {
+                    let match_count = scenes[index].matches.len();
+                    let match_index = rule
+                        .app
+                        .as_ref()
+                        .and_then(|app| scenes[index].matches.iter().position(|item| item == app))
+                        .unwrap_or(0)
+                        .min(match_count.saturating_sub(1));
+                    vec![(index, match_index)]
+                })
+                .unwrap_or_default();
+        }
+        let Some(app) = &rule.app else { return Vec::new() };
+        scenes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, scene)| {
+                scene
+                    .matches
+                    .iter()
+                    .position(|matcher| matcher == app || gesture_core::config::matchers_overlap(matcher, app))
+                    .map(|match_index| (index, match_index))
+            })
+            .collect()
+    }
+
+    /// 手势行右键：跳到场景页并定位到该手势所属/匹配的场景；未绑定场景时给出明确说明。
     fn jump_gesture_to_scene(&mut self, raw: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         let Some(rule) = self.draft.config.gestures.get(raw).cloned() else { return };
-        let Some(scene_id) = rule.scene.clone() else {
+        let targets = self.gesture_scene_targets(&rule);
+        if let Some(&(index, match_index)) = targets.first() {
+            let total_targets = targets.len();
+            let is_explicit = rule.scene.is_some();
+            let match_count = self.draft.config.scenes[index].matches.len();
+            let name = {
+                let scene = &self.draft.config.scenes[index];
+                if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() }
+            };
             self.select_page(Page::Scenes, cx);
-            let scene_count = self.draft.config.scenes.len();
-            if scene_count == 0 {
-                self.scene_selected = 0;
-                self.scene_match_selected = 0;
-                self.set_status("该手势是全局手势，未绑定场景；当前还没有场景", StatusKind::Warn);
+            self.scene_selected = index;
+            self.scene_match_selected = match_index;
+            self.scene_blacklist_selected = false;
+            self.sync_scene_inputs(window, cx);
+            self.scene_list_scroll.scroll_to_item(index);
+            let match_note = if match_count > 0 { format!("（匹配 {} / {match_count}）", match_index + 1) } else { String::new() };
+            let status = if is_explicit {
+                format!("已定位到场景「{name}」{match_note}")
+            } else if total_targets > 1 {
+                format!("已定位到与手势应用匹配的场景「{name}」{match_note}；共 {total_targets} 个匹配场景，已定位首个")
             } else {
-                self.scene_selected = self.scene_selected.min(scene_count - 1);
-                let match_count = self.draft.config.scenes[self.scene_selected].matches.len();
-                self.scene_match_selected = self.scene_match_selected.min(match_count.saturating_sub(1));
-                self.sync_scene_inputs(window, cx);
-                self.set_status("该手势是全局手势，未绑定场景；已打开场景页", StatusKind::Info);
-            }
+                format!("已定位到与手势应用匹配的场景「{name}」{match_note}")
+            };
+            self.set_status(status, StatusKind::Info);
             cx.notify();
             return;
-        };
-        let Some(index) = self.draft.config.scenes.iter().position(|scene| scene.id == scene_id) else {
-            self.select_page(Page::Scenes, cx);
-            self.set_status(format!("该手势绑定的场景「{scene_id}」已不存在"), StatusKind::Warn);
-            cx.notify();
-            return;
-        };
-        let match_count = self.draft.config.scenes[index].matches.len();
-        let match_index = rule
-            .app
-            .as_ref()
-            .and_then(|app| self.draft.config.scenes[index].matches.iter().position(|item| item == app))
-            .unwrap_or(0)
-            .min(match_count.saturating_sub(1));
-        let name = {
-            let scene = &self.draft.config.scenes[index];
-            if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() }
-        };
+        }
         self.select_page(Page::Scenes, cx);
-        self.scene_selected = index;
-        self.scene_match_selected = match_index;
-        self.scene_blacklist_selected = false;
-        self.sync_scene_inputs(window, cx);
-        self.scene_list_scroll.scroll_to_item(index);
-        self.set_status(
-            format!("已定位到场景「{name}」{}", if match_count > 0 { format!("（匹配 {} / {match_count}）", match_index + 1) } else { String::new() }),
-            StatusKind::Info,
-        );
+        let scene_count = self.draft.config.scenes.len();
+        if scene_count == 0 {
+            self.scene_selected = 0;
+            self.scene_match_selected = 0;
+            self.set_status("该手势未绑定场景；当前还没有场景", StatusKind::Warn);
+        } else {
+            self.scene_selected = self.scene_selected.min(scene_count - 1);
+            let match_count = self.draft.config.scenes[self.scene_selected].matches.len();
+            self.scene_match_selected = self.scene_match_selected.min(match_count.saturating_sub(1));
+            self.scene_blacklist_selected = false;
+            self.sync_scene_inputs(window, cx);
+            let status = if let Some(missing) = rule.scene.as_deref() {
+                format!("该手势绑定的场景「{missing}」已不存在；已打开场景页")
+            } else if rule.app.is_some() {
+                "该手势按应用生效，未绑定场景；没有找到匹配该应用的场景，已打开场景页".to_string()
+            } else {
+                "该手势是全局手势，未绑定场景；已打开场景页".to_string()
+            };
+            self.set_status(status, StatusKind::Warn);
+        }
         cx.notify();
     }
 
@@ -3174,20 +3665,32 @@ impl AppShell {
         match menu {
             ContextMenu::Gesture { raw, .. } => {
                 let rule = self.draft.config.gestures.get(*raw).cloned();
-                let scene_id = rule.as_ref().and_then(|rule| rule.scene.clone());
-                let scene = scene_id.as_ref().and_then(|id| {
-                    self.draft
-                        .config
-                        .scenes
-                        .iter()
-                        .find(|scene| &scene.id == id)
-                        .map(|scene| (scene.id.clone(), if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() }))
-                });
-                match (rule.as_ref(), scene_id.as_ref(), scene) {
-                    (Some(_), Some(_), Some((_, scene_name))) => {
-                        menu_card = menu_card.child(self.context_menu_header(format!("手势 · {}", rule.as_ref().and_then(|rule| rule.name.clone()).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "未命名".to_string())), cx));
+                let targets = rule.as_ref().map(|rule| self.gesture_scene_targets(rule)).unwrap_or_default();
+                let header_name = rule
+                    .as_ref()
+                    .and_then(|rule| rule.name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "未命名".to_string());
+                match (rule.as_ref(), targets.first().copied()) {
+                    (Some(rule), Some((scene_index, _))) => {
+                        let scene_name = self
+                            .draft
+                            .config
+                            .scenes
+                            .get(scene_index)
+                            .map(|scene| if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() })
+                            .unwrap_or_else(|| "场景".to_string());
+                        let total_targets = targets.len();
+                        menu_card = menu_card.child(self.context_menu_header(format!("手势 · {header_name}"), cx));
                         let view_jump = view.clone();
                         let raw_index = *raw;
+                        let label = if rule.scene.is_some() {
+                            format!("在场景页定位「{scene_name}」")
+                        } else if total_targets > 1 {
+                            format!("在场景页定位匹配场景「{scene_name}」（共 {total_targets} 个，取首个）")
+                        } else {
+                            format!("在场景页定位匹配场景「{scene_name}」")
+                        };
                         menu_card = menu_card.child(self.probed(
                             "context-goto-scene",
                             div()
@@ -3206,15 +3709,22 @@ impl AppShell {
                                 .text_color(theme.foreground)
                                 .hover(move |style| style.bg(crate::theme::hover(dark)))
                                 .child(icon(ICON_SCENES, 14., theme.primary))
-                                .child(div().min_w(px(0.)).truncate().child(format!("在场景页定位「{scene_name}」")))
+                                .child(div().min_w(px(0.)).truncate().child(label))
                                 .on_click(move |_, window, cx| {
                                     view_jump.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
                                 }),
                         ));
                     }
-                    (Some(_), Some(missing), None) => {
-                        menu_card = menu_card.child(self.context_menu_header("手势".to_string(), cx));
-                        menu_card = menu_card.child(self.context_menu_disabled(format!("绑定的场景「{missing}」已不存在"), cx));
+                    (Some(rule), None) => {
+                        menu_card = menu_card.child(self.context_menu_header(format!("手势 · {header_name}"), cx));
+                        let note = if let Some(missing) = rule.scene.as_deref() {
+                            format!("绑定的场景「{missing}」已不存在")
+                        } else if rule.app.is_some() {
+                            "按应用生效 · 未绑定场景，也没有匹配该应用的场景".to_string()
+                        } else {
+                            "全局手势 · 未绑定场景".to_string()
+                        };
+                        menu_card = menu_card.child(self.context_menu_disabled(note, cx));
                         let view_open = view.clone();
                         let raw_index = *raw;
                         menu_card = menu_card.child(self.probed(
@@ -3241,35 +3751,7 @@ impl AppShell {
                                 }),
                         ));
                     }
-                    _ => {
-                        menu_card = menu_card.child(self.context_menu_header("手势".to_string(), cx));
-                        menu_card = menu_card.child(self.context_menu_disabled("全局手势 · 未绑定场景".to_string(), cx));
-                        let view_open = view.clone();
-                        let raw_index = *raw;
-                        menu_card = menu_card.child(self.probed(
-                            "context-open-scenes",
-                            div()
-                                .id("context-open-scenes")
-                                .role(Role::Button)
-                                .relative()
-                                .w_full()
-                                .h(px(32.))
-                                .px_3()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(12.5))
-                                .text_color(theme.foreground)
-                                .hover(move |style| style.bg(crate::theme::hover(dark)))
-                                .child(icon(ICON_SCENES, 14., theme.primary))
-                                .child("打开场景页")
-                                .on_click(move |_, window, cx| {
-                                    view_open.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
-                                }),
-                        ));
-                    }
+                    _ => {}
                 }
             }
             ContextMenu::Scene { index, .. } => {
@@ -3658,6 +4140,7 @@ impl AppShell {
         self.screen_pending.remove(&slot);
         self.screen_action = None;
         self.screen_name_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.screen_workdir_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
         self.sync_screen_action_input(window, cx);
         self.note_draft_changed();
         if self.is_dirty() {
@@ -6725,6 +7208,19 @@ impl AppShell {
         let open = self.open_select == Some(menu);
         let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
         let view_toggle = view.clone();
+        let anchors = self.popover_anchors.clone();
+        let anchor_key = id_prefix;
+        let anchor_probe = canvas(
+            move |bounds, _window, _cx| {
+                anchors.borrow_mut().insert(anchor_key, bounds);
+            },
+            |_bounds, _state, _window, _cx| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element();
         let trigger = div()
             .id(format!("{id_prefix}-trigger"))
             .role(Role::Button)
@@ -6771,6 +7267,7 @@ impl AppShell {
                         .into_any_element()
                 }
             })
+            .child(anchor_probe)
             .child(self.probe_overlay(format!("{id_prefix}-trigger")))
             .on_click(move |_, _window, cx| {
                 view_toggle.update(cx, |this, cx| {
@@ -6778,12 +7275,14 @@ impl AppShell {
                     cx.notify();
                 });
             });
-        let mut wrapper = div().flex().flex_col().gap_1().w_full().child(trigger);
+        let mut wrapper = div().flex().flex_col().w_full().child(trigger);
         if open {
             let hover_bg = crate::theme::hover(dark);
             let mut list = div()
                 .w_full()
                 .max_h(px(228.))
+                .occlude()
+                .overflow_x_hidden()
                 .overflow_y_scrollbar()
                 .rounded(px(8.))
                 .border_1()
@@ -6836,7 +7335,11 @@ impl AppShell {
             } else {
                 list.into_any_element()
             };
-            wrapper = wrapper.child(list);
+            let anchor = self.popover_anchors.borrow().get(id_prefix).copied();
+            let menu_width = anchor
+                .map(|bounds| popup_menu_width(bounds.size.width.as_f32()))
+                .unwrap_or(POPUP_WIDTH_MIN + 60.0);
+            wrapper = wrapper.child(anchored_popup(anchor, px(menu_width), list));
         }
         wrapper
     }
@@ -7090,10 +7593,23 @@ impl AppShell {
                 .into_any_element()
         };
         let view_menu = view.clone();
+        let anchors = self.popover_anchors.clone();
+        let anchor_probe = canvas(
+            move |bounds, _window, _cx| {
+                anchors.borrow_mut().insert("scene-filter-button", bounds);
+            },
+            |_bounds, _state, _window, _cx| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element();
         let scene_filter_button = div()
             .id("scene-filter-button")
             .role(Role::Button)
             .aria_label(format!("按场景筛选，当前 {filter_label}，{filter_count} 条"))
+            .relative()
             .h(px(32.))
             .px(px(10.))
             .rounded(px(8.))
@@ -7110,6 +7626,8 @@ impl AppShell {
             .child(div().text_size(px(12.5)).font_semibold().text_color(theme.foreground).child(filter_label))
             .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(format!("{filter_count}")))
             .child(chevron)
+            .child(anchor_probe)
+            .child(self.probe_overlay("scene-filter-button"))
             .on_click(move |_, _window, cx| {
                 view_menu.update(cx, |this, cx| this.toggle_scene_menu(cx));
             });
@@ -7206,7 +7724,9 @@ impl AppShell {
         }
         let scene_menu: gpui::AnyElement = if self.scene_menu_open {
             let panel = div()
+                .relative()
                 .w_full()
+                .occlude()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(crate::theme::border_strong(dark))
@@ -7233,9 +7753,11 @@ impl AppShell {
                         .id("scene-menu-scroll")
                         .w_full()
                         .max_h(px(300.))
-                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .overflow_y_scrollbar()
                         .child(menu_items),
-                );
+                )
+                .child(self.probe_overlay("scene-filter-menu"));
             let panel: gpui::AnyElement = if anim && !theme.motion.duration_normal.is_zero() {
                 panel
                     .with_animation(format!("scene-menu-panel-{}", self.scene_menu_open as u8), anim_normal(cx), |el, delta| {
@@ -7245,12 +7767,14 @@ impl AppShell {
             } else {
                 panel.into_any_element()
             };
-            panel
+            let anchor = self.popover_anchors.borrow().get("scene-filter-button").copied();
+            let menu_width = (self.window_width - 32.0).clamp(320.0, 560.0);
+            anchored_popup(anchor, px(menu_width), panel)
         } else {
             div().into_any_element()
         };
 
-        div()
+        let mut toolbar = div()
             .px_5()
             .pt_2()
             .pb_3()
@@ -7261,8 +7785,11 @@ impl AppShell {
             .border_b_1()
             .border_color(theme.border)
             .child(row1)
-            .child(row2)
-            .child(scene_menu)
+            .child(row2);
+        if self.scene_menu_open {
+            toolbar = toolbar.child(scene_menu);
+        }
+        toolbar
     }
 
     fn gestures_list(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -7512,10 +8039,14 @@ impl AppShell {
                                                 }
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
+                                        .capture_any_mouse_down(move |event, _window, cx| {
+                                            if event.button != MouseButton::Right {
+                                                return;
+                                            }
                                             let x = event.position.x.as_f32();
                                             let y = event.position.y.as_f32();
                                             view_context.update(cx, |this, cx| this.open_gesture_context_menu(raw, x, y, cx));
+                                            cx.stop_propagation();
                                         })
                                         .child(this.probe_overlay(format!("gesture-row-{raw}")))
                                         .on_click(move |event, window, cx| {
@@ -8419,10 +8950,23 @@ impl AppShell {
                     .unwrap_or(theme.muted_foreground);
                 let view_picker = view.clone();
                 let picker_open = self.detail_scene_menu_open;
+                let anchors = self.popover_anchors.clone();
+                let anchor_probe = canvas(
+                    move |bounds, _window, _cx| {
+                        anchors.borrow_mut().insert("detail-scene-picker", bounds);
+                    },
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .into_any_element();
                 let picker = div()
                     .id("detail-scene-picker")
                     .role(Role::Button)
                     .aria_label(format!("选择场景，当前 {current_label}"))
+                    .relative()
                     .h(px(34.))
                     .w_full()
                     .px_3()
@@ -8450,6 +8994,7 @@ impl AppShell {
                         this.child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("停用"))
                     })
                     .child(icon(ICON_CHEVRON, 14., theme.muted_foreground))
+                    .child(anchor_probe)
                     .on_click(move |_, _window, cx| {
                         view_picker.update(cx, |this, cx| {
                             this.detail_scene_menu_open = !this.detail_scene_menu_open;
@@ -8461,7 +9006,8 @@ impl AppShell {
                     let mut options = div()
                         .id("detail-scene-options")
                         .max_h(px(224.))
-                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .overflow_y_scrollbar()
                         .flex()
                         .flex_col()
                         .gap_1();
@@ -8542,7 +9088,11 @@ impl AppShell {
                     } else {
                         panel.into_any_element()
                     };
-                    scene_group = scene_group.child(panel);
+                    let anchor = self.popover_anchors.borrow().get("detail-scene-picker").copied();
+                    let menu_width = anchor
+                        .map(|bounds| popup_menu_width(bounds.size.width.as_f32()))
+                        .unwrap_or(POPUP_WIDTH_MIN + 60.0);
+                    scene_group = scene_group.child(anchored_popup(anchor, px(menu_width), panel));
                 }
                 scope_section = scope_section.child(scene_group).child(self.hint_line("在左侧「场景」里编辑匹配规则。", cx));
             }
@@ -8618,9 +9168,48 @@ impl AppShell {
                         cx,
                     ));
                 }
+                if matches!(current_kind, ActionKind::Shell | ActionKind::Launch) {
+                    let view_browse = view.clone();
+                    action_control = action_control.child(div().flex_none().child(soft_button(
+                        "detail-action-browse",
+                        "浏览…",
+                        false,
+                        cx,
+                    ).on_click(move |_, window, cx| {
+                        view_browse.update(cx, |this, cx| this.browse_rule_action_program(window, cx));
+                    })));
+                }
                 action_section = action_section
                     .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child(label))
                     .child(action_control);
+                if current_kind == ActionKind::Shell {
+                    let view_browse_dir = view.clone();
+                    action_section = action_section
+                        .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("工作目录（可选）"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(self.probed(
+                                            "detail-action-workdir",
+                                            Input::new(&self.action_workdir_input).cleanable(true).w_full(),
+                                        )),
+                                )
+                                .child(div().flex_none().child(soft_button(
+                                    "detail-action-browse-dir",
+                                    "浏览…",
+                                    false,
+                                    cx,
+                                ).on_click(move |_, window, cx| {
+                                    view_browse_dir.update(cx, |this, cx| this.browse_rule_working_dir(window, cx));
+                                }))),
+                        );
+                }
                 let hint = match current_kind {
                     ActionKind::Keys => "组合键用 +，多段用 → 或逗号。",
                     ActionKind::SendText => "支持 {sleep 毫秒} 延时。",
@@ -8847,20 +9436,34 @@ impl AppShell {
                     .items_center()
                     .gap_1()
                     .h(px(28.))
+                    .max_w(px(320.))
+                    .min_w(px(0.))
                     .pl(px(8.))
                     .pr(px(4.))
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border.opacity(0.85))
                     .bg(crate::theme::inset(dark))
-                    .child(div().text_size(px(12.)).text_color(theme.foreground).child(name.clone()))
-                    .child(remove),
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme.foreground)
+                            .child(name.clone()),
+                    )
+                    .child(div().flex_none().child(remove))
+                    .child(self.probe_overlay(format!("scene-blacklist-chip-{index}"))),
             );
         }
         detail = detail.child(chips);
         let view_add = view.clone();
+        let view_browse = view.clone();
         let add_button = Button::new("scene-blacklist-add").small().primary().label("添加").on_click(move |_, window, cx| {
             view_add.update(cx, |this, cx| this.add_blacklist_action(window, cx));
+        });
+        let browse_button = Button::new("scene-blacklist-browse").small().label("选择程序…").on_click(move |_, window, cx| {
+            view_browse.update(cx, |this, cx| this.browse_blacklist_program(window, cx));
         });
         detail = detail.child(
             div()
@@ -8874,6 +9477,7 @@ impl AppShell {
                         .min_w(px(0.))
                         .child(self.probed("scene-blacklist-input", Input::new(&self.blacklist_input).cleanable(true).w_full())),
                 )
+                .child(self.probed("scene-blacklist-browse", browse_button))
                 .child(self.probed("scene-blacklist-add", add_button)),
         );
         detail
@@ -8989,10 +9593,14 @@ impl AppShell {
                 })
                 .child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child(meta))
                 .child(self.probe_overlay(format!("scene-select-{index}")))
-                .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
+                .capture_any_mouse_down(move |event, _window, cx| {
+                    if event.button != MouseButton::Right {
+                        return;
+                    }
                     let x = event.position.x.as_f32();
                     let y = event.position.y.as_f32();
                     view_context.update(cx, |this, cx| this.open_scene_context_menu(index, x, y, cx));
+                    cx.stop_propagation();
                 })
                 .on_click(move |_, window, cx| {
                     view_select.update(cx, |this, cx| this.select_scene(index, window, cx));
@@ -9202,9 +9810,27 @@ impl AppShell {
                     (ScopeField::Title, "窗口标题", "title"),
                 ] {
                     if let Some(input) = self.scene_input(field) {
-                        detail = detail
-                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(label))
-                            .child(self.probed(format!("scene-input-{key}"), Input::new(input).cleanable(true).w_full()));
+                        detail = detail.child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(label));
+                        let input_el = self.probed(format!("scene-input-{key}"), Input::new(input).cleanable(true).w_full());
+                        if field == ScopeField::Path {
+                            let view_browse = view.clone();
+                            detail = detail.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w(px(0.)).child(input_el))
+                                    .child(div().flex_none().child(self.probed(
+                                        "scene-browse-path",
+                                        soft_button("scene-browse-path", "浏览…", false, cx).on_click(move |_, window, cx| {
+                                            view_browse.update(cx, |this, cx| this.browse_scene_match_path(window, cx));
+                                        }),
+                                    ))),
+                            );
+                        } else {
+                            detail = detail.child(input_el);
+                        }
                     }
                 }
             } else {
@@ -9760,16 +10386,25 @@ impl AppShell {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(FORM_LABEL_GAP))
                 .child(
                     div()
-                        .w(px(64.))
+                        .relative()
+                        .w(px(FORM_LABEL_WIDTH))
                         .flex_none()
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
-                        .child("动作"),
+                        .child("动作")
+                        .child(self.probe_overlay("screen-label-action")),
                 )
-                .child(div().flex_1().min_w(px(0.)).child(kind_select)),
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(kind_select)
+                        .child(self.probe_overlay("screen-field-action")),
+                ),
         );
 
         if let Some(action) = &self.screen_action {
@@ -9777,14 +10412,16 @@ impl AppShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(FORM_LABEL_GAP))
                     .child(
                         div()
-                            .w(px(64.))
+                            .relative()
+                            .w(px(FORM_LABEL_WIDTH))
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(theme.muted_foreground)
-                            .child("名称"),
+                            .child("名称")
+                            .child(self.probe_overlay("screen-label-name")),
                     )
                     .child(
                         div()
@@ -9822,14 +10459,25 @@ impl AppShell {
                         cx,
                     ));
                 }
+                if matches!(kind, ActionKind::Shell | ActionKind::Launch) {
+                    let view_browse = view.clone();
+                    field_control = field_control.child(div().flex_none().child(soft_button(
+                        "screen-action-browse",
+                        "浏览…",
+                        false,
+                        cx,
+                    ).on_click(move |_, window, cx| {
+                        view_browse.update(cx, |this, cx| this.browse_screen_action_program(window, cx));
+                    })));
+                }
                 body = body.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(FORM_LABEL_GAP))
                         .child(
                             div()
-                                .w(px(64.))
+                                .w(px(FORM_LABEL_WIDTH))
                                 .flex_none()
                                 .text_size(px(12.))
                                 .text_color(theme.muted_foreground)
@@ -9838,7 +10486,49 @@ impl AppShell {
                         .child(div().flex_1().min_w(px(0.)).child(field_control)),
                 );
                 if !hint.is_empty() {
-                    body = body.child(div().pl(px(72.)).child(self.hint_line(hint, cx)));
+                    body = body.child(div().pl(px(FORM_FIELD_OFFSET)).child(self.hint_line(hint, cx)));
+                }
+                if kind == ActionKind::Shell {
+                    let view_browse_dir = view.clone();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(FORM_LABEL_GAP))
+                            .child(
+                                div()
+                                    .w(px(FORM_LABEL_WIDTH))
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted_foreground)
+                                    .child("工作目录"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.probed(
+                                                "screen-input-workdir",
+                                                Input::new(&self.screen_workdir_input).cleanable(true).w_full(),
+                                            )),
+                                    )
+                                    .child(div().flex_none().child(soft_button(
+                                        "screen-action-browse-dir",
+                                        "浏览…",
+                                        false,
+                                        cx,
+                                    ).on_click(move |_, window, cx| {
+                                        view_browse_dir.update(cx, |this, cx| this.browse_screen_working_dir(window, cx));
+                                    }))),
+                            ),
+                    );
                 }
             }
             match action {
@@ -9852,7 +10542,7 @@ impl AppShell {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .pl(px(72.))
+                            .pl(px(FORM_FIELD_OFFSET))
                             .child(
                                 div()
                                     .flex()
@@ -9910,10 +10600,10 @@ impl AppShell {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(FORM_LABEL_GAP))
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(px(FORM_LABEL_WIDTH))
                                     .flex_none()
                                     .text_size(px(12.))
                                     .text_color(theme.muted_foreground)
@@ -10552,9 +11242,21 @@ impl AppShell {
             None,
             cx,
         ));
+        let view_browse_test = view.clone();
+        let test_path_control = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.test_path).cleanable(true).w_full()))
+            .child(div().flex_none().child(soft_button("test-path-browse", "浏览…", false, cx).on_click(
+                move |_, window, cx| {
+                    view_browse_test.update(cx, |this, cx| this.browse_test_path(window, cx));
+                },
+            )));
         input_card = input_card
             .child(self.setting_row("模拟进程名", self.text_input_control(&self.test_process), None, None, cx))
-            .child(self.setting_row("模拟完整路径", self.text_input_control(&self.test_path), None, None, cx))
+            .child(self.setting_row("模拟完整路径", test_path_control, None, None, cx))
             .child(self.setting_row("模拟窗口标题", self.text_input_control(&self.test_title), None, None, cx));
         let view_pick = view.clone();
         let pick_button = Button::new("test-pick")
@@ -13079,7 +13781,7 @@ impl Render for AppShell {
             .flex_col()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(window_title_bar(self.brand_logo_small.as_ref(), "strokeflow 设置", cx))
+            .child(window_title_bar(self.brand_logo_small.as_ref(), "strokeflow 设置", window, cx, Some(&self.ui_probe)))
             .child(page_column);
         let closing_kind = self.modal_closing.map(|(kind, _)| kind);
         let root = if self.record_locked() {
@@ -13430,6 +14132,7 @@ pub struct OnboardingWindow {
     finished: bool,
     focus_handle: FocusHandle,
     _bounds_subscription: Option<Subscription>,
+    _activation_subscription: Option<Subscription>,
 }
 
 impl OnboardingWindow {
@@ -13450,6 +14153,7 @@ impl OnboardingWindow {
             finished: false,
             focus_handle: cx.focus_handle(),
             _bounds_subscription: None,
+            _activation_subscription: None,
         }
     }
 
@@ -13523,7 +14227,7 @@ impl OnboardingWindow {
 }
 
 impl Render for OnboardingWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
         let step = self.step.min(ONBOARDING_STEPS - 1);
@@ -13677,7 +14381,7 @@ impl Render for OnboardingWindow {
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(window_title_bar(self.brand_logo_small.as_ref(), "strokeflow 新手引导", cx))
+            .child(window_title_bar(self.brand_logo_small.as_ref(), "strokeflow 新手引导", window, cx, None))
             .child(
                 div()
                     .flex()
@@ -13770,6 +14474,8 @@ pub fn mount(
     let scope_title = make_input(window, cx, "窗口标题（可选）", String::new());
     let scene_name_input = make_input(window, cx, "场景名", String::new());
     let blacklist_input = make_input(window, cx, "进程名，如 chrome.exe；多个用逗号分隔", String::new());
+    let action_workdir_input = make_input(window, cx, "可选；留空使用当前目录", String::new());
+    let screen_workdir_input = make_input(window, cx, "可选；留空使用当前目录", String::new());
     let mut scene_inputs = Vec::new();
     for (field, placeholder) in [
         (ScopeField::Path, "完整路径（可选）"),
@@ -13835,6 +14541,9 @@ pub fn mount(
         scene_name_input: scene_name_input.clone(),
         scene_inputs: scene_inputs.clone(),
         blacklist_input: blacklist_input.clone(),
+        action_workdir_input: action_workdir_input.clone(),
+        screen_workdir_input: screen_workdir_input.clone(),
+        popover_anchors: Rc::new(RefCell::new(HashMap::new())),
         test: TestPanel::default(),
         test_process: test_process.clone(),
         test_path: test_path.clone(),
@@ -14004,13 +14713,23 @@ pub fn mount(
                 this.add_blacklist_action(window, cx);
             }
         }));
+        subscriptions.push(cx.subscribe_in(&action_workdir_input, window, |this, _entity, event, _window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_action_workdir_change(cx);
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&screen_workdir_input, window, |this, _entity, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_screen_workdir_change(window, cx);
+            }
+        }));
         subscriptions.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if this.key_capture.is_some() && !this.global_key_hook_disabled() && !window.is_window_active() {
                 this.clear_key_capture();
                 this.set_status("窗口失去焦点，已取消录入", StatusKind::Info);
-                cx.notify();
             }
+            cx.notify();
         }));
         this._subscriptions = subscriptions;
         if std::env::var_os("STROKEFLOW_TEST_DIRTY_DRAFT").is_some() {
@@ -14169,6 +14888,72 @@ mod tests {
         assert!(result.is_ok());
         assert!(settings::onboarding::is_done(&config));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn browse_helpers_suggest_names_quote_paths_and_clamp_popup_width() {
+        assert_eq!(launch_suggestion_name("C:\\Apps\\Notepad.exe"), "Notepad");
+        assert_eq!(launch_suggestion_name("D:\\My Apps\\game.launch.bat"), "game.launch");
+        assert_eq!(launch_suggestion_name("tool"), "tool");
+        assert_eq!(shell_program_command("C:\\Program Files\\App\\app.exe"), "\"C:\\Program Files\\App\\app.exe\"");
+        assert_eq!(shell_program_command("\"C:\\App\\app.exe\""), "\"C:\\App\\app.exe\"");
+        assert_eq!(popup_menu_width(500.0), POPUP_WIDTH_MAX);
+        assert_eq!(popup_menu_width(100.0), POPUP_WIDTH_MIN);
+        assert_eq!(popup_menu_width(240.0), 240.0);
+    }
+
+    #[test]
+    fn titlebar_icons_and_colors_have_enough_contrast_in_both_themes() {
+        let icons = [ICON_TITLEBAR_MINIMIZE, ICON_TITLEBAR_MAXIMIZE, ICON_TITLEBAR_RESTORE, ICON_TITLEBAR_CLOSE];
+        for icon in icons {
+            let text = std::str::from_utf8(icon).expect("标题栏图标应是 UTF-8 SVG");
+            assert!(text.contains("<svg") && text.contains("stroke") || text.contains("fill"), "图标缺少矢量内容");
+        }
+        for pair in icons.windows(2) {
+            assert_ne!(pair[0], pair[1], "最小化/最大化/还原/关闭图标不能重复");
+        }
+        fn luminance(color: Hsla) -> f32 {
+            let rgb = color.to_rgb();
+            let channel = |value: f32| {
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+        }
+        fn contrast(a: Hsla, b: Hsla) -> f32 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        let mut close_hover_bg = Hsla::default();
+        let mut normal_hover_bg = Hsla::default();
+        for dark in [false, true] {
+            for active in [false, true] {
+                for is_close in [false, true] {
+                    let colors = crate::theme::titlebar_colors(dark, active, is_close);
+                    assert!(
+                        contrast(colors.foreground, colors.background) >= 3.0,
+                        "标题栏控件图标对比度不足 dark={dark} active={active} close={is_close}: {}",
+                        contrast(colors.foreground, colors.background)
+                    );
+                    assert!(
+                        contrast(colors.hover_foreground, colors.hover_background) >= 3.0,
+                        "标题栏控件悬停对比度不足 dark={dark} active={active} close={is_close}: {}",
+                        contrast(colors.hover_foreground, colors.hover_background)
+                    );
+                    if is_close && dark {
+                        close_hover_bg = colors.hover_background;
+                    }
+                    if !is_close && dark {
+                        normal_hover_bg = colors.hover_background;
+                    }
+                }
+            }
+        }
+        assert_ne!(close_hover_bg, normal_hover_bg, "关闭按钮悬停应使用危险色而不是普通悬停色");
     }
 
     #[test]

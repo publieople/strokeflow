@@ -358,7 +358,7 @@ impl std::fmt::Display for ActionKind {
 pub enum ActionDraft {
     Keys { chords: String },
     SendText { text: String },
-    Shell { command: String, show_window: bool, auto_set_working_dir: bool },
+    Shell { command: String, show_window: bool, auto_set_working_dir: bool, working_dir: String },
     Window { op: WindowOp },
     Launch { command: String },
     WebSearch { template: String },
@@ -398,10 +398,11 @@ impl ActionDraft {
         match action {
             Action::Keys { sequence } => ActionDraft::Keys { chords: chords_text(&sequence.chords()) },
             Action::SendText { text } => ActionDraft::SendText { text: text.clone() },
-            Action::Shell { command, show_window, auto_set_working_dir } => ActionDraft::Shell {
+            Action::Shell { command, show_window, auto_set_working_dir, working_dir } => ActionDraft::Shell {
                 command: command.clone(),
                 show_window: *show_window,
                 auto_set_working_dir: *auto_set_working_dir,
+                working_dir: working_dir.clone().unwrap_or_default(),
             },
             Action::Window { op } => ActionDraft::Window { op: *op },
             Action::Launch { command } => ActionDraft::Launch { command: command.clone() },
@@ -417,7 +418,7 @@ impl ActionDraft {
             ActionKind::Keys => ActionDraft::Keys { chords: "ctrl+c".to_string() },
             ActionKind::SendText => ActionDraft::SendText { text: String::new() },
             ActionKind::Shell => {
-                ActionDraft::Shell { command: String::new(), show_window: false, auto_set_working_dir: false }
+                ActionDraft::Shell { command: String::new(), show_window: false, auto_set_working_dir: false, working_dir: String::new() }
             }
             ActionKind::Window => ActionDraft::Window { op: WindowOp::Close },
             ActionKind::Launch => ActionDraft::Launch { command: String::new() },
@@ -446,10 +447,11 @@ impl ActionDraft {
                 Ok(Action::Keys { sequence })
             }
             ActionDraft::SendText { text } => Ok(Action::SendText { text: text.clone() }),
-            ActionDraft::Shell { command, show_window, auto_set_working_dir } => Ok(Action::Shell {
+            ActionDraft::Shell { command, show_window, auto_set_working_dir, working_dir } => Ok(Action::Shell {
                 command: command.clone(),
                 show_window: *show_window,
                 auto_set_working_dir: *auto_set_working_dir,
+                working_dir: (!working_dir.trim().is_empty()).then(|| working_dir.trim().to_string()),
             }),
             ActionDraft::Window { op } => Ok(Action::Window { op: *op }),
             ActionDraft::Launch { command } => Ok(Action::Launch { command: command.clone() }),
@@ -468,12 +470,13 @@ impl ActionDraft {
             (ActionDraft::Keys { .. }, ActionField::Chords) => ActionDraft::Keys { chords: value },
             (ActionDraft::SendText { .. }, ActionField::Text) => ActionDraft::SendText { text: value },
             (
-                ActionDraft::Shell { show_window, auto_set_working_dir, .. },
+                ActionDraft::Shell { show_window, auto_set_working_dir, working_dir, .. },
                 ActionField::Command,
             ) => ActionDraft::Shell {
                 command: value,
                 show_window: *show_window,
                 auto_set_working_dir: *auto_set_working_dir,
+                working_dir: working_dir.clone(),
             },
             (ActionDraft::Launch { .. }, ActionField::Command) => ActionDraft::Launch { command: value },
             (ActionDraft::WebSearch { .. }, ActionField::Template) => ActionDraft::WebSearch { template: value },
@@ -485,7 +488,7 @@ impl ActionDraft {
     /// 改命令行动作的两个开关；别的动作没有开关，原样返回。
     pub fn with_flag(&self, flag: ActionFlag, on: bool) -> Self {
         match self {
-            ActionDraft::Shell { command, show_window, auto_set_working_dir } => ActionDraft::Shell {
+            ActionDraft::Shell { command, show_window, auto_set_working_dir, working_dir } => ActionDraft::Shell {
                 command: command.clone(),
                 show_window: match flag {
                     ActionFlag::ShowWindow => on,
@@ -495,6 +498,7 @@ impl ActionDraft {
                     ActionFlag::ShowWindow => *auto_set_working_dir,
                     ActionFlag::AutoSetWorkingDir => on,
                 },
+                working_dir: working_dir.clone(),
             },
             other => other.clone(),
         }
@@ -1425,7 +1429,7 @@ action = { type = "volume", delta = 2 }
                 sequence: KeySequence::Chords(vec![vec!["ctrl".into(), "tab".into()], vec!["enter".into()]]),
             },
             Action::SendText { text: "你好{sleep 200}世界".into() },
-            Action::Shell { command: "dir".into(), show_window: true, auto_set_working_dir: false },
+            Action::Shell { command: "dir".into(), show_window: true, auto_set_working_dir: false, working_dir: None },
             Action::Window { op: WindowOp::TopMost },
             Action::Launch { command: "notepad.exe".into() },
             Action::WebSearch { template: "https://www.bing.com/search?q={query}".into() },
@@ -1492,6 +1496,7 @@ action = { type = "volume", delta = 2 }
             command: "dir".to_string(),
             show_window: true,
             auto_set_working_dir: true,
+            working_dir: None,
         });
         assert_eq!(shell.text(ActionField::Command), "dir");
 
@@ -1500,7 +1505,7 @@ action = { type = "volume", delta = 2 }
             .with_flag(ActionFlag::ShowWindow, false);
         assert_eq!(
             edited.to_action().unwrap(),
-            Action::Shell { command: "echo hi".to_string(), show_window: false, auto_set_working_dir: true }
+            Action::Shell { command: "echo hi".to_string(), show_window: false, auto_set_working_dir: true, working_dir: None }
         );
 
         // 别的动作没有这个字段：原样返回，不把命令塞进按键序列

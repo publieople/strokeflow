@@ -298,7 +298,7 @@ mod tests {
         assert!(!screen_action_usable(&keys(&[])));
         assert!(!screen_action_usable(&keys(&["not_a_real_key"])));
         assert!(screen_action_usable(&keys(&["ctrl", "c"])));
-        assert!(!screen_action_usable(&Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false }));
+        assert!(!screen_action_usable(&Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false, working_dir: None }));
         assert!(!screen_action_usable(&Action::Launch { command: "".into() }));
         assert!(!screen_action_usable(&Action::SendText { text: "".into() }));
         assert!(!screen_action_usable(&Action::WebSearch { template: "".into() }));

@@ -539,14 +539,14 @@ mod tests {
             edge(ScreenEdge::Left),
             ScreenAction {
                 name: Some("控制面板".into()),
-                action: Action::Shell { command: "control".into(), show_window: false, auto_set_working_dir: false }
+                action: Action::Shell { command: "control".into(), show_window: false, auto_set_working_dir: false, working_dir: None }
             }
         );
         assert_eq!(
             edge(ScreenEdge::Right),
             ScreenAction {
                 name: Some("任务管理器".into()),
-                action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false }
+                action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false, working_dir: None }
             }
         );
         // 安全默认值：上（锁屏）/ 下（立即关机）摩擦边出厂什么也不做，避免仅靠摩擦屏幕边缘就锁屏或关机

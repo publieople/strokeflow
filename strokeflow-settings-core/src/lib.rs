@@ -27,7 +27,7 @@ use gesture_core::recognizer::{Point, Recognizer};
 use gesture_core::screen_edges::ScreenSlot;
 use serde::Serialize;
 use strokeflow_win::{autostart, config_file, instance, keys, window_info};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -38,7 +38,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
@@ -774,29 +774,81 @@ fn running_image(process: &str) -> Option<PathBuf> {
     }
 }
 
-/// 「浏览…」：选一个可执行文件，返回它的完整路径；用户取消返回 None。
-/// 系统文件对话框，不注入输入、不动别的窗口。
-pub fn browse_exe() -> Result<Option<String>, String> {
-    let mut file = [0u16; 260];
+/// 「浏览…」：选一个程序/脚本文件（可切换所有文件），返回完整路径；用户取消返回 None。
+/// 系统原生文件对话框，不注入输入、不动别的窗口。
+pub fn browse_program() -> Result<Option<String>, String> {
+    browse_file("选择程序或脚本", "程序或脚本 (*.exe;*.com;*.bat;*.cmd;*.lnk)\0*.exe;*.com;*.bat;*.cmd;*.lnk\0所有文件 (*.*)\0*.*\0")
+}
+
+fn browse_file(title_text: &str, filter_text: &str) -> Result<Option<String>, String> {
+    let mut file = [0u16; 32768];
     // 过滤器是「显示名\0通配符\0…」以双 NUL 结尾
-    let filter = wide("可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0");
-    let title = wide("选择应用的可执行文件");
+    let filter = wide(filter_text);
+    let title = wide(title_text);
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
         lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
-    // 取消与出错都返回假：界面上都当用户没选
     if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
         return Ok(None);
     }
     let end = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
     Ok(Some(String::from_utf16_lossy(&file[..end])))
+}
+
+/// 「浏览…」：选一个可执行文件，返回它的完整路径；用户取消返回 None。
+pub fn browse_exe() -> Result<Option<String>, String> {
+    browse_file("选择应用的可执行文件", "程序或脚本 (*.exe;*.com;*.bat;*.cmd;*.lnk)\0*.exe;*.com;*.bat;*.cmd;*.lnk\0所有文件 (*.*)\0*.*\0")
+}
+
+/// 「选择目录…」：用系统原生文件夹选择框选一个目录；用户取消返回 None。
+pub fn browse_folder() -> Result<Option<String>, String> {
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // 对话框在后台线程跑，先初始化 COM；已是其他模式时不重复反初始化。
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let _guard = ComGuard(initialized);
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL) }
+        .map_err(|error| format!("打开目录选择框失败（{error}）"))?;
+    unsafe {
+        dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(|error| format!("设置目录选择框失败（{error}）"))?;
+        dialog
+            .SetTitle(&HSTRING::from("选择目录"))
+            .map_err(|error| format!("设置目录选择框标题失败（{error}）"))?;
+    }
+    if let Err(error) = unsafe { dialog.Show(Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())) } {
+        if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return Ok(None);
+        }
+        return Err(format!("目录选择框失败（{error}）"));
+    }
+    let item = unsafe { dialog.GetResult() }.map_err(|error| format!("读取所选目录失败（{error}）"))?;
+    let path = unsafe {
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|error| format!("读取所选目录失败（{error}）"))?;
+        let path = pwstr.to_string().map_err(|error| format!("读取所选目录失败（{error}）"))?;
+        CoTaskMemFree(Some(pwstr.0 as _));
+        path
+    };
+    Ok(Some(path))
 }
 
 fn is_down(key: VIRTUAL_KEY) -> bool {
@@ -1462,7 +1514,7 @@ action = { type = "task_switcher" }
                         sequence: KeySequence::Chords(vec![vec!["ctrl".into(), "tab".into()], vec!["enter".into()]]),
                     },
                     2 => Action::Window { op: WindowOp::Close },
-                    3 => Action::Shell { command: "echo hi".into(), show_window: true, auto_set_working_dir: false },
+                    3 => Action::Shell { command: "echo hi".into(), show_window: true, auto_set_working_dir: false, working_dir: None },
                     4 => Action::Launch { command: "notepad.exe".into() },
                     5 => Action::WebSearch { template: "https://example.com/?q={query}".into() },
                     6 => Action::Volume { delta: 2 },
@@ -1617,7 +1669,7 @@ action = { type = "task_switcher" }
             ("空的按键序列", with_rule(0, &|rule| rule.action = keys_action(KeySequence::Chord(vec![]))), Some(0)),
             ("空的发送文本", with_rule(0, &|rule| rule.action = Action::SendText { text: "  ".into() }), Some(0)),
             ("空的路径", with_rule(2, &|rule| rule.app = Some(AppRule { path: Some(" ".into()), ..Default::default() })), Some(2)),
-            ("空的命令行", with_rule(3, &|rule| rule.action = Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false }), Some(3)),
+            ("空的命令行", with_rule(3, &|rule| rule.action = Action::Shell { command: "  ".into(), show_window: false, auto_set_working_dir: false, working_dir: None }), Some(3)),
             ("空的启动目标", with_rule(4, &|rule| rule.action = Action::Launch { command: String::new() }), Some(4)),
             ("空的搜索模板", with_rule(5, &|rule| rule.action = Action::WebSearch { template: String::new() }), Some(5)),
             ("空的名称", with_rule(1, &|rule| rule.name = Some(" ".into())), Some(1)),
@@ -2222,7 +2274,7 @@ action = {{ type = "window", op = "minimize" }}
             ScreenSlot::Edge(ScreenEdge::Right),
             Some(ScreenAction {
                 name: Some("任务管理器".into()),
-                action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false },
+                action: Action::Shell { command: "taskmgr".into(), show_window: false, auto_set_working_dir: false, working_dir: None },
             }),
         );
         config.set_screen_action(ScreenSlot::Corner(ScreenCorner::LeftTop), None);

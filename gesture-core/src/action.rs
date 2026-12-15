@@ -21,6 +21,9 @@ pub enum Action {
         /// 把工作目录设成目标窗口所属程序的目录（对应 WGestures 的 AutoSetWorkingDir）
         #[serde(default)]
         auto_set_working_dir: bool,
+        /// 命令行的工作目录（可选）；auto_set_working_dir 开启且取到窗口目录时以窗口目录为准
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<String>,
     },
     /// 窗口操作
     Window { op: WindowOp },
@@ -207,6 +210,7 @@ mod tests {
                 command: "dir".into(),
                 show_window: false,
                 auto_set_working_dir: false,
+                working_dir: None,
             }
         );
         let with_options: Action = toml::from_str(
@@ -219,6 +223,7 @@ mod tests {
                 command: "dir".into(),
                 show_window: true,
                 auto_set_working_dir: true,
+                working_dir: None,
             }
         );
     }

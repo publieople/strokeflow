@@ -53,8 +53,8 @@ pub fn run(action: &Action, target: HWND, start: Point, end: Point) {
     match action {
         Action::Keys { sequence } => send_keys(sequence),
         Action::SendText { text } => send_text(text),
-        Action::Shell { command, show_window, auto_set_working_dir } => {
-            run_shell(command, *show_window, *auto_set_working_dir, target, start, end)
+        Action::Shell { command, show_window, auto_set_working_dir, working_dir } => {
+            run_shell(command, *show_window, *auto_set_working_dir, working_dir.as_deref(), target, start, end)
         }
         Action::Window { op } => window_op(*op, target),
         Action::Launch { command } => open(command),
@@ -272,6 +272,7 @@ fn run_shell(
     command: &str,
     show_window: bool,
     auto_working_dir: bool,
+    working_dir: Option<&str>,
     target: HWND,
     start: Point,
     end: Point,
@@ -281,6 +282,9 @@ fn run_shell(
     process.raw_arg(format!("{} {}", if show_window { "/k" } else { "/C" }, command));
     if !show_window {
         process.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    if let Some(dir) = working_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        process.current_dir(expand_env_vars(dir));
     }
     if auto_working_dir {
         if let Some(dir) = shell_working_dir(target) {
@@ -299,6 +303,25 @@ fn run_shell(
         .env("WG_ENDPOINT_Y", end.y.to_string());
     if let Err(error) = process.spawn() {
         eprintln!("strokeflow: 执行 shell 命令失败（{error}）：{command}");
+    }
+}
+
+/// 展开工作目录里的 %VAR% 环境变量；变量不存在或系统调用失败时保留原文。
+fn expand_env_vars(text: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let source: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), None);
+        if needed == 0 {
+            return text.to_string();
+        }
+        let mut buffer = vec![0u16; needed as usize];
+        let written = ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(&mut buffer));
+        if written == 0 || written > buffer.len() as u32 {
+            return text.to_string();
+        }
+        let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(written as usize);
+        String::from_utf16_lossy(&buffer[..end])
     }
 }
 
