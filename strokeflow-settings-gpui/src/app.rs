@@ -86,6 +86,21 @@ fn icon(data: &'static [u8], size: f32, color: Hsla) -> gpui::Svg {
     svg().data(data).size(px(size)).text_color(color)
 }
 
+/// 品牌图标：用 GPUI 的 SVG 渲染器先栅格化成彩色位图，再按位图显示。
+/// 不能直接把彩色 SVG 交给 `svg()`：GPUI 的 `svg()` 只取 alpha 蒙版并用 text_color 统一上色，
+/// 会把渐变、浅色头部和深色彗尾压成一块实心蓝色，内嵌的深色光标也因为没有镂空而糊掉。
+fn brand_logo(image: Option<&Arc<gpui::RenderImage>>, fallback_color: Hsla, size: f32) -> gpui::AnyElement {
+    if let Some(image) = image {
+        return gpui::img(image.clone()).size(px(size)).into_any_element();
+    }
+    // 栅格化失败时退回 evenodd 单色剪影：光标是真正的透明孔，alpha 蒙版上色仍能看出彗尾与光标
+    svg()
+        .data(include_bytes!("../../icons/strokeflow-mono.svg") as &'static [u8])
+        .size(px(size))
+        .text_color(fallback_color)
+        .into_any_element()
+}
+
 fn tone(dark: bool, dark_color: u32, light_color: u32) -> Hsla {
     rgb(if dark { dark_color } else { light_color }).into()
 }
@@ -1110,6 +1125,7 @@ pub struct AppShell {
     pending_close: bool,
     confirm_restore: bool,
     confirm_screen_restore: bool,
+    confirm_scene_delete: bool,
     load_error: Option<String>,
     recovery_backup: Option<Config>,
     confirm_recover_default: bool,
@@ -1127,6 +1143,7 @@ pub struct AppShell {
     screen_pending: BTreeMap<ScreenSlot, (ActionDraft, String)>,
     open_select: Option<SelectMenu>,
     key_capture: Option<KeyCapture>,
+    key_capture_session: Option<settings::key_input::KeyCaptureSession>,
     reload_error: Option<String>,
     resident: bool,
     window_width: f32,
@@ -1148,6 +1165,8 @@ pub struct AppShell {
     update_state: UpdateUiState,
     update_auto_checked: bool,
     update_last_finished: Option<Instant>,
+    brand_logo_small: Option<Arc<gpui::RenderImage>>,
+    brand_logo_main: Option<Arc<gpui::RenderImage>>,
     _subscriptions: Vec<Subscription>,
     /// 隔离 UI 命中测试：渲染时记录可点击元素的实际布局边界（仅 STROKEFLOW_UI_TEST 开启）
     ui_probe: Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>>,
@@ -1873,6 +1892,7 @@ impl AppShell {
                 self.confirm_overwrite_external = false;
                 self.overwrite_followup = None;
                 self.overwrite_disk_state = None;
+                self.sync_scene_state_after_replace(window, cx);
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
                 self.clear_selection_if_hidden(window, cx);
@@ -1937,6 +1957,7 @@ impl AppShell {
                 if quit_pending {
                     settings::signal_quit_cancelled();
                 }
+                self.sync_scene_state_after_replace(window, cx);
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
                 self.clear_selection_if_hidden(window, cx);
@@ -2205,6 +2226,7 @@ impl AppShell {
         self.screen_pending.clear();
         self.dirty_rules.clear();
         self.reload_screen_editor(window, cx);
+        self.sync_scene_state_after_replace(window, cx);
         self.note_draft_changed();
         self.sync_inputs(window, cx);
         self.clear_selection_if_hidden(window, cx);
@@ -2265,6 +2287,28 @@ impl AppShell {
         self.scene_name_input.update(cx, |state, cx| state.set_value(name, window, cx));
     }
 
+    /// 整份配置被替换（保存/放弃/重载/导入/恢复默认）后，把场景页的选中、筛选和输入框同步回新配置。
+    fn sync_scene_state_after_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_scene_delete = false;
+        let scene_count = self.draft.config.scenes.len();
+        self.scene_selected = if scene_count == 0 { 0 } else { self.scene_selected.min(scene_count - 1) };
+        let match_count = self
+            .draft
+            .config
+            .scenes
+            .get(self.scene_selected)
+            .map(|scene| scene.matches.len())
+            .unwrap_or(0);
+        self.scene_match_selected = if match_count == 0 { 0 } else { self.scene_match_selected.min(match_count - 1) };
+        if let SceneFilter::Scene(id) = &self.scene_filter {
+            if !self.draft.config.scenes.iter().any(|scene| &scene.id == id) {
+                self.scene_filter = SceneFilter::All;
+                self.filter_revision = self.filter_revision.wrapping_add(1);
+            }
+        }
+        self.sync_scene_inputs(window, cx);
+    }
+
     fn on_scene_name_change(&mut self, cx: &mut Context<Self>) {
         let value = self.scene_name_input.read(cx).value().to_string();
         if self.draft.config.scenes.get(self.scene_selected).map(|scene| scene.name.as_str()) == Some(value.as_str()) {
@@ -2286,6 +2330,100 @@ impl AppShell {
             self.set_status(format!("场景已移到第 {} 位", index + 1), StatusKind::Info);
             cx.notify();
         }
+    }
+
+    fn request_scene_delete(&mut self, cx: &mut Context<Self>) {
+        if self.record_locked() {
+            self.set_status("录制中不能删除场景：先点「保存录制」或「取消录制」", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let Some(scene) = self.draft.config.scenes.get(self.scene_selected) else {
+            self.set_status("没有可删除的场景", StatusKind::Warn);
+            cx.notify();
+            return;
+        };
+        let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
+        let rules = self
+            .draft
+            .config
+            .gestures
+            .iter()
+            .filter(|rule| rule.scene.as_deref() == Some(scene.id.as_str()))
+            .count();
+        self.confirm_scene_delete = true;
+        let warning = if rules > 0 {
+            format!("确认删除场景「{name}」？它名下的 {rules} 条手势会一并删除（只写草稿，可放弃修改还原）")
+        } else {
+            format!("确认删除场景「{name}」？（只写草稿，可放弃修改还原）")
+        };
+        self.set_status(warning, StatusKind::Warn);
+        cx.notify();
+    }
+
+    fn cancel_scene_delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_scene_delete = false;
+        self.set_status("已取消删除场景", StatusKind::Info);
+        cx.notify();
+    }
+
+    fn confirm_scene_delete_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_scene_delete = false;
+        if self.record_locked() {
+            self.set_status("录制中不能删除场景：先点「保存录制」或「取消录制」", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let index = self.scene_selected;
+        let Some(scene) = self.draft.config.scenes.get(index).cloned() else {
+            self.set_status("没有可删除的场景", StatusKind::Warn);
+            cx.notify();
+            return;
+        };
+        let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
+        let Some(removed) = self.draft.delete_scene(index) else { return };
+        let mut dirty = BTreeSet::new();
+        for &raw in &self.dirty_rules {
+            if removed.contains(&raw) {
+                continue;
+            }
+            let shift = removed.iter().filter(|gone| **gone < raw).count();
+            dirty.insert(raw - shift);
+        }
+        self.dirty_rules = dirty;
+        let mut recent = Vec::new();
+        for &raw in &self.recent {
+            if removed.contains(&raw) {
+                continue;
+            }
+            let shift = removed.iter().filter(|gone| **gone < raw).count();
+            recent.push(raw - shift);
+        }
+        self.recent = recent;
+        if matches!(&self.scene_filter, SceneFilter::Scene(id) if id == &scene.id) {
+            self.scene_filter = SceneFilter::All;
+            self.filter_revision = self.filter_revision.wrapping_add(1);
+        }
+        let remaining = self.draft.config.scenes.len();
+        self.scene_selected = if remaining == 0 { 0 } else { index.min(remaining - 1) };
+        self.scene_match_selected = 0;
+        self.note_draft_changed();
+        self.sync_inputs(window, cx);
+        self.sync_scene_inputs(window, cx);
+        self.clear_selection_if_hidden(window, cx);
+        let deleted = removed.len();
+        if deleted > 0 {
+            self.set_status(
+                format!("已删除场景「{name}」及其名下 {deleted} 条手势（可「放弃修改」还原，底栏「保存」才落盘）"),
+                StatusKind::Info,
+            );
+        } else {
+            self.set_status(
+                format!("已删除场景「{name}」（可「放弃修改」还原，底栏「保存」才落盘）"),
+                StatusKind::Info,
+            );
+        }
+        cx.notify();
     }
 
     fn select_scene(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2410,11 +2548,98 @@ impl AppShell {
 
     // ── 按键 / 触发方式录入 ────────────────────────────────────
 
+    fn clear_key_capture(&mut self) {
+        self.key_capture = None;
+        // 丢弃会话会立刻退出钩子线程并卸载 WH_KEYBOARD_LL
+        self.key_capture_session = None;
+    }
+
+    /// 无窗口测试 / 自检环境下不安装系统级键盘钩子：测试用进程内按键事件走原路径，避免碰真实键盘。
+    fn global_key_hook_disabled(&self) -> bool {
+        self.self_test
+            || std::env::var_os("STROKEFLOW_UI_TEST").is_some()
+            || std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some()
+    }
+
+    fn apply_captured_chord(
+        &mut self,
+        target: CaptureTarget,
+        chord: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            CaptureTarget::RuleAction => {
+                self.action_input.update(cx, |state, cx| state.set_value(chord.clone(), window, cx));
+                self.on_action_input_change(cx);
+            }
+            CaptureTarget::ScreenAction(_) => {
+                self.screen_action_input.update(cx, |state, cx| state.set_value(chord.clone(), window, cx));
+                self.on_screen_action_text_change(window, cx);
+            }
+            _ => {}
+        }
+        self.set_status(format!("已录入快捷键：{chord}"), StatusKind::Info);
+        cx.notify();
+    }
+
+    fn poll_key_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.key_capture_session.as_ref() else { return false };
+        if !matches!(
+            self.key_capture.as_ref().map(|capture| capture.target),
+            Some(CaptureTarget::RuleAction | CaptureTarget::ScreenAction(_))
+        ) {
+            self.clear_key_capture();
+            return false;
+        }
+        let mut events = Vec::new();
+        let connected = session.drain(&mut events);
+        let mut handled = false;
+        for event in events {
+            match event {
+                settings::key_input::CaptureEvent::Chord { key, ctrl, alt, shift, win } => {
+                    let target = self.key_capture.as_ref().map(|capture| capture.target);
+                    self.clear_key_capture();
+                    match target {
+                        Some(target) => match model::capture_chord(&key, ctrl, alt, shift, win) {
+                            Some(chord) => self.apply_captured_chord(target, chord, window, cx),
+                            None => {
+                                self.set_status(format!("不支持的组合键：{key}，请重新点「录入」"), StatusKind::Warn);
+                                cx.notify();
+                            }
+                        },
+                        None => {}
+                    }
+                    handled = true;
+                    break;
+                }
+                settings::key_input::CaptureEvent::Cancel => {
+                    self.clear_key_capture();
+                    self.set_status("已取消录入", StatusKind::Info);
+                    cx.notify();
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if handled {
+            return false;
+        }
+        if !connected {
+            self.clear_key_capture();
+            self.set_status("键盘捕获线程意外结束，已取消录入", StatusKind::Warn);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     fn start_trigger_capture(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_capturing(target) {
-            self.key_capture = None;
+            self.clear_key_capture();
             self.set_status("已取消录入", StatusKind::Info);
         } else {
+            self.clear_key_capture();
             self.key_capture = Some(KeyCapture::new(target));
             self.open_select = None;
             self.set_status("录入触发方式：按鼠标起手键，可按住修饰键；Esc 取消", StatusKind::Info);
@@ -2426,14 +2651,49 @@ impl AppShell {
 
     fn start_action_capture(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_capturing(target) {
-            self.key_capture = None;
+            self.clear_key_capture();
             self.set_status("已取消录入", StatusKind::Info);
-        } else {
-            self.key_capture = Some(KeyCapture::new(target));
-            self.open_select = None;
+            cx.notify();
+            return;
+        }
+        self.clear_key_capture();
+        self.key_capture = Some(KeyCapture::new(target));
+        self.open_select = None;
+        let focus = self.focus_handle.clone();
+        window.focus(&focus, cx);
+        if self.global_key_hook_disabled() {
             self.set_status("录入快捷键：按下组合键，Esc 取消", StatusKind::Info);
-            let focus = self.focus_handle.clone();
-            window.focus(&focus, cx);
+        } else {
+            match settings::key_input::KeyCaptureSession::start() {
+                Ok(session) => {
+                    self.key_capture_session = Some(session);
+                    self.set_status(
+                        "录入快捷键：按下组合键，Esc 取消（录入期间键盘输入由 strokeflow 临时接管）",
+                        StatusKind::Info,
+                    );
+                    let entity = cx.entity();
+                    cx.spawn_in(window, async move |_weak, async_cx| {
+                        loop {
+                            async_cx.background_executor().timer(Duration::from_millis(15)).await;
+                            let keep = async_cx
+                                .update(|window, cx| {
+                                    entity.update(cx, |this, cx| this.poll_key_capture(window, cx))
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                Err(error) => {
+                    self.set_status(
+                        format!("全局键盘钩子安装失败，已退回窗口内录入：{error}"),
+                        StatusKind::Warn,
+                    );
+                }
+            }
         }
         cx.notify();
     }
@@ -2482,7 +2742,7 @@ impl AppShell {
         }
         let target = capture.target;
         let modifiers = ordered_modifiers(&capture.modifiers);
-        self.key_capture = None;
+        self.clear_key_capture();
         match target {
             CaptureTarget::RuleTrigger => {
                 let changed = self.edit_selected(|draft| draft.set_trigger_and_modifiers(trigger, modifiers.clone()));
@@ -2638,6 +2898,8 @@ impl AppShell {
             .filter(|index| self.draft.config.gestures.get(*index) != self.draft.saved.gestures.get(*index))
             .collect();
         self.recent.clear();
+        self.detail_scene_menu_open = false;
+        self.sync_scene_state_after_replace(window, cx);
         self.note_draft_changed();
         self.sync_inputs(window, cx);
         self.set_status(
@@ -2901,11 +3163,15 @@ impl AppShell {
     // ── 关窗保护与键盘 ──────────────────────────────────────────
 
     fn close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.key_capture.is_some() {
+            self.clear_key_capture();
+        }
         // 已有确认框（含引擎退出握手）时反复点关闭不覆盖退出意图
         if self.pending_close
             || self.confirm_overwrite_external
             || self.confirm_restore
             || self.confirm_screen_restore
+            || self.confirm_scene_delete
             || self.confirm_recover_default
         {
             return false;
@@ -2936,6 +3202,9 @@ impl AppShell {
     /// 引擎要求退出/重启时调用：没有未保存草稿直接允许退出；有草稿则显示窗口并弹出保存/放弃/取消，
     /// 同时通知引擎“退出被暂缓”，用户取消时由 cancel_close 通知引擎继续运行。
     pub fn request_engine_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.key_capture.is_some() {
+            self.clear_key_capture();
+        }
         if self.record_locked() {
             self.cancel_recording(cx);
         }
@@ -3166,7 +3435,7 @@ impl AppShell {
         let key = event.keystroke.key.as_str();
         if let Some(target) = self.key_capture.as_ref().map(|capture| capture.target) {
             if key.eq_ignore_ascii_case("escape") {
-                self.key_capture = None;
+                self.clear_key_capture();
                 self.set_status("已取消录入", StatusKind::Info);
                 cx.notify();
                 return;
@@ -3181,20 +3450,8 @@ impl AppShell {
                         modifiers.shift,
                         modifiers.platform,
                     ) {
-                        self.key_capture = None;
-                        match target {
-                            CaptureTarget::RuleAction => {
-                                self.action_input.update(cx, |state, cx| state.set_value(chord.clone(), window, cx));
-                                self.on_action_input_change(cx);
-                            }
-                            CaptureTarget::ScreenAction(_) => {
-                                self.screen_action_input.update(cx, |state, cx| state.set_value(chord.clone(), window, cx));
-                                self.on_screen_action_text_change(window, cx);
-                            }
-                            _ => {}
-                        }
-                        self.set_status(format!("已录入快捷键：{chord}"), StatusKind::Info);
-                        cx.notify();
+                        self.clear_key_capture();
+                        self.apply_captured_chord(target, chord, window, cx);
                     }
                     return;
                 }
@@ -3213,6 +3470,7 @@ impl AppShell {
         let modal_open = self.confirm_recover_default
             || self.confirm_restore
             || self.confirm_screen_restore
+            || self.confirm_scene_delete
             || self.confirm_overwrite_external
             || self.pending_close;
         if modal_open {
@@ -3228,6 +3486,8 @@ impl AppShell {
                 } else if self.confirm_screen_restore {
                     self.confirm_screen_restore = false;
                     self.set_status("已取消恢复默认", StatusKind::Info);
+                } else if self.confirm_scene_delete {
+                    self.cancel_scene_delete(cx);
                 } else if self.confirm_overwrite_external {
                     self.cancel_overwrite_action(cx);
                 } else if self.pending_close {
@@ -3240,6 +3500,8 @@ impl AppShell {
                     self.restore_default_action(window, cx);
                 } else if self.confirm_screen_restore {
                     self.restore_screen_defaults_action(window, cx);
+                } else if self.confirm_scene_delete {
+                    self.confirm_scene_delete_action(window, cx);
                 } else if self.confirm_overwrite_external {
                     self.confirm_overwrite_action(window, cx);
                 } else if self.pending_close {
@@ -4004,6 +4266,7 @@ impl AppShell {
                 self.confirm_overwrite_external = false;
                 self.overwrite_followup = None;
                 self.overwrite_disk_state = None;
+                self.sync_scene_state_after_replace(window, cx);
                 self.note_draft_changed();
                 self.sync_inputs(window, cx);
                 self.clear_selection_if_hidden(window, cx);
@@ -4145,12 +4408,14 @@ impl AppShell {
         self.recovery_backup = None;
         self.external_conflict = None;
         self.confirm_overwrite_external = false;
+        self.confirm_scene_delete = false;
         self.overwrite_followup = None;
         self.overwrite_disk_state = None;
         self.disk_baseline = baseline;
         if let Some(path) = self.disk_config_path() {
             let _ = std::fs::remove_file(settings::reload_error_path_for(&path));
         }
+        self.sync_scene_state_after_replace(window, cx);
         self.note_draft_changed();
         self.sync_inputs(window, cx);
         self.clear_selection_if_hidden(window, cx);
@@ -4253,7 +4518,7 @@ impl AppShell {
             return;
         }
         self.open_select = None;
-        self.key_capture = None;
+        self.clear_key_capture();
         if self.page == Page::Test && page != Page::Test && self.test_session.is_some() {
             self.cancel_test_session(cx);
         }
@@ -7787,6 +8052,20 @@ impl AppShell {
                             .on_click(move |_, window, cx| {
                                 view_move_down.update(cx, |this, cx| this.move_scene_action(1, window, cx));
                             }),
+                    ))
+                    .child(div().flex_1())
+                    .child(self.probed(
+                        "scene-delete",
+                        Button::new("scene-delete")
+                            .small()
+                            .danger()
+                            .label("删除场景")
+                            .on_click({
+                                let view_delete = view.clone();
+                                move |_, _window, cx| {
+                                    view_delete.update(cx, |this, cx| this.request_scene_delete(cx));
+                                }
+                            }),
                     )),
             );
 
@@ -7925,6 +8204,7 @@ impl AppShell {
 
     fn screen_edges_page(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
+        let dark = theme.is_dark();
         let mut content = div().flex().flex_col().gap_3().pb_4();
         if self.copy_mode() {
             content = content.child(
@@ -7943,62 +8223,146 @@ impl AppShell {
             }
         }
 
+        let hot_on = self.draft.config.recognizer.enable_hot_corners;
+        let rub_on = self.draft.config.recognizer.enable_rub_edges;
         let view_hot = view.clone();
         let hot_switch = self
             .probed(
                 "screen-enable-hot",
-                div().w(px(46.)).h(px(28.)).flex().items_center().child(self.switch_control(
+                div().w(px(42.)).h(px(24.)).flex().items_center().child(self.switch_control(
                     "screen-enable-hot".into(),
-                    self.draft.config.recognizer.enable_hot_corners,
+                    hot_on,
                     false,
                     move |checked, _window, cx| {
                         view_hot.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableHotCorners, checked, cx));
                     },
                 )),
             )
-            .w(px(46.))
-            .h(px(28.));
+            .w(px(42.))
+            .h(px(24.));
         let view_rub = view.clone();
         let rub_switch = self
             .probed(
                 "screen-enable-rub",
-                div().w(px(46.)).h(px(28.)).flex().items_center().child(self.switch_control(
+                div().w(px(42.)).h(px(24.)).flex().items_center().child(self.switch_control(
                     "screen-enable-rub".into(),
-                    self.draft.config.recognizer.enable_rub_edges,
+                    rub_on,
                     false,
                     move |checked, _window, cx| {
                         view_rub.update(cx, |this, cx| this.set_switch_field(SwitchField::EnableRubEdges, checked, cx));
                     },
                 )),
             )
-            .w(px(46.))
-            .h(px(28.));
-        let intro = self
-            .page_card(cx)
-            .child(self.setting_row("启用触发角", hot_switch, None, None, cx))
-            .child(self.setting_row("启用摩擦边", rub_switch, None, None, cx))
-            .child(self.hint_line("录制、暂停、全屏或禁用应用时不触发。", cx));
-        content = content.child(intro);
+            .w(px(42.))
+            .h(px(24.));
+        let switches = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(px(12.5)).text_color(theme.foreground).child("启用触发角"))
+                    .child(hot_switch),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(px(12.5)).text_color(theme.foreground).child("启用摩擦边"))
+                    .child(rub_switch),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child("录制、暂停、全屏或禁用应用时不触发"),
+            );
+        content = content.child(self.page_card(cx).child(switches));
 
-        let mut panel = self.page_card(cx).child(self.screen_schematic(view, cx));
+        let mut list = div()
+            .relative()
+            .w(px(if self.is_narrow() { 196. } else { 232. }))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pr_3()
+            .border_r_1()
+            .border_color(theme.border.opacity(0.8));
+        list = list.child(self.screen_group_heading("触发角", !hot_on, cx));
+        for slot in [
+            ScreenSlot::Corner(ScreenCorner::LeftTop),
+            ScreenSlot::Corner(ScreenCorner::RightTop),
+            ScreenSlot::Corner(ScreenCorner::LeftBottom),
+            ScreenSlot::Corner(ScreenCorner::RightBottom),
+        ] {
+            list = list.child(self.screen_slot_row(view, slot, cx));
+        }
+        list = list.child(div().h(px(6.)));
+        list = list.child(self.screen_group_heading("摩擦边", !rub_on, cx));
+        for slot in [
+            ScreenSlot::Edge(ScreenEdge::Top),
+            ScreenSlot::Edge(ScreenEdge::Bottom),
+            ScreenSlot::Edge(ScreenEdge::Left),
+            ScreenSlot::Edge(ScreenEdge::Right),
+        ] {
+            list = list.child(self.screen_slot_row(view, slot, cx));
+        }
+        list = list.child(self.probe_overlay("screen-slot-list"));
+
+        let mut editor = div().flex_1().min_w(px(0.)).flex().flex_col().gap_3().pl_4();
         if let Some(slot) = self.screen_slot {
-            let theme = cx.theme();
-            panel = panel
-                .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7)))
+            let group_label = match slot {
+                ScreenSlot::Corner(_) => "触发角",
+                ScreenSlot::Edge(_) => "摩擦边",
+            };
+            let group_on = match slot {
+                ScreenSlot::Corner(_) => hot_on,
+                ScreenSlot::Edge(_) => rub_on,
+            };
+            editor = editor
                 .child(
                     div()
-                        .relative()
                         .w_full()
-                        .child(self.screen_slot_editor(view, slot, cx))
-                        .child(self.probe_overlay(format!("screen-editor-{}", slot.key()))),
-                );
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_size(px(15.)).font_semibold().text_color(theme.foreground).child(slot.label()))
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(crate::theme::inset(dark))
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .child(group_label),
+                        ),
+                )
+                .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7)))
+                .child(self.screen_slot_editor(view, slot, cx));
+            if !group_on {
+                editor = editor.child(self.hint_line("所属总开关已关闭，保存后暂不触发。", cx));
+            }
+            editor = editor.child(self.probe_overlay(format!("screen-editor-{}", slot.key())));
         }
-        content = content.child(panel.child(self.probe_overlay("screen-edge-panel")));
+        let panel = self
+            .page_card(cx)
+            .child(div().relative().w_full().flex().items_start().child(list).child(editor))
+            .child(self.probe_overlay("screen-edge-panel"));
+        content = content.child(panel);
 
         let view_restore = view.clone();
         let restore = Button::new("screen-restore-defaults")
             .small()
-            .label("恢复默认触发角与摩擦边")
+            .label("恢复默认")
             .on_click(move |_, _window, cx| {
                 view_restore.update(cx, |this, cx| {
                     this.confirm_screen_restore = true;
@@ -8007,13 +8371,29 @@ impl AppShell {
                 });
             });
         content = content.child(
-            self.page_card(cx).child(self.setting_row(
-                "恢复默认",
-                restore,
-                None,
-                None,
-                cx,
-            )),
+            self.page_card(cx).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_size(px(12.5)).text_color(theme.foreground).child("恢复默认触发角与摩擦边"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("8 个槽位与两个总开关恢复出厂默认，只写入草稿。"),
+                            ),
+                    )
+                    .child(restore),
+            ),
         );
 
         div()
@@ -8028,72 +8408,51 @@ impl AppShell {
             .child(self.probe_overlay("screen-edges-viewport"))
     }
 
-    fn screen_schematic(&self, view: &Entity<Self>, cx: &App) -> Div {
+    fn screen_group_heading(&self, title: &str, disabled: bool, cx: &App) -> Div {
         let theme = cx.theme();
-        let dark = theme.is_dark();
-        let row_top = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::LeftTop), cx)))
-            .child(div().flex_1().min_w(px(0.)).child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Top), cx)))
-            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::RightTop), cx)));
-        let screen_box = div()
-            .relative()
-            .flex_1()
-            .min_w(px(0.))
-            .h(px(150.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(crate::theme::inset(dark))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("屏幕"))
-            .child(self.probe_overlay("screen-schematic-screen"));
-        let row_mid = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Left), cx)))
-            .child(screen_box)
-            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Right), cx)));
-        let row_bottom = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::LeftBottom), cx)))
-            .child(div().flex_1().min_w(px(0.)).child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Bottom), cx)))
-            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::RightBottom), cx)));
         div()
-            .relative()
             .w_full()
+            .px_2()
+            .pt_1()
+            .pb_1()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
-            .child(row_top)
-            .child(row_mid)
-            .child(row_bottom)
-            .child(self.probe_overlay("screen-schematic"))
+            .child(div().text_size(px(11.)).font_semibold().text_color(theme.muted_foreground).child(title.to_string()))
+            .when(disabled, |this| {
+                this.child(div().text_size(px(10.)).text_color(theme.warning).child("已关闭"))
+            })
     }
 
-    fn screen_slot_button(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> gpui::AnyElement {
+    fn screen_slot_row(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
         let selected = self.screen_slot == Some(slot);
         let pending = self.screen_pending.get(&slot).map(|(_, message)| message.clone());
         let binding = self.draft.config.screen_action(slot);
-        let (summary, full) = if pending.is_some() {
-            ("动作有误".to_string(), "动作草稿有错误".to_string())
+        let summary = if pending.is_some() {
+            "动作有误".to_string()
         } else if let Some(binding) = binding {
-            let description = model::action_text(&binding.action);
             match binding.name.as_deref().filter(|name| !name.trim().is_empty()) {
-                Some(name) => (name.to_string(), format!("{name} · {description}")),
-                None => (model::action_value(&binding.action), description),
+                Some(name) => name.to_string(),
+                None => model::action_value(&binding.action),
             }
         } else {
-            ("什么也不做".to_string(), "什么也不做".to_string())
+            "什么也不做".to_string()
+        };
+        let full = if pending.is_some() {
+            "动作草稿有错误".to_string()
+        } else if let Some(binding) = binding {
+            model::action_text(&binding.action)
+        } else {
+            "什么也不做".to_string()
+        };
+        let dot = if pending.is_some() {
+            theme.danger
+        } else if let Some(binding) = binding {
+            action_color(action_kind_of(&binding.action), cx)
+        } else {
+            theme.muted_foreground
         };
         let view_click = view.clone();
         let hover_bg = crate::theme::hover(dark);
@@ -8103,35 +8462,34 @@ impl AppShell {
             .aria_label(format!("{}：{}", slot.label(), full))
             .relative()
             .w_full()
-            .h(px(56.))
+            .h(px(38.))
             .px_3()
-            .py(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected { theme.primary } else { theme.border.opacity(0.65) })
-            .bg(if selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.55) })
+            .rounded(px(7.))
             .cursor_pointer()
+            .bg(if selected { theme.list_active } else { gpui::transparent_black() })
             .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap_1()
+            .items_center()
+            .gap_2()
             .when(selected, |this| {
-                this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
+                this.child(div().absolute().left(px(1.)).top(px(9.)).bottom(px(9.)).w(px(2.5)).rounded_full().bg(theme.primary))
             })
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .font_semibold()
-                    .text_color(if selected { theme.accent_foreground } else { theme.foreground })
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .when(selected, |this| this.font_semibold())
+                    .text_color(if selected { theme.foreground } else { theme.secondary_foreground })
                     .child(slot.label()),
             )
+            .child(div().flex_1().min_w(px(0.)))
             .child(
                 div()
-                    .w_full()
                     .min_w(px(0.))
+                    .max_w(px(108.))
                     .truncate()
-                    .text_size(px(11.5))
+                    .text_size(px(11.))
                     .text_color(if pending.is_some() { theme.danger } else { theme.muted_foreground })
                     .child(summary),
             )
@@ -8145,14 +8503,7 @@ impl AppShell {
     fn screen_slot_editor(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> Div {
         let theme = cx.theme();
         let current_kind = self.screen_action.as_ref().map(|action| action.kind());
-        let mut body = div().w_full().flex().flex_col().gap_2().pt_2().pb_1();
-        body = body.child(
-            div()
-                .text_size(px(13.))
-                .font_semibold()
-                .text_color(theme.foreground)
-                .child(slot.label()),
-        );
+        let mut body = div().w_full().flex().flex_col().gap_3();
 
         let mut kind_options: Vec<Option<ActionKind>> = vec![None];
         kind_options.extend(ActionKind::ALL.iter().copied().map(Some));
@@ -8620,12 +8971,7 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        svg()
-                            .data(include_bytes!("../../icons/strokeflow-small.svg") as &'static [u8])
-                            .size(px(44.))
-                            .text_color(theme.primary),
-                    )
+                    .child(brand_logo(self.brand_logo_main.as_ref(), theme.primary, 44.))
                     .child(
                         div()
                             .flex()
@@ -9392,6 +9738,86 @@ impl AppShell {
         )
     }
 
+    fn scene_delete_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
+        let theme = cx.theme();
+        let (name, rules) = self
+            .draft
+            .config
+            .scenes
+            .get(self.scene_selected)
+            .map(|scene| {
+                let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
+                let rules = self
+                    .draft
+                    .config
+                    .gestures
+                    .iter()
+                    .filter(|rule| rule.scene.as_deref() == Some(scene.id.as_str()))
+                    .count();
+                (name, rules)
+            })
+            .unwrap_or_else(|| ("（已不存在）".to_string(), 0));
+        let extra = if rules > 0 {
+            format!("它名下的 {rules} 条手势会一并删除。")
+        } else {
+            "该场景名下没有手势。".to_string()
+        };
+        let view_confirm = view.clone();
+        let view_cancel = view.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(crate::theme::scrim(theme.is_dark()))
+            .child(
+                div()
+                    .w(px(460.))
+                    .p_5()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(crate::theme::border_strong(theme.is_dark()))
+                    .bg(crate::theme::surface_alt(theme.is_dark()))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_lg().font_semibold().child("删除场景？"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).whitespace_normal().child(format!(
+                        "场景「{name}」会被删除。{extra}确认后只写入草稿，底栏「保存」才落盘，保存前仍可点「放弃修改」还原。"
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.probed(
+                                "scene-delete-confirm",
+                                Button::new("scene-delete-confirm")
+                                    .small()
+                                    .danger()
+                                    .label("确认删除")
+                                    .on_click(move |_, window, cx| {
+                                        view_confirm.update(cx, |this, cx| this.confirm_scene_delete_action(window, cx));
+                                    }),
+                            ))
+                            .child(self.probed(
+                                "scene-delete-cancel",
+                                Button::new("scene-delete-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(move |_, _window, cx| {
+                                        view_cancel.update(cx, |this, cx| this.cancel_scene_delete(cx));
+                                    }),
+                            )),
+                    ),
+            )
+    }
+
     fn restore_default_dialog(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
         let view_confirm = view.clone();
@@ -9401,6 +9827,7 @@ impl AppShell {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -9452,6 +9879,7 @@ impl AppShell {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -9500,6 +9928,7 @@ impl AppShell {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -9559,6 +9988,7 @@ impl AppShell {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -9604,6 +10034,7 @@ impl AppShell {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -9946,7 +10377,8 @@ impl AppShell {
                             .child(status_text),
                     ),
             )
-            .child(
+            .child(self.probed(
+                "discard",
                 Button::new("discard")
                     .small()
                     .ghost()
@@ -9955,7 +10387,7 @@ impl AppShell {
                     .on_click(move |_, window, cx| {
                         view_discard.update(cx, |this, cx| this.discard(window, cx));
                     }),
-            )
+            ))
             .child(self.probed(
                 "save",
                 Button::new("save")
@@ -10988,6 +11420,8 @@ impl Render for AppShell {
             root.child(self.dialog_layer(self.restore_default_dialog(&view, cx), "dialog-restore", cx))
         } else if self.confirm_screen_restore {
             root.child(self.dialog_layer(self.screen_restore_dialog(&view, cx), "dialog-screen-restore", cx))
+        } else if self.confirm_scene_delete {
+            root.child(self.dialog_layer(self.scene_delete_dialog(&view, cx), "dialog-scene-delete", cx))
         } else if self.confirm_overwrite_external {
             root.child(self.dialog_layer(self.overwrite_external_dialog(&view, cx), "dialog-overwrite", cx))
         } else if self.pending_close {
@@ -11031,7 +11465,6 @@ impl AppShell {
     fn sidebar(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
-        let logo: &'static [u8] = include_bytes!("../../icons/strokeflow-small.svg");
         let compact = self.is_narrow();
         let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
         let mut brand = div()
@@ -11040,7 +11473,11 @@ impl AppShell {
             .when(compact, |this| this.justify_center())
             .when(!compact, |this| this.justify_start().gap(px(9.)).px(px(10.)))
             .h(px(52.))
-            .child(svg().data(logo).size(px(if compact { 24. } else { 19. })).text_color(theme.primary));
+            .child(brand_logo(
+                self.brand_logo_small.as_ref(),
+                theme.primary,
+                if compact { 24. } else { 19. },
+            ));
         if !compact {
             brand = brand.child(
                 div()
@@ -11204,6 +11641,9 @@ pub fn mount(
 ) -> Mounted {
     crate::theme::apply(cx, Some(&mut *window));
     let draft = Draft::new(config);
+    let svg_renderer = cx.svg_renderer();
+    let brand_logo_small = svg_renderer.render_single_frame(include_bytes!("../../icons/strokeflow-small.svg"), 1.0).ok();
+    let brand_logo_main = svg_renderer.render_single_frame(include_bytes!("../../icons/strokeflow.svg"), 1.0).ok();
     let search = make_input(window, cx, "搜索手势", String::new());
     let name = make_input(window, cx, "手势名", String::new());
     let rename_input = make_input(window, cx, "手势名", String::new());
@@ -11311,6 +11751,7 @@ pub fn mount(
         pending_close: false,
         confirm_restore: false,
         confirm_screen_restore: false,
+        confirm_scene_delete: false,
         load_error,
         recovery_backup,
         confirm_recover_default: false,
@@ -11328,6 +11769,7 @@ pub fn mount(
         screen_pending: BTreeMap::new(),
         open_select: None,
         key_capture: None,
+        key_capture_session: None,
         reload_error: initial_reload_error,
         resident,
         window_width: 1200.0,
@@ -11349,6 +11791,8 @@ pub fn mount(
         update_state: UpdateUiState::Idle,
         update_auto_checked: false,
         update_last_finished: None,
+        brand_logo_small,
+        brand_logo_main,
         _subscriptions: Vec::new(),
         ui_probe: ui_probe.clone(),
     });
@@ -11446,6 +11890,13 @@ pub fn mount(
         subscriptions.push(cx.subscribe_in(&scene_name_input, window, |this, _entity, event, _window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_scene_name_change(cx);
+            }
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if this.key_capture.is_some() && !this.global_key_hook_disabled() && !window.is_window_active() {
+                this.clear_key_capture();
+                this.set_status("窗口失去焦点，已取消录入", StatusKind::Info);
+                cx.notify();
             }
         }));
         this._subscriptions = subscriptions;

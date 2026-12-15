@@ -59,11 +59,15 @@ impl Drop for Harness {
 
 impl Harness {
     async fn new(test_cx: &mut TestAppContext, width: f32, height: f32) -> Self {
+        Self::new_with_fixture(test_cx, width, height, scene_fixture()).await
+    }
+
+    async fn new_with_fixture(test_cx: &mut TestAppContext, width: f32, height: f32, fixture: String) -> Self {
         static UI_ENV: std::sync::Once = std::sync::Once::new();
         UI_ENV.call_once(|| std::env::set_var("STROKEFLOW_UI_TEST", "1"));
         let dir = unique_temp_dir("ui");
         let config_path = dir.join("config.toml");
-        std::fs::write(&config_path, scene_fixture()).expect("写入隔离配置");
+        std::fs::write(&config_path, fixture).expect("写入隔离配置");
         let loaded = model::load_with_baseline(Some(&config_path)).expect("读取隔离配置");
         let shell_slot: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
         let slot = shell_slot.clone();
@@ -444,30 +448,39 @@ async fn screen_edges_schematic_edit_capture_and_persist_in_narrow_window(cx: &m
     let viewport = h.bounds("screen-edges-viewport").expect("缺少页面视口");
     assert!(viewport.right() <= px(860.5), "窄窗下页面超出窗口：{viewport:?}");
 
-    // 八个槽位围绕屏幕示意图排布，默认选中左下角并在同一卡片内显示编辑器。
-    let keys = ["left_top", "top", "right_top", "left", "right", "left_bottom", "bottom", "right_bottom"];
+    // 八个槽位在左侧列表里统一行高纵向排布，默认选中左下角；编辑器在同一张卡片右侧。
+    let keys = ["left_top", "right_top", "left_bottom", "right_bottom", "top", "bottom", "left", "right"];
+    let list = h.bounds("screen-slot-list").expect("缺少槽位列表");
     let mut slots = std::collections::HashMap::new();
     for key in keys {
         let bounds = h.bounds(&format!("screen-slot-{key}")).unwrap_or_else(|| panic!("缺少槽位 {key}"));
+        assert!(
+            (bounds.size.height - px(38.)).abs() < px(0.5),
+            "槽位行高不统一：{key} 实际 {}",
+            bounds.size.height
+        );
+        assert!(bounds.left() >= list.left() - px(0.5) && bounds.right() <= list.right() + px(0.5), "{key} 不在列表内");
+        assert!((bounds.left() - list.left()).abs() < px(16.), "{key} 未左对齐");
         slots.insert(key, bounds);
     }
-    let screen = h.bounds("screen-schematic-screen").expect("缺少屏幕示意框");
+    for pair in keys.windows(2) {
+        assert!(slots[pair[0]].center().y < slots[pair[1]].center().y, "{} 应排在 {} 上方", pair[0], pair[1]);
+    }
     let panel = h.bounds("screen-edge-panel").expect("缺少边角面板");
-    assert!(slots["left_top"].center().x < slots["top"].center().x && slots["top"].center().x < slots["right_top"].center().x);
-    assert!(slots["left_top"].center().y < slots["left"].center().y && slots["left"].center().y < slots["left_bottom"].center().y);
-    assert!(slots["top"].center().y < screen.center().y && screen.center().y < slots["bottom"].center().y);
-    assert!(slots["left"].center().x < screen.center().x && screen.center().x < slots["right"].center().x);
-    assert!(panel.left() >= viewport.left() - px(0.5) && panel.right() <= viewport.right() + px(0.5), "示意图面板超出窄窗");
+    assert!(panel.left() >= viewport.left() - px(0.5) && panel.right() <= viewport.right() + px(0.5), "面板超出窄窗");
+    let hot_switch = h.bounds("screen-enable-hot").expect("缺少启用触发角开关");
+    assert!(hot_switch.bottom() <= panel.top() + px(0.5), "总开关应在面板上方独立成行");
     assert_eq!(h.screen_slot(), Some(ScreenSlot::Corner(ScreenCorner::LeftBottom)), "默认应选中左下角");
-    assert!(h.bounds("screen-editor-left_bottom").is_some(), "默认选中槽位应显示编辑器");
+    let editor = h.bounds("screen-editor-left_bottom").expect("默认选中槽位应显示编辑器");
+    assert!(editor.left() >= list.right() - px(0.5), "编辑器应在槽位列表右侧，而不是掉到下方");
+    assert!(editor.right() <= panel.right() + px(0.5) && editor.top() >= panel.top() - px(0.5), "编辑器应在同一面板内");
 
     let corner = ScreenSlot::Corner(ScreenCorner::LeftTop);
     h.click("screen-slot-left_top").expect("点击左上角槽位");
     assert_eq!(h.screen_slot(), Some(corner), "点击槽位应切换选中");
-    let schematic = h.bounds("screen-schematic").expect("缺少示意图边界");
     let editor = h.bounds("screen-editor-left_top").expect("点击后应显示左上角编辑器");
-    assert!(editor.top() >= schematic.bottom() - px(0.5), "编辑器应在示意图下方");
-    assert!(editor.top() >= panel.top() && editor.bottom() <= panel.bottom() + px(0.5), "编辑器应在同一面板内");
+    assert!(editor.left() >= list.right() - px(0.5) && editor.right() <= panel.right() + px(0.5), "切换后编辑器仍在右侧同一面板");
+    assert!(editor.top() >= panel.top() - px(0.5) && editor.bottom() <= panel.bottom() + px(0.5), "编辑器被面板裁切");
 
     // 动作下拉：先选「什么也不做」，再选「按键序列」并用快捷键录入捕获。
     h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚动到动作下拉");
@@ -514,7 +527,7 @@ async fn screen_edges_schematic_edit_capture_and_persist_in_narrow_window(cx: &m
     h.scroll_into_view("screen-edges-viewport", "screen-slot-left").expect("滚动到左边缘槽位");
     h.click("screen-slot-left").expect("点击左边缘槽位");
     assert_eq!(h.screen_slot(), Some(edge), "点击边缘槽位应切换选中");
-    assert!(h.bounds("screen-editor-left").is_some(), "左边缘编辑器应显示在示意图下方");
+    assert!(h.bounds("screen-editor-left").is_some(), "左边缘编辑器应显示在同一面板右侧");
     h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚动到动作下拉");
     h.click("screen-action-kind-trigger").expect("打开动作下拉");
     h.scroll_into_view("screen-edges-viewport", "screen-action-kind-option-3").expect("滚动到命令行");
@@ -725,5 +738,195 @@ async fn scene_page_renames_and_reorders_without_breaking_selection(cx: &mut Tes
         let shell = h.shell.read(cx);
         assert_eq!(shell.scene_selected, 2, "下移后应回到原下标");
         assert_eq!(shell.draft.config.scenes[2].name, "场景 2X");
+    });
+}
+
+#[gpui::test]
+async fn brand_icons_render_in_color_with_tail_and_cursor_cutout(cx: &mut TestAppContext) {
+    let (small, main, mono) = cx.update(|cx| {
+        let renderer = cx.svg_renderer();
+        (
+            renderer
+                .render_single_frame(include_bytes!("../../../icons/strokeflow-small.svg"), 1.0)
+                .expect("简化版品牌图标应能栅格化"),
+            renderer
+                .render_single_frame(include_bytes!("../../../icons/strokeflow.svg"), 1.0)
+                .expect("主品牌图标应能栅格化"),
+            renderer
+                .render_single_frame(include_bytes!("../../../icons/strokeflow-mono.svg"), 1.0)
+                .expect("单色兜底图标应能栅格化"),
+        )
+    });
+    for (label, image) in [("small", &small), ("main", &main)] {
+        let size = image.size(0);
+        assert!(size.width.0 >= 256 && size.height.0 >= 256, "{label} 尺寸不对：{size:?}");
+        let bytes = image.as_bytes(0).expect("缺少像素");
+        let mut colors = std::collections::BTreeSet::new();
+        let mut opaque = 0usize;
+        for pixel in bytes.chunks_exact(4) {
+            if pixel[3] > 200 {
+                opaque += 1;
+                colors.insert([pixel[2], pixel[1], pixel[0]]);
+            }
+        }
+        assert!(opaque > 1000, "{label} 几乎全是透明像素");
+        assert!(colors.len() > 20, "{label} 只有 {} 种颜色，像被压成了单色实心块", colors.len());
+        let bright = colors.iter().any(|color| color[0] > 180 && color[1] > 200 && color[2] > 220);
+        let dark = colors.iter().any(|color| color[0] < 60 && color[1] < 90);
+        assert!(bright && dark, "{label} 缺少浅色头部或深色彗尾");
+    }
+    let mono_bytes = mono.as_bytes(0).expect("缺少单色像素");
+    let mono_size = mono.size(0);
+    let width = mono_size.width.0 as usize;
+    let height = mono_size.height.0 as usize;
+    let alpha_at = |x: usize, y: usize| mono_bytes[(y * width + x) * 4 + 3];
+    let opaque = mono_bytes.chunks_exact(4).filter(|pixel| pixel[3] > 200).count();
+    assert!(opaque > 1000, "单色兜底剪影不应为空");
+    // 从边框洪水填充外部透明区，剩下的透明像素就是剪影内部的镂空（光标孔）
+    let mut outside = vec![false; width * height];
+    let mut stack = Vec::new();
+    for x in 0..width {
+        for y in [0, height - 1] {
+            if alpha_at(x, y) < 128 && !outside[y * width + x] {
+                outside[y * width + x] = true;
+                stack.push((x, y));
+            }
+        }
+    }
+    for y in 0..height {
+        for x in [0, width - 1] {
+            if alpha_at(x, y) < 128 && !outside[y * width + x] {
+                outside[y * width + x] = true;
+                stack.push((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = stack.pop() {
+        let mut visit = |nx: usize, ny: usize, outside: &mut Vec<bool>, stack: &mut Vec<(usize, usize)>| {
+            let index = ny * width + nx;
+            if !outside[index] && alpha_at(nx, ny) < 128 {
+                outside[index] = true;
+                stack.push((nx, ny));
+            }
+        };
+        if x > 0 {
+            visit(x - 1, y, &mut outside, &mut stack);
+        }
+        if x + 1 < width {
+            visit(x + 1, y, &mut outside, &mut stack);
+        }
+        if y > 0 {
+            visit(x, y - 1, &mut outside, &mut stack);
+        }
+        if y + 1 < height {
+            visit(x, y + 1, &mut outside, &mut stack);
+        }
+    }
+    let holes = mono_bytes
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(index, pixel)| pixel[3] < 128 && !outside[*index])
+        .count();
+    assert!(holes > 100, "单色兜底剪影缺少内部光标镂空：{holes}");
+}
+
+#[gpui::test]
+async fn scene_page_deletes_only_after_confirmation_and_reverts_with_discard(cx: &mut TestAppContext) {
+    let mut fixture = scene_fixture();
+    fixture.push_str(
+        "[[gestures]]\nstroke = [\"S\"]\nscene = \"s2\"\naction = { type = \"window\", op = \"close\" }\n",
+    );
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., fixture).await;
+    h.open_scene_manager();
+    h.click_scene_row(2).expect("选择场景 2");
+
+    h.click("scene-delete").expect("点击删除场景");
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).confirm_scene_delete), "应先弹出确认框");
+    h.click("scene-delete-cancel").expect("取消删除");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.confirm_scene_delete);
+        assert_eq!(shell.draft.config.scenes.len(), 14, "取消后不应删除场景");
+        assert_eq!(shell.draft.config.gestures.len(), 2);
+    });
+
+    h.click("scene-delete").expect("再次点击删除场景");
+    h.click("scene-delete-confirm").expect("确认删除");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.confirm_scene_delete, "确认后应关闭弹窗");
+        assert_eq!(shell.draft.config.scenes.len(), 13, "场景未删除");
+        assert_eq!(shell.draft.config.scenes[2].id, "s3", "删除后应选中原来的下一个场景");
+        assert_eq!(shell.scene_selected, 2);
+        assert_eq!(shell.draft.config.gestures.len(), 1, "场景名下规则应一并删除，全局规则保留");
+        assert!(shell.draft.config.gestures[0].scene.is_none(), "保留的全局规则不应被改动");
+        assert!(shell.is_dirty(), "删除场景应标记未保存");
+        assert!(shell.status.contains("已删除场景"), "缺少删除反馈：{}", shell.status);
+    });
+
+    // 未保存前放弃修改：场景与规则都回来，场景名/输入框也重新同步
+    h.click("discard").expect("点击放弃修改");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.scenes.len(), 14, "放弃后场景应恢复");
+        assert_eq!(shell.draft.config.gestures.len(), 2, "放弃后规则应恢复");
+        assert_eq!(shell.draft.config.gestures[1].scene.as_deref(), Some("s2"));
+        assert!(!shell.is_dirty());
+        assert_eq!(
+            shell.scene_name_input.read(cx).value().as_ref(),
+            "场景 2",
+            "放弃后场景名输入框应重新同步"
+        );
+    });
+
+    // 再删一次并保存：删除结果应写盘
+    h.click_scene_row(2).expect("重新选择场景 2");
+    h.click("scene-delete").expect("再次点击删除场景");
+    h.click("scene-delete-confirm").expect("确认删除");
+    h.click("save").expect("点击保存");
+    let (dirty, kind, status) = h.status();
+    assert!(!dirty, "保存后仍为未保存：{status}");
+    assert_eq!(kind, StatusKind::Ok, "保存状态不是成功：{status}");
+    let saved = std::fs::read_to_string(&h.config_path).expect("读取保存后的配置");
+    let reread = Config::from_toml(&saved).expect("重读保存后的配置失败");
+    assert_eq!(reread.scenes.len(), 13, "删除场景未写盘");
+    assert_eq!(reread.gestures.len(), 1, "场景名下规则删除未写盘");
+}
+
+#[gpui::test]
+async fn external_reload_shrinking_scenes_resyncs_selection_and_name_input(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.open_scene_manager();
+    h.click_scene_row(13).expect("选择最后一个场景");
+    assert_eq!(h.selected_scene(), 13);
+    let smaller = r#"[[scenes]]
+id = "a"
+name = "A"
+[[scenes.match]]
+process = "a.exe"
+
+[[scenes]]
+id = "b"
+name = "B"
+[[scenes.match]]
+process = "b.exe"
+
+[[gestures]]
+stroke = ["W"]
+name = "测试手势"
+action = { type = "keys", sequence = ["alt", "left"] }
+"#;
+    std::fs::write(&h.config_path, smaller).expect("写入外部修改后的配置");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| this.refresh_disk_state(window, cx));
+    });
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.scenes.len(), 2, "外部配置应已自动载入");
+        assert!(shell.scene_selected < 2, "场景下标应被夹到新范围内：{}", shell.scene_selected);
+        let expected = shell.draft.config.scenes[shell.scene_selected].name.clone();
+        assert_eq!(shell.scene_name_input.read(cx).value().as_ref(), expected, "场景名输入框应同步到新选中项");
+        assert!(!shell.is_dirty(), "自动重载后不应处于未保存状态");
     });
 }

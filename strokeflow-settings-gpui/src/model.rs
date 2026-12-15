@@ -714,47 +714,7 @@ pub enum ActionFlag {
 
 /// 把一次按键捕获规范成配置里的组合键写法；单独按修饰键、或不认识的键返回 None。
 pub fn capture_chord(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<String> {
-    let lower = key.trim().to_ascii_lowercase();
-    let normalized = match lower.as_str() {
-        "" | "control" | "ctrl" | "alt" | "shift" | "platform" | "win" | "meta" | "super" | "cmd"
-        | "command" | "option" | "os" => return None,
-        "return" => "enter".to_string(),
-        "escape" => "esc".to_string(),
-        "page_up" => "pageup".to_string(),
-        "page_down" => "pagedown".to_string(),
-        " " => "space".to_string(),
-        "=" | "+" => "oem_plus".to_string(),
-        "-" => "oem_minus".to_string(),
-        "." => "oem_period".to_string(),
-        "[" => "oem_4".to_string(),
-        "\\" => "oem_5".to_string(),
-        "]" => "oem_6".to_string(),
-        "'" => "oem_7".to_string(),
-        "tab" | "space" | "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown" | "left"
-        | "right" | "up" | "down" => lower.clone(),
-        _ if lower.starts_with('f')
-            && lower[1..].parse::<u8>().is_ok_and(|number| (1..=12).contains(&number)) =>
-        {
-            lower.clone()
-        }
-        _ if lower.len() == 1 && lower.as_bytes()[0].is_ascii_alphanumeric() => lower.clone(),
-        _ => return None,
-    };
-    let mut parts = Vec::new();
-    if ctrl {
-        parts.push("ctrl");
-    }
-    if alt {
-        parts.push("alt");
-    }
-    if shift {
-        parts.push("shift");
-    }
-    if win {
-        parts.push("win");
-    }
-    parts.push(normalized.as_str());
-    Some(parts.join("+"))
+    settings::key_input::normalize_chord(key, ctrl, alt, shift, win)
 }
 
 /// 按键序列的写法：段内用 `+` 连键，段间用 `→` 或逗号隔开。
@@ -1607,6 +1567,41 @@ impl Draft {
         Some(new_index)
     }
 
+    /// 删除场景，并移除绑定在它名下的手势（场景通过 id 绑定）。返回被删除规则原来的下标列表。
+    pub fn delete_scene(&mut self, scene_index: usize) -> Option<Vec<usize>> {
+        let scene = self.config.scenes.get(scene_index)?.clone();
+        self.config.scenes.remove(scene_index);
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.config.gestures.len());
+        for (index, rule) in std::mem::take(&mut self.config.gestures).into_iter().enumerate() {
+            if rule.scene.as_deref() == Some(scene.id.as_str()) {
+                removed.push(index);
+            } else {
+                kept.push(rule);
+            }
+        }
+        self.config.gestures = kept;
+        if let Some(editor) = self.editor.take() {
+            if !removed.contains(&editor.index) {
+                let shift = removed.iter().filter(|removed| **removed < editor.index).count();
+                self.editor = Some(RuleEditor { index: editor.index - shift, ..editor });
+            }
+        }
+        self.pending_actions = self
+            .pending_actions
+            .iter()
+            .filter_map(|(key, pending)| {
+                if removed.contains(key) {
+                    return None;
+                }
+                let shift = removed.iter().filter(|removed| *removed < key).count();
+                Some((key - shift, pending.clone()))
+            })
+            .collect();
+        self.refresh();
+        Some(removed)
+    }
+
     /// 改动作表单：能写成动作就写回配置，写不成就按规则下标记成待处理的草稿与原因，
     /// 配置里的旧动作不动；切行、改名、筛选、切页后回来仍保留，保存被拦下，放弃才清掉。
     pub fn set_action(&mut self, action: ActionDraft) {
@@ -1848,6 +1843,55 @@ action = { type = "volume", delta = 2 }
         assert!(draft.remove_scene_match(0, match_index));
         assert_eq!(draft.config.scenes[0].matches.len(), 1);
         assert!(!draft.remove_scene_match(0, 99));
+    }
+
+    #[test]
+    fn deleting_a_scene_removes_its_rules_and_shifts_selection() {
+        let config = Config::from_toml(
+            r#"
+[[scenes]]
+id = "a"
+name = "A"
+[[scenes.match]]
+process = "a.exe"
+
+[[scenes]]
+id = "b"
+name = "B"
+[[scenes.match]]
+process = "b.exe"
+
+[[gestures]]
+stroke = ["N"]
+scene = "a"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["S"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["E"]
+scene = "a"
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let mut draft = Draft::new(config.clone());
+        draft.select(Some(1));
+        let removed = draft.delete_scene(0).expect("场景应能删除");
+        assert_eq!(removed, vec![0, 2], "应返回被删规则下标");
+        assert_eq!(draft.config.scenes.len(), 1);
+        assert_eq!(draft.config.scenes[0].id, "b");
+        assert_eq!(draft.config.gestures.len(), 1);
+        assert_eq!(draft.selected(), Some(0), "保留的选中规则下标应随删除前移");
+        assert!(draft.config.gestures[0].scene.is_none());
+
+        let mut draft = Draft::new(config);
+        draft.select(Some(0));
+        draft.delete_scene(0).expect("场景应能删除");
+        assert_eq!(draft.selected(), None, "选中的规则随场景删除后应清空选中");
+        assert!(draft.delete_scene(9).is_none(), "越界删除应返回 None");
     }
 
     #[test]
@@ -2455,6 +2499,7 @@ action = { type = "window", op = "close" }
         assert_eq!(capture_chord("Return", false, false, false, false).as_deref(), Some("enter"));
         assert_eq!(capture_chord("escape", false, false, false, false).as_deref(), Some("esc"));
         assert_eq!(capture_chord("F12", false, false, false, false).as_deref(), Some("f12"));
+        assert_eq!(capture_chord("tab", false, true, false, false).as_deref(), Some("alt+tab"));
         assert_eq!(capture_chord("+", true, false, false, false).as_deref(), Some("ctrl+oem_plus"));
         assert_eq!(capture_chord("control", true, false, false, false), None);
         assert_eq!(capture_chord("shift", false, false, true, false), None);

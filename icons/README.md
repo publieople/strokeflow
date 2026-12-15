@@ -41,4 +41,6 @@ node icons/export-icons.cjs
 
 ## 注意
 
-托盘图标取的是 exe 内嵌的 2 号资源 `tray.ico`（见 `strokeflow-win/src/tray.rs` 与 `strokeflow-win/strokeflow.rc`），也就是简化版；1 号资源仍是文件图标。单色版和反白版目前没有代码引用。深色任务栏上要用反白版，单色版会看不见。
+托盘图标取的是 exe 内嵌的 2 号资源 `tray.ico`（见 `strokeflow-win/src/tray.rs` 与 `strokeflow-win/strokeflow.rc`），也就是简化版；1 号资源仍是文件图标（窗口标题栏/任务栏/快捷方式/安装包统一用它）。`strokeflow.ico` 实测含 16/32/48/64/128/256 六帧，`tray.ico` 含 16/24/32 三帧，帧内容均为带浅色头部、光标与深蓝彗尾的完整图标。
+
+GPUI 设置界面里不能把彩色 SVG 直接交给 `svg()`：GPUI 的 `svg()` 只取 alpha 蒙版再用 `text_color` 统一上色，会把渐变、浅色头部和深色彗尾压成一块实心蓝色，内嵌的深色光标也因为没有透明镂空而消失。设置界面的侧栏（`strokeflow-small.svg`）与关于页（`strokeflow.svg`）改为先用 GPUI 的 `SvgRenderer` 栅格化成彩色位图再以 `img()` 显示；栅格化失败时才退回 `strokeflow-mono.svg`（`fill-rule="evenodd"` 的光标是真透明孔）。单色版/反白版目前只作这个兜底与素材保留。

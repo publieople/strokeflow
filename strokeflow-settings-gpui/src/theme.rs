@@ -70,7 +70,7 @@ fn palette(dark: bool) -> Palette {
             border_strong: rgb(0xC5CBD5).into(),
             text: rgb(0x14171C).into(),
             text_secondary: rgb(0x515965).into(),
-            text_muted: rgb(0x7A8390).into(),
+            text_muted: rgb(0x68707D).into(),
             accent: rgb(0x2563EB).into(),
             accent_hover: rgb(0x1D4ED8).into(),
             accent_active: rgb(0x1E40AF).into(),
@@ -166,11 +166,13 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) {
         theme.colors.primary = p.accent;
         theme.colors.primary_hover = p.accent_hover;
         theme.colors.primary_active = p.accent_active;
-        theme.colors.primary_foreground = rgb(0xFFFFFF).into();
+        // 深色主题的强调/状态色偏亮，实心按钮上用深色字才看得清；浅色主题继续用白字
+        let on_filled: Hsla = if dark { rgb(0x0B1018).into() } else { rgb(0xFFFFFF).into() };
+        theme.colors.primary_foreground = on_filled;
         theme.colors.button_primary = p.accent;
         theme.colors.button_primary_hover = p.accent_hover;
         theme.colors.button_primary_active = p.accent_active;
-        theme.colors.button_primary_foreground = rgb(0xFFFFFF).into();
+        theme.colors.button_primary_foreground = on_filled;
         theme.colors.ring = p.accent;
         theme.colors.caret = p.accent;
         theme.colors.selection = p.accent_soft;
@@ -198,21 +200,21 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) {
         theme.colors.status_bar = p.surface;
         theme.colors.status_bar_border = p.border;
         theme.colors.success = p.success;
-        theme.colors.success_foreground = rgb(0xFFFFFF).into();
+        theme.colors.success_foreground = on_filled;
         theme.colors.success_hover = p.success.opacity(0.88);
         theme.colors.warning = p.warning;
-        theme.colors.warning_foreground = rgb(0xFFFFFF).into();
+        theme.colors.warning_foreground = on_filled;
         theme.colors.warning_hover = p.warning.opacity(0.88);
         theme.colors.danger = p.danger;
-        theme.colors.danger_foreground = rgb(0xFFFFFF).into();
+        theme.colors.danger_foreground = on_filled;
         theme.colors.danger_hover = p.danger.opacity(0.88);
         theme.colors.info = p.info;
-        theme.colors.info_foreground = rgb(0xFFFFFF).into();
+        theme.colors.info_foreground = on_filled;
         theme.colors.info_hover = p.info.opacity(0.88);
         theme.colors.button_danger = p.danger;
         theme.colors.button_danger_hover = p.danger.opacity(0.88);
         theme.colors.button_danger_active = p.danger.opacity(0.78);
-        theme.colors.button_danger_foreground = rgb(0xFFFFFF).into();
+        theme.colors.button_danger_foreground = on_filled;
         theme.colors.switch = p.border_strong;
         theme.colors.switch_thumb = rgb(0xF8FAFF).into();
         theme.colors.scrollbar = p.canvas;
