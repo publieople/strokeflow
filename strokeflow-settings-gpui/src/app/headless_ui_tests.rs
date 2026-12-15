@@ -28,6 +28,7 @@ fn scene_fixture() -> String {
             ));
         }
     }
+    toml.push_str("[[gestures]]\nstroke = [\"W\"]\nname = \"测试手势\"\naction = { type = \"keys\", sequence = [\"alt\", \"left\"] }\n");
     toml
 }
 
@@ -280,6 +281,48 @@ impl Harness {
         self.cx.update(|_, cx| self.shell.read(cx).draft.config.recognizer.enable_rub_edges)
     }
 
+    fn select_rule(&mut self, raw: usize) {
+        self.cx.update(|window, cx| {
+            self.shell.update(cx, |this, cx| this.select_raw(raw, window, cx));
+        });
+        self.draw(2);
+    }
+
+    fn rule_trigger(&mut self, raw: usize) -> TriggerKey {
+        self.cx.update(|_, cx| self.shell.read(cx).draft.config.gestures[raw].trigger)
+    }
+
+    fn rule_modifiers(&mut self, raw: usize) -> Vec<Modifier> {
+        self.cx.update(|_, cx| self.shell.read(cx).draft.config.gestures[raw].modifiers.clone())
+    }
+
+    fn rule_action(&mut self, raw: usize) -> Action {
+        self.cx.update(|_, cx| self.shell.read(cx).draft.config.gestures[raw].action.clone())
+    }
+
+    fn test_trigger(&mut self) -> TriggerKey {
+        self.cx.update(|_, cx| self.shell.read(cx).test.trigger)
+    }
+
+    fn test_modifiers(&mut self) -> Vec<Modifier> {
+        self.cx.update(|_, cx| self.shell.read(cx).test.modifiers.clone())
+    }
+
+    fn capture_mouse_click(&mut self, pos: Point<Pixels>, button: MouseButton, modifiers: Modifiers) {
+        self.cx.simulate_mouse_move(pos, None, Modifiers::none());
+        self.draw(2);
+        self.cx.simulate_event(MouseDownEvent {
+            position: pos,
+            button,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        self.draw(1);
+        self.cx.simulate_event(MouseUpEvent { position: pos, button, modifiers, click_count: 1 });
+        self.draw(2);
+    }
+
     fn open_scene_manager(&mut self) {
         self.click("scene-manager-toggle").expect("点击场景管理");
         let open = self.cx.update(|_, cx| self.shell.read(cx).scene_manager_open);
@@ -394,46 +437,64 @@ async fn empty_scene_match_blocks_save_without_touching_file(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-async fn screen_edges_edit_inline_in_row_and_persist_in_narrow_window(cx: &mut TestAppContext) {
+async fn screen_edges_schematic_edit_capture_and_persist_in_narrow_window(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 860., 760.).await;
     h.click("nav-screen-edges").expect("切到触发角与摩擦边页");
     h.draw(2);
     let viewport = h.bounds("screen-edges-viewport").expect("缺少页面视口");
     assert!(viewport.right() <= px(860.5), "窄窗下页面超出窗口：{viewport:?}");
 
+    // 八个槽位围绕屏幕示意图排布，默认选中左下角并在同一卡片内显示编辑器。
+    let keys = ["left_top", "top", "right_top", "left", "right", "left_bottom", "bottom", "right_bottom"];
+    let mut slots = std::collections::HashMap::new();
+    for key in keys {
+        let bounds = h.bounds(&format!("screen-slot-{key}")).unwrap_or_else(|| panic!("缺少槽位 {key}"));
+        slots.insert(key, bounds);
+    }
+    let screen = h.bounds("screen-schematic-screen").expect("缺少屏幕示意框");
+    let panel = h.bounds("screen-edge-panel").expect("缺少边角面板");
+    assert!(slots["left_top"].center().x < slots["top"].center().x && slots["top"].center().x < slots["right_top"].center().x);
+    assert!(slots["left_top"].center().y < slots["left"].center().y && slots["left"].center().y < slots["left_bottom"].center().y);
+    assert!(slots["top"].center().y < screen.center().y && screen.center().y < slots["bottom"].center().y);
+    assert!(slots["left"].center().x < screen.center().x && screen.center().x < slots["right"].center().x);
+    assert!(panel.left() >= viewport.left() - px(0.5) && panel.right() <= viewport.right() + px(0.5), "示意图面板超出窄窗");
+    assert_eq!(h.screen_slot(), Some(ScreenSlot::Corner(ScreenCorner::LeftBottom)), "默认应选中左下角");
+    assert!(h.bounds("screen-editor-left_bottom").is_some(), "默认选中槽位应显示编辑器");
+
     let corner = ScreenSlot::Corner(ScreenCorner::LeftTop);
-    let corner_key = "screen-slot-left_top";
-    assert!(h.screen_action(corner).is_none(), "隔离配置初始应为什么也不做");
-    h.scroll_into_view("screen-edges-viewport", corner_key).expect("滚动到左上角条目");
-    h.click(corner_key).expect("点击左上角条目");
-    assert_eq!(h.screen_slot(), Some(corner), "点击条目应选中该槽位");
+    h.click("screen-slot-left_top").expect("点击左上角槽位");
+    assert_eq!(h.screen_slot(), Some(corner), "点击槽位应切换选中");
+    let schematic = h.bounds("screen-schematic").expect("缺少示意图边界");
+    let editor = h.bounds("screen-editor-left_top").expect("点击后应显示左上角编辑器");
+    assert!(editor.top() >= schematic.bottom() - px(0.5), "编辑器应在示意图下方");
+    assert!(editor.top() >= panel.top() && editor.bottom() <= panel.bottom() + px(0.5), "编辑器应在同一面板内");
 
-    let header = h.bounds(corner_key).expect("缺少条目头");
-    let card = h.bounds("screen-slot-card-left_top").expect("缺少条目容器");
-    let editor = h.bounds("screen-editor-left_top").expect("点击后应在条目内展开编辑器");
-    assert!(editor.top() >= header.bottom() - px(0.5), "编辑器应紧接在条目头下方：{editor:?} / {header:?}");
-    assert!(editor.top() >= card.top() && editor.bottom() <= card.bottom() + px(0.5), "编辑器不在条目容器内");
-    assert!(card.left() >= viewport.left() - px(0.5) && card.right() <= viewport.right() + px(0.5), "条目超出窄窗可用宽度");
-
-    // 什么也不做可以清空动作，再选「发送文本」并填写名称和文本。
-    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-none").expect("滚动到什么也不做");
-    h.click("screen-action-kind-none").expect("点击什么也不做");
+    // 动作下拉：先选「什么也不做」，再选「按键序列」并用快捷键录入捕获。
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚动到动作下拉");
+    h.click("screen-action-kind-trigger").expect("打开动作下拉");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-option-0").expect("滚动到下拉项");
+    h.click("screen-action-kind-option-0").expect("选择什么也不做");
     assert!(h.screen_action(corner).is_none(), "什么也不做未清空动作");
-    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-1").expect("滚动到发送文本");
-    h.click("screen-action-kind-1").expect("点击发送文本");
-    assert!(matches!(h.screen_action(corner), Some(ScreenAction { action: Action::SendText { .. }, .. })), "选择动作类型未写入草稿");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚动到动作下拉");
+    h.click("screen-action-kind-trigger").expect("再次打开动作下拉");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-option-1").expect("滚动到按键序列");
+    h.click("screen-action-kind-option-1").expect("选择按键序列");
+    assert!(matches!(h.screen_action(corner), Some(ScreenAction { action: Action::Keys { .. }, .. })), "选择动作类型未写入草稿");
     h.scroll_into_view("screen-edges-viewport", "screen-input-name").expect("滚动到名称输入框");
     h.click("screen-input-name").expect("点击名称输入框");
     h.cx.simulate_input("corner");
     h.draw(2);
-    h.scroll_into_view("screen-edges-viewport", "screen-input-action").expect("滚动到动作输入框");
-    h.click("screen-input-action").expect("点击动作输入框");
-    h.cx.simulate_input("abc");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-record").expect("滚动到快捷键录入");
+    h.click("screen-action-record").expect("点击快捷键录入");
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).is_capturing(CaptureTarget::ScreenAction(corner))), "未进入快捷键捕获");
+    h.cx.simulate_keystrokes("ctrl-v");
     h.draw(2);
     match h.screen_action(corner) {
-        Some(ScreenAction { name: Some(name), action: Action::SendText { text } }) => {
+        Some(ScreenAction { name: Some(name), action: Action::Keys { sequence } }) => {
             assert_eq!(name, "corner", "名称未写入草稿");
-            assert_eq!(text, "abc", "文本未写入草稿");
+            let chords = sequence.chords();
+            assert_eq!(chords.len(), 1, "应捕获为一段组合键");
+            assert_eq!(chords[0], &["ctrl".to_string(), "v".to_string()][..], "快捷键未写入草稿");
         }
         other => panic!("左上角动作不对：{other:?}"),
     }
@@ -448,24 +509,16 @@ async fn screen_edges_edit_inline_in_row_and_persist_in_narrow_window(cx: &mut T
     h.click("screen-enable-rub").expect("点击启用摩擦边开关");
     assert!(!h.enable_rub_edges(), "启用摩擦边开关未关掉");
 
-    // 再点同一行收起，点另一条边缘则在另一行内就地展开。
-    h.scroll_into_view("screen-edges-viewport", corner_key).expect("滚回左上角条目");
-    h.click(corner_key).expect("再次点击左上角条目");
-    assert_eq!(h.screen_slot(), None, "再次点击应收起编辑器");
-    assert!(matches!(h.screen_action(corner), Some(ScreenAction { action: Action::SendText { .. }, .. })), "收起后动作草稿不应丢失");
-
+    // 切到左边缘，用下拉选命令行并填写命令与开关。
     let edge = ScreenSlot::Edge(ScreenEdge::Left);
-    h.scroll_into_view("screen-edges-viewport", "screen-slot-left").expect("滚动到左边缘条目");
-    h.click("screen-slot-left").expect("点击左边缘条目");
-    assert_eq!(h.screen_slot(), Some(edge), "点击边缘条目应选中该槽位");
-    let edge_header = h.bounds("screen-slot-left").expect("缺少左边缘条目头");
-    let edge_card = h.bounds("screen-slot-card-left").expect("缺少左边缘条目容器");
-    let edge_editor = h.bounds("screen-editor-left").expect("点击后应在左边缘条目内展开编辑器");
-    assert!(edge_editor.top() >= edge_header.bottom() - px(0.5), "边缘编辑器应紧接在条目头下方");
-    assert!(edge_editor.bottom() <= edge_card.bottom() + px(0.5), "边缘编辑器不在条目容器内");
-
-    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-2").expect("滚动到命令行动作类型");
-    h.click("screen-action-kind-2").expect("点击命令行");
+    h.scroll_into_view("screen-edges-viewport", "screen-slot-left").expect("滚动到左边缘槽位");
+    h.click("screen-slot-left").expect("点击左边缘槽位");
+    assert_eq!(h.screen_slot(), Some(edge), "点击边缘槽位应切换选中");
+    assert!(h.bounds("screen-editor-left").is_some(), "左边缘编辑器应显示在示意图下方");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚动到动作下拉");
+    h.click("screen-action-kind-trigger").expect("打开动作下拉");
+    h.scroll_into_view("screen-edges-viewport", "screen-action-kind-option-3").expect("滚动到命令行");
+    h.click("screen-action-kind-option-3").expect("选择命令行");
     h.scroll_into_view("screen-edges-viewport", "screen-input-action").expect("滚动到命令输入框");
     h.click("screen-input-action").expect("点击命令输入框");
     h.cx.simulate_input("echo hi");
@@ -498,9 +551,9 @@ async fn screen_edges_edit_inline_in_row_and_persist_in_narrow_window(cx: &mut T
     assert!(reread.recognizer.enable_hot_corners, "启用触发角开关未保存");
     assert!(!reread.recognizer.enable_rub_edges, "启用摩擦边开关未保存");
     match reread.screen_action(corner) {
-        Some(ScreenAction { name: Some(name), action: Action::SendText { text } }) => {
+        Some(ScreenAction { name: Some(name), action: Action::Keys { sequence } }) => {
             assert_eq!(name, "corner");
-            assert_eq!(text, "abc");
+            assert_eq!(sequence.chords()[0], &["ctrl".to_string(), "v".to_string()][..]);
         }
         other => panic!("保存后的左上角动作不对：{other:?}"),
     }
@@ -513,3 +566,61 @@ async fn screen_edges_edit_inline_in_row_and_persist_in_narrow_window(cx: &mut T
     }
 }
 
+#[gpui::test]
+async fn test_page_trigger_capture_records_mouse_and_modifiers(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 900.).await;
+    h.click("nav-test").expect("切到测试页");
+    h.draw(2);
+    h.scroll_into_view("test-viewport", "test-trigger-capture").expect("滚动到触发方式");
+    h.click("test-trigger-capture").expect("点击触发方式录入");
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).is_capturing(CaptureTarget::TestTrigger)), "未进入触发方式捕获");
+    let pos = h.bounds("test-trigger-capture").expect("缺少触发方式框").center();
+    let mut modifiers = Modifiers::none();
+    modifiers.control = true;
+    modifiers.alt = true;
+    h.capture_mouse_click(pos, MouseButton::Middle, modifiers);
+    assert_eq!(h.test_trigger(), TriggerKey::Middle, "起手键未录入");
+    assert_eq!(h.test_modifiers(), vec![Modifier::Ctrl, Modifier::Alt], "修饰键未录入");
+    assert!(!h.cx.update(|_, cx| h.shell.read(cx).is_capturing(CaptureTarget::TestTrigger)), "松开后应结束捕获");
+}
+
+#[gpui::test]
+async fn gesture_detail_trigger_and_hotkey_capture_updates_draft(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 900.).await;
+    h.select_rule(0);
+    h.scroll_into_view("detail-viewport", "detail-trigger-capture").expect("滚动到触发方式录入框");
+    h.click("detail-trigger-capture").expect("点击触发方式录入框");
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).is_capturing(CaptureTarget::RuleTrigger)), "未进入触发方式捕获");
+    let pos = h.bounds("detail-trigger-capture").expect("缺少触发方式录入框").center();
+    let mut modifiers = Modifiers::none();
+    modifiers.control = true;
+    modifiers.shift = true;
+    h.capture_mouse_click(pos, MouseButton::Middle, modifiers);
+    assert_eq!(h.rule_trigger(0), TriggerKey::Middle, "起手键未写入草稿");
+    assert_eq!(h.rule_modifiers(0), vec![Modifier::Ctrl, Modifier::Shift], "修饰键未写入草稿");
+
+    h.scroll_into_view("detail-viewport", "detail-action-record").expect("滚动到快捷键录入");
+    h.click("detail-action-record").expect("点击快捷键录入");
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).is_capturing(CaptureTarget::RuleAction)), "未进入快捷键捕获");
+    h.cx.simulate_keystrokes("ctrl-alt-x");
+    h.draw(2);
+    match h.rule_action(0) {
+        Action::Keys { sequence: gesture_core::action::KeySequence::Chord(keys) } => {
+            assert_eq!(keys, vec!["ctrl".to_string(), "alt".to_string(), "x".to_string()], "录入的快捷键未写入草稿");
+        }
+        other => panic!("快捷键动作不对：{other:?}"),
+    }
+
+    // Esc 取消录入，不改动已保存的快捷键。
+    h.scroll_into_view("detail-viewport", "detail-action-record").expect("滚回快捷键录入");
+    h.click("detail-action-record").expect("再次点击快捷键录入");
+    h.cx.simulate_keystrokes("escape");
+    h.draw(2);
+    assert!(!h.cx.update(|_, cx| h.shell.read(cx).is_capturing(CaptureTarget::RuleAction)), "Esc 应取消快捷键捕获");
+    match h.rule_action(0) {
+        Action::Keys { sequence: gesture_core::action::KeySequence::Chord(keys) } => {
+            assert_eq!(keys, vec!["ctrl".to_string(), "alt".to_string(), "x".to_string()], "取消后不应改动动作");
+        }
+        other => panic!("取消后快捷键动作不对：{other:?}"),
+    }
+}

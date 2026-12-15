@@ -712,6 +712,51 @@ pub enum ActionFlag {
     AutoSetWorkingDir,
 }
 
+/// 把一次按键捕获规范成配置里的组合键写法；单独按修饰键、或不认识的键返回 None。
+pub fn capture_chord(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<String> {
+    let lower = key.trim().to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "" | "control" | "ctrl" | "alt" | "shift" | "platform" | "win" | "meta" | "super" | "cmd"
+        | "command" | "option" | "os" => return None,
+        "return" => "enter".to_string(),
+        "escape" => "esc".to_string(),
+        "page_up" => "pageup".to_string(),
+        "page_down" => "pagedown".to_string(),
+        " " => "space".to_string(),
+        "=" | "+" => "oem_plus".to_string(),
+        "-" => "oem_minus".to_string(),
+        "." => "oem_period".to_string(),
+        "[" => "oem_4".to_string(),
+        "\\" => "oem_5".to_string(),
+        "]" => "oem_6".to_string(),
+        "'" => "oem_7".to_string(),
+        "tab" | "space" | "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown" | "left"
+        | "right" | "up" | "down" => lower.clone(),
+        _ if lower.starts_with('f')
+            && lower[1..].parse::<u8>().is_ok_and(|number| (1..=12).contains(&number)) =>
+        {
+            lower.clone()
+        }
+        _ if lower.len() == 1 && lower.as_bytes()[0].is_ascii_alphanumeric() => lower.clone(),
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if win {
+        parts.push("win");
+    }
+    parts.push(normalized.as_str());
+    Some(parts.join("+"))
+}
+
 /// 按键序列的写法：段内用 `+` 连键，段间用 `→` 或逗号隔开。
 pub fn chords_text(chords: &[&[String]]) -> String {
     chords.iter().map(|chord| chord.join("+")).collect::<Vec<_>>().join(" → ")
@@ -1362,6 +1407,14 @@ impl Draft {
             if on {
                 rule.modifiers.push(modifier);
             }
+        });
+    }
+
+    /// 一次录入起手键和全部修饰键（触发方式捕获用）。
+    pub fn set_trigger_and_modifiers(&mut self, trigger: TriggerKey, modifiers: Vec<Modifier>) {
+        self.edit(|_, rule| {
+            rule.trigger = trigger;
+            rule.modifiers = modifiers;
         });
     }
 
@@ -2368,4 +2421,30 @@ action = { type = "window", op = "close" }
         draft.mark_saved(draft.config.clone());
         assert!(!draft.is_dirty());
     }
+    #[test]
+    fn capture_chord_normalizes_modifiers_and_keys() {
+        assert_eq!(capture_chord("c", true, false, false, false).as_deref(), Some("ctrl+c"));
+        assert_eq!(capture_chord("C", false, true, true, false).as_deref(), Some("alt+shift+c"));
+        assert_eq!(capture_chord("Return", false, false, false, false).as_deref(), Some("enter"));
+        assert_eq!(capture_chord("escape", false, false, false, false).as_deref(), Some("esc"));
+        assert_eq!(capture_chord("F12", false, false, false, false).as_deref(), Some("f12"));
+        assert_eq!(capture_chord("+", true, false, false, false).as_deref(), Some("ctrl+oem_plus"));
+        assert_eq!(capture_chord("control", true, false, false, false), None);
+        assert_eq!(capture_chord("shift", false, false, true, false), None);
+        assert_eq!(capture_chord("unknown_key", false, false, false, false), None);
+    }
+
+    #[test]
+    fn setting_trigger_and_modifiers_replaces_both_together() {
+        let mut draft = Draft::new(config());
+        draft.select(Some(0));
+        let before = draft.config.gestures[0].clone();
+        draft.set_trigger_and_modifiers(TriggerKey::Middle, vec![Modifier::Ctrl, Modifier::WheelForward]);
+        let after = &draft.config.gestures[0];
+        assert_eq!(after.trigger, TriggerKey::Middle);
+        assert_eq!(after.modifiers, vec![Modifier::Ctrl, Modifier::WheelForward]);
+        assert_eq!(after.action, before.action);
+        assert_eq!(after.stroke, before.stroke);
+    }
+
 }

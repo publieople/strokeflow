@@ -570,6 +570,54 @@ fn signature(rule: &GestureRule) -> String {
     text
 }
 
+/// 触发方式录入框里显示的全部起手键 + 修饰键。
+fn trigger_signature(trigger: TriggerKey, modifiers: &[Modifier]) -> String {
+    let trigger = model::trigger_text(trigger);
+    if modifiers.is_empty() {
+        return format!("{trigger} · 无修饰键");
+    }
+    let shown: Vec<&str> = modifiers.iter().map(|modifier| model::modifier_text(*modifier)).collect();
+    format!("{trigger} · {}", shown.join(" + "))
+}
+
+fn ordered_modifiers(modifiers: &[Modifier]) -> Vec<Modifier> {
+    model::ALL_MODIFIERS
+        .iter()
+        .copied()
+        .filter(|modifier| modifiers.contains(modifier))
+        .collect()
+}
+
+fn modifier_from_key_name(key: &str) -> Option<Modifier> {
+    match key.to_ascii_lowercase().as_str() {
+        "control" | "ctrl" => Some(Modifier::Ctrl),
+        "alt" => Some(Modifier::Alt),
+        "shift" => Some(Modifier::Shift),
+        "platform" | "super" | "win" | "meta" | "cmd" | "command" | "os" => Some(Modifier::Meta),
+        _ => None,
+    }
+}
+
+fn trigger_from_button(button: MouseButton) -> Option<TriggerKey> {
+    match button {
+        MouseButton::Right => Some(TriggerKey::Right),
+        MouseButton::Middle => Some(TriggerKey::Middle),
+        MouseButton::Navigate(gpui::NavigationDirection::Back) => Some(TriggerKey::X1),
+        MouseButton::Navigate(gpui::NavigationDirection::Forward) => Some(TriggerKey::X2),
+        MouseButton::Left => None,
+    }
+}
+
+fn mouse_modifier(button: MouseButton) -> Option<Modifier> {
+    match button {
+        MouseButton::Left => Some(Modifier::LeftButtonDown),
+        MouseButton::Right => Some(Modifier::RightButtonDown),
+        MouseButton::Middle => Some(Modifier::MiddleButtonDown),
+        MouseButton::Navigate(gpui::NavigationDirection::Back) => Some(Modifier::X1),
+        MouseButton::Navigate(gpui::NavigationDirection::Forward) => Some(Modifier::X2),
+    }
+}
+
 /// 列表里的场景徽章文字：场景名（停用/不存在会标出来）或全局/按应用。
 fn compact_scope(rule: &GestureRule, config: &Config) -> String {
     if let Some(id) = &rule.scene {
@@ -954,6 +1002,65 @@ impl UpdateUiState {
     }
 }
 
+/// 当前展开的紧凑下拉选择器；同一时间只开一个。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectMenu {
+    RuleActionKind,
+    RuleWindowOp,
+    RuleScopeKind,
+    ScreenActionKind,
+    ScreenWindowOp,
+    NamePosition,
+}
+
+/// 按键录入的目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    RuleTrigger,
+    TestTrigger,
+    RuleAction,
+    ScreenAction(ScreenSlot),
+}
+
+/// 正在进行的按键/鼠标捕获会话（同一时间只允许一个）。
+#[derive(Debug, Clone)]
+struct KeyCapture {
+    target: CaptureTarget,
+    /// 已按下的起手键（触发方式捕获）。
+    trigger: Option<TriggerKey>,
+    /// 当前按住、松开即完成的起手键。
+    trigger_button: Option<TriggerKey>,
+    /// 已捕获的修饰键。
+    modifiers: Vec<Modifier>,
+}
+
+impl KeyCapture {
+    fn new(target: CaptureTarget) -> Self {
+        Self { target, trigger: None, trigger_button: None, modifiers: Vec::new() }
+    }
+
+    fn add_modifier(&mut self, modifier: Modifier) {
+        if !self.modifiers.contains(&modifier) {
+            self.modifiers.push(modifier);
+        }
+    }
+
+    fn add_keyboard_modifiers(&mut self, modifiers: &Modifiers) {
+        if modifiers.control {
+            self.add_modifier(Modifier::Ctrl);
+        }
+        if modifiers.alt {
+            self.add_modifier(Modifier::Alt);
+        }
+        if modifiers.shift {
+            self.add_modifier(Modifier::Shift);
+        }
+        if modifiers.platform {
+            self.add_modifier(Modifier::Meta);
+        }
+    }
+}
+
 pub struct AppShell {
     page: Page,
     previous_page: Page,
@@ -1026,6 +1133,8 @@ pub struct AppShell {
     screen_action_input: Entity<InputState>,
     screen_action: Option<ActionDraft>,
     screen_pending: BTreeMap<ScreenSlot, (ActionDraft, String)>,
+    open_select: Option<SelectMenu>,
+    key_capture: Option<KeyCapture>,
     reload_error: Option<String>,
     resident: bool,
     window_width: f32,
@@ -1528,13 +1637,6 @@ impl AppShell {
 
     fn select_trigger(&mut self, trigger: TriggerKey, cx: &mut Context<Self>) {
         if self.edit_selected(|draft| draft.set_trigger(trigger)) {
-            self.set_status("有未保存的改动", StatusKind::Info);
-            cx.notify();
-        }
-    }
-
-    fn toggle_rule_modifier(&mut self, modifier: Modifier, on: bool, cx: &mut Context<Self>) {
-        if self.edit_selected(|draft| draft.set_modifier(modifier, on)) {
             self.set_status("有未保存的改动", StatusKind::Info);
             cx.notify();
         }
@@ -2293,14 +2395,134 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 点击条目：展开该槽位的就地编辑器；再点同一行收起。
-    fn toggle_screen_slot(&mut self, slot: ScreenSlot, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen_slot == Some(slot) {
-            self.screen_slot = None;
-            cx.notify();
+
+    // ── 按键 / 触发方式录入 ────────────────────────────────────
+
+    fn start_trigger_capture(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_capturing(target) {
+            self.key_capture = None;
+            self.set_status("已取消录入", StatusKind::Info);
+        } else {
+            self.key_capture = Some(KeyCapture::new(target));
+            self.open_select = None;
+            self.set_status("录入触发方式：按鼠标起手键，可按住修饰键；Esc 取消", StatusKind::Info);
+            let focus = self.focus_handle.clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_action_capture(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_capturing(target) {
+            self.key_capture = None;
+            self.set_status("已取消录入", StatusKind::Info);
+        } else {
+            self.key_capture = Some(KeyCapture::new(target));
+            self.open_select = None;
+            self.set_status("录入快捷键：按下组合键，Esc 取消", StatusKind::Info);
+            let focus = self.focus_handle.clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn is_capturing(&self, target: CaptureTarget) -> bool {
+        self.key_capture.as_ref().is_some_and(|capture| capture.target == target)
+    }
+
+    fn capture_trigger_text(&self, target: CaptureTarget, trigger: TriggerKey, modifiers: &[Modifier]) -> String {
+        let Some(capture) = self.key_capture.as_ref().filter(|capture| capture.target == target) else {
+            return trigger_signature(trigger, modifiers);
+        };
+        match capture.trigger {
+            Some(trigger) => format!("{} · 松开完成", trigger_signature(trigger, &ordered_modifiers(&capture.modifiers))),
+            None => "按鼠标起手键，可按住修饰键".to_string(),
+        }
+    }
+
+    fn on_capture_mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture) = self.key_capture.as_mut() else { return };
+        if !matches!(capture.target, CaptureTarget::RuleTrigger | CaptureTarget::TestTrigger) {
             return;
         }
-        self.select_screen_slot(slot, window, cx);
+        capture.add_keyboard_modifiers(&event.modifiers);
+        if let Some(trigger) = trigger_from_button(event.button) {
+            if capture.trigger.is_none() {
+                capture.trigger = Some(trigger);
+                capture.trigger_button = Some(trigger);
+            } else if let Some(modifier) = mouse_modifier(event.button) {
+                capture.add_modifier(modifier);
+            }
+        } else if let Some(modifier) = mouse_modifier(event.button) {
+            capture.add_modifier(modifier);
+        }
+        cx.notify();
+    }
+
+    fn on_capture_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture) = self.key_capture.as_ref() else { return };
+        if !matches!(capture.target, CaptureTarget::RuleTrigger | CaptureTarget::TestTrigger) {
+            return;
+        }
+        let (Some(trigger), Some(button)) = (capture.trigger, capture.trigger_button) else { return };
+        if trigger_from_button(event.button) != Some(button) {
+            return;
+        }
+        let target = capture.target;
+        let modifiers = ordered_modifiers(&capture.modifiers);
+        self.key_capture = None;
+        match target {
+            CaptureTarget::RuleTrigger => {
+                let changed = self.edit_selected(|draft| draft.set_trigger_and_modifiers(trigger, modifiers.clone()));
+                if changed {
+                    self.set_status(
+                        format!("已录入触发方式：{}", trigger_signature(trigger, &modifiers)),
+                        StatusKind::Info,
+                    );
+                }
+            }
+            CaptureTarget::TestTrigger => {
+                self.test.trigger = trigger;
+                self.test.modifiers = modifiers.clone();
+                self.set_status(
+                    format!("已录入触发方式：{}", trigger_signature(trigger, &modifiers)),
+                    StatusKind::Info,
+                );
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn on_capture_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture) = self.key_capture.as_mut() else { return };
+        if !matches!(capture.target, CaptureTarget::RuleTrigger | CaptureTarget::TestTrigger) {
+            return;
+        }
+        let delta_y = match event.delta {
+            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+            ScrollDelta::Lines(delta) => f32::from(delta.y) * 20.0,
+        };
+        if delta_y < 0.0 {
+            capture.add_modifier(Modifier::WheelForward);
+        } else if delta_y > 0.0 {
+            capture.add_modifier(Modifier::WheelBackward);
+        }
+        cx.notify();
+    }
+
+    fn capture_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("key-capture-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_any_mouse_down(cx.listener(Self::on_capture_mouse_down))
+            .capture_any_mouse_up(cx.listener(Self::on_capture_mouse_up))
+            .on_scroll(cx.listener(Self::on_capture_scroll))
+            .into_any_element()
     }
 
     fn apply_screen_action_draft(&mut self, action: ActionDraft, window: &mut Window, cx: &mut Context<Self>) {
@@ -2951,6 +3173,52 @@ impl AppShell {
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if let Some(target) = self.key_capture.as_ref().map(|capture| capture.target) {
+            if key.eq_ignore_ascii_case("escape") {
+                self.key_capture = None;
+                self.set_status("已取消录入", StatusKind::Info);
+                cx.notify();
+                return;
+            }
+            match target {
+                CaptureTarget::RuleAction | CaptureTarget::ScreenAction(_) => {
+                    let modifiers = &event.keystroke.modifiers;
+                    if let Some(chord) = model::capture_chord(
+                        key,
+                        modifiers.control,
+                        modifiers.alt,
+                        modifiers.shift,
+                        modifiers.platform,
+                    ) {
+                        self.key_capture = None;
+                        match target {
+                            CaptureTarget::RuleAction => {
+                                self.action_input.update(cx, |state, cx| state.set_value(chord.clone(), window, cx));
+                                self.on_action_input_change(cx);
+                            }
+                            CaptureTarget::ScreenAction(_) => {
+                                self.screen_action_input.update(cx, |state, cx| state.set_value(chord.clone(), window, cx));
+                                self.on_screen_action_text_change(window, cx);
+                            }
+                            _ => {}
+                        }
+                        self.set_status(format!("已录入快捷键：{chord}"), StatusKind::Info);
+                        cx.notify();
+                    }
+                    return;
+                }
+                CaptureTarget::RuleTrigger | CaptureTarget::TestTrigger => {
+                    if let Some(capture) = self.key_capture.as_mut() {
+                        capture.add_keyboard_modifiers(&event.keystroke.modifiers);
+                        if let Some(modifier) = modifier_from_key_name(key) {
+                            capture.add_modifier(modifier);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let modal_open = self.confirm_recover_default
             || self.confirm_restore
             || self.confirm_screen_restore
@@ -2987,6 +3255,11 @@ impl AppShell {
                     self.save_and_close(window, cx);
                 }
             }
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") && self.open_select.is_some() {
+            self.open_select = None;
             cx.notify();
             return;
         }
@@ -3973,6 +4246,8 @@ impl AppShell {
             cx.notify();
             return;
         }
+        self.open_select = None;
+        self.key_capture = None;
         if page == Page::Record && self.record_target.is_none() {
             self.record_target = self.active_selected();
         }
@@ -5349,27 +5624,183 @@ impl AppShell {
         }
     }
 
-    fn choice_row<T: Copy + PartialEq + 'static>(
+    fn compact_select<T: Copy + PartialEq + 'static>(
         &self,
         view: &Entity<Self>,
-        options: &[T],
-        current: T,
-        label: impl Fn(T) -> &'static str + Copy + 'static,
+        menu: SelectMenu,
         id_prefix: &'static str,
-        on_pick: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
+        current: T,
+        options: &[T],
+        label: impl Fn(T) -> String + Copy + 'static,
+        on_pick: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
         cx: &App,
     ) -> Div {
-        let mut row = div().flex().flex_wrap().items_center().gap_1();
-        for (index, option) in options.iter().enumerate() {
-            let option = *option;
-            let active = option == current;
-            let view = view.clone();
-            let button = soft_button(format!("{id_prefix}-{index}"), label(option), active, cx);
-            row = row.child(button.on_click(move |_, _window, cx| {
-                view.update(cx, |this, cx| on_pick(this, option, cx));
-            }));
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let open = self.open_select == Some(menu);
+        let view_toggle = view.clone();
+        let trigger = div()
+            .id(format!("{id_prefix}-trigger"))
+            .role(Role::Button)
+            .aria_label(format!("选择：{}", label(current)))
+            .relative()
+            .w_full()
+            .h(px(32.))
+            .px_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if open { theme.primary.opacity(0.6) } else { theme.border })
+            .bg(crate::theme::surface_alt(dark))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .hover(move |style| style.bg(crate::theme::hover(dark)))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(theme.foreground)
+                    .child(label(current)),
+            )
+            .child(icon(ICON_CHEVRON, 14., theme.muted_foreground))
+            .child(self.probe_overlay(format!("{id_prefix}-trigger")))
+            .on_click(move |_, _window, cx| {
+                view_toggle.update(cx, |this, cx| {
+                    this.open_select = if this.open_select == Some(menu) { None } else { Some(menu) };
+                    cx.notify();
+                });
+            });
+        let mut wrapper = div().flex().flex_col().gap_1().w_full().child(trigger);
+        if open {
+            let hover_bg = crate::theme::hover(dark);
+            let mut list = div()
+                .w_full()
+                .max_h(px(228.))
+                .overflow_y_scrollbar()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(crate::theme::border_strong(dark))
+                .bg(theme.muted)
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap_1();
+            for (index, option) in options.iter().enumerate() {
+                let option = *option;
+                let active = option == current;
+                let view_pick = view.clone();
+                list = list.child(
+                    div()
+                        .id(format!("{id_prefix}-option-{index}"))
+                        .role(Role::Button)
+                        .relative()
+                        .w_full()
+                        .h(px(30.))
+                        .px_2()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(if active { theme.list_active } else { gpui::transparent_black() })
+                        .hover(move |style| style.bg(if active { theme.list_active } else { hover_bg }))
+                        .text_size(px(12.5))
+                        .text_color(if active { theme.accent_foreground } else { theme.foreground })
+                        .child(div().min_w(px(0.)).truncate().child(label(option)))
+                        .when(active, |this| {
+                            this.child(div().flex_none().text_size(px(11.)).text_color(theme.muted_foreground).child("当前"))
+                        })
+                        .child(self.probe_overlay(format!("{id_prefix}-option-{index}")))
+                        .on_click(move |_, window, cx| {
+                            view_pick.update(cx, |this, cx| {
+                                this.open_select = None;
+                                on_pick(this, option, window, cx);
+                            });
+                        }),
+                );
+            }
+            wrapper = wrapper.child(list);
         }
-        row
+        wrapper
+    }
+
+    fn trigger_capture_field(
+        &self,
+        view: &Entity<Self>,
+        target: CaptureTarget,
+        trigger: TriggerKey,
+        modifiers: &[Modifier],
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let capturing = self.is_capturing(target);
+        let text = self.capture_trigger_text(target, trigger, modifiers);
+        let probe = match target {
+            CaptureTarget::RuleTrigger => "detail-trigger-capture",
+            CaptureTarget::TestTrigger => "test-trigger-capture",
+            _ => "trigger-capture",
+        };
+        let view_click = view.clone();
+        div()
+            .id(probe)
+            .role(Role::Button)
+            .aria_label(format!("触发方式：{text}"))
+            .relative()
+            .w_full()
+            .h(px(34.))
+            .px_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if capturing { theme.primary.opacity(0.7) } else { theme.border })
+            .bg(if capturing { theme.list_active } else { crate::theme::surface_alt(theme.is_dark()) })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(if capturing { theme.accent_foreground } else { theme.foreground })
+                    .child(text),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(if capturing { theme.primary } else { theme.muted_foreground })
+                    .child(if capturing { "Esc 取消" } else { "录入" }),
+            )
+            .child(self.probe_overlay(probe))
+            .on_click(move |_, window, cx| {
+                view_click.update(cx, |this, cx| this.start_trigger_capture(target, window, cx));
+            })
+            .into_any_element()
+    }
+
+    fn hotkey_record_button(
+        &self,
+        view: &Entity<Self>,
+        id: &'static str,
+        target: CaptureTarget,
+        cx: &App,
+    ) -> Div {
+        let recording = self.is_capturing(target);
+        let view_click = view.clone();
+        let button = Button::new(id)
+            .small()
+            .custom(soft_variant(recording, cx))
+            .label(if recording { "请按快捷键" } else { "录入" })
+            .on_click(move |_, window, cx| {
+                view_click.update(cx, |this, cx| this.start_action_capture(target, window, cx));
+            });
+        self.probed(id, button)
     }
 
     fn scene_menu_item(
@@ -6790,30 +7221,7 @@ impl AppShell {
                 .flex_col()
                 .gap_2()
                 .child(self.section_heading("触发方式", cx))
-                .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("起手键"))
-                .child(self.choice_row(
-                    view,
-                    &model::ALL_TRIGGERS,
-                    rule.trigger,
-                    model::trigger_text,
-                    "detail-trigger",
-                    |this, trigger, cx| this.select_trigger(trigger, cx),
-                    cx,
-                ))
-                .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("修饰键"))
-                .child({
-                    let mut modifier_chips = div().flex().flex_wrap().items_center().gap_1();
-                    for (index, modifier) in model::ALL_MODIFIERS.iter().enumerate() {
-                        let modifier = *modifier;
-                        let active = rule.modifiers.contains(&modifier);
-                        let view_mod = view.clone();
-                        let button = soft_button(format!("detail-mod-{index}"), model::modifier_text(modifier), active, cx);
-                        modifier_chips = modifier_chips.child(button.on_click(move |_, _window, cx| {
-                            view_mod.update(cx, |this, cx| this.toggle_rule_modifier(modifier, !active, cx));
-                        }));
-                    }
-                    modifier_chips
-                })
+                .child(self.trigger_capture_field(view, CaptureTarget::RuleTrigger, rule.trigger, &rule.modifiers, cx))
                 .child({
                     let view_timing = view.clone();
                     div()
@@ -6852,18 +7260,16 @@ impl AppShell {
             .flex_col()
             .gap_2()
             .child(self.section_heading("作用范围", cx))
-            .child({
-                let mut scope_kind_row = div().flex().flex_wrap().items_center().gap_1();
-                for (index, kind) in ScopeKind::ALL.iter().enumerate() {
-                    let kind = *kind;
-                    let view_scope = view.clone();
-                    let button = soft_button(format!("detail-scope-kind-{index}"), kind.label(), scope_kind == kind, cx);
-                    scope_kind_row = scope_kind_row.child(button.on_click(move |_, window, cx| {
-                        view_scope.update(cx, |this, cx| this.set_rule_scope_kind(kind, window, cx));
-                    }));
-                }
-                scope_kind_row
-            });
+            .child(self.compact_select(
+                view,
+                SelectMenu::RuleScopeKind,
+                "detail-scope-kind",
+                scope_kind,
+                &ScopeKind::ALL,
+                |kind| kind.label().to_string(),
+                |this, kind, window, cx| this.set_rule_scope_kind(kind, window, cx),
+                cx,
+            ));
         match scope_kind {
             ScopeKind::Global => {
                 scope_section = scope_section.child(self.hint_line("任何窗口都生效。", cx));
@@ -7046,32 +7452,16 @@ impl AppShell {
             .flex_col()
             .gap_2()
             .child(self.section_heading("动作", cx))
-            .child({
-                let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
-                for (index, kind) in ActionKind::ALL.iter().enumerate() {
-                    let kind = *kind;
-                    let view_kind = view.clone();
-                    let active = current_kind == kind;
-                    let ink = action_color(kind, cx);
-                    let variant = if active {
-                        ButtonCustomVariant::new(cx)
-                            .color(ink.opacity(if dark { 0.18 } else { 0.12 }))
-                            .foreground(ink)
-                            .hover(ink.opacity(if dark { 0.22 } else { 0.16 }))
-                            .active(ink.opacity(if dark { 0.26 } else { 0.20 }))
-                    } else {
-                        soft_variant(false, cx)
-                    };
-                    let button = Button::new(format!("detail-action-kind-{index}"))
-                        .small()
-                        .custom(variant)
-                        .label(kind.label());
-                    kind_row = kind_row.child(button.on_click(move |_, window, cx| {
-                        view_kind.update(cx, |this, cx| this.set_rule_action_kind(kind, window, cx));
-                    }));
-                }
-                kind_row
-            });
+            .child(self.compact_select(
+                view,
+                SelectMenu::RuleActionKind,
+                "detail-action-kind",
+                current_kind,
+                &ActionKind::ALL,
+                |kind| kind.label().to_string(),
+                |this, kind, window, cx| this.set_rule_action_kind(kind, window, cx),
+                cx,
+            ));
         if let Some(editor) = &editor {
             if let Some(field) = action_field(current_kind) {
                 let label = match current_kind {
@@ -7082,9 +7472,22 @@ impl AppShell {
                     ActionKind::Volume => "每次滚动的步进",
                     _ => "内容",
                 };
+                let mut action_control = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.action_input).cleanable(true).w_full()));
+                if current_kind == ActionKind::Keys {
+                    action_control = action_control.child(self.hotkey_record_button(
+                        view,
+                        "detail-action-record",
+                        CaptureTarget::RuleAction,
+                        cx,
+                    ));
+                }
                 action_section = action_section
                     .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child(label))
-                    .child(Input::new(&self.action_input).cleanable(true).w_full());
+                    .child(action_control);
                 let hint = match current_kind {
                     ActionKind::Keys => "组合键用 +，多段用 → 或逗号。",
                     ActionKind::SendText => "支持 {sleep 毫秒} 延时。",
@@ -7140,17 +7543,16 @@ impl AppShell {
                         );
                 }
                 ActionDraft::Window { op } => {
-                    let current = *op;
-                    let mut ops_row = div().flex().flex_wrap().items_center().gap_1();
-                    for (index, op) in model::ALL_WINDOW_OPS.iter().enumerate() {
-                        let op = *op;
-                        let view_op = view.clone();
-                        let button = soft_button(format!("detail-window-op-{index}"), model::window_op_text(op), current == op, cx);
-                        ops_row = ops_row.child(button.on_click(move |_, _window, cx| {
-                            view_op.update(cx, |this, cx| this.set_rule_window_op(op, cx));
-                        }));
-                    }
-                    action_section = action_section.child(ops_row);
+                    action_section = action_section.child(self.compact_select(
+                        view,
+                        SelectMenu::RuleWindowOp,
+                        "detail-window-op",
+                        *op,
+                        &model::ALL_WINDOW_OPS,
+                        |op| model::window_op_text(op).to_string(),
+                        |this, op, _window, cx| this.set_rule_window_op(op, cx),
+                        cx,
+                    ));
                 }
                 ActionDraft::TaskSwitcher => {}
                 _ => {}
@@ -7181,13 +7583,23 @@ impl AppShell {
             .child(header_el)
             .child(
                 div()
-                    .id("detail-scroll")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .overflow_x_hidden()
-                    .overflow_y_scroll()
-                    .child(content_el),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("detail-scroll")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .overflow_x_hidden()
+                            .overflow_y_scroll()
+                            .child(content_el),
+                    )
+                    .child(self.probe_overlay("detail-viewport")),
             )
     }
 
@@ -7590,17 +8002,20 @@ impl AppShell {
             .child(self.hint_line("录制、暂停、全屏或禁用应用时不触发。", cx));
         content = content.child(intro);
 
-        let mut corners = self.page_card(cx).child(self.section_heading("触发角", cx));
-        for corner in ScreenCorner::ALL {
-            corners = corners.child(self.screen_slot_row(view, ScreenSlot::Corner(corner), cx));
+        let mut panel = self.page_card(cx).child(self.screen_schematic(view, cx));
+        if let Some(slot) = self.screen_slot {
+            let theme = cx.theme();
+            panel = panel
+                .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7)))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(self.screen_slot_editor(view, slot, cx))
+                        .child(self.probe_overlay(format!("screen-editor-{}", slot.key()))),
+                );
         }
-        content = content.child(corners);
-
-        let mut edges = self.page_card(cx).child(self.section_heading("摩擦边", cx));
-        for edge in ScreenEdge::ALL {
-            edges = edges.child(self.screen_slot_row(view, ScreenSlot::Edge(edge), cx));
-        }
-        content = content.child(edges);
+        content = content.child(panel.child(self.probe_overlay("screen-edge-panel")));
 
         let view_restore = view.clone();
         let restore = Button::new("screen-restore-defaults")
@@ -7635,134 +8050,161 @@ impl AppShell {
             .child(self.probe_overlay("screen-edges-viewport"))
     }
 
-    fn screen_slot_row(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> impl IntoElement {
+    fn screen_schematic(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
-        let selected = self.screen_slot == Some(slot);
-        let pending = self.screen_pending.get(&slot).map(|(_, message)| message.clone());
-        let binding = self.draft.config.screen_action(slot);
-        let summary = if pending.is_some() {
-            "动作草稿有错误，点这里改好".to_string()
-        } else if let Some(binding) = binding {
-            let description = model::action_text(&binding.action);
-            match binding.name.as_deref().filter(|name| !name.trim().is_empty()) {
-                Some(name) => format!("{name} · {description}"),
-                None => description,
-            }
-        } else {
-            "什么也不做".to_string()
-        };
-        let view_toggle = view.clone();
         let dark = theme.is_dark();
-        let hover_bg = crate::theme::hover(dark);
-        let header = div()
-            .id(format!("screen-slot-{}", slot.key()))
-            .role(Role::Button)
-            .aria_label(format!("{}：{}", slot.label(), summary))
-            .relative()
-            .w_full()
+        let row_top = div()
             .flex()
             .items_center()
-            .justify_between()
             .gap_2()
-            .px_3()
-            .py(px(9.))
-            .cursor_pointer()
-            .hover(move |style| style.bg(if selected { gpui::transparent_black() } else { hover_bg }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_size(px(13.)).font_semibold().text_color(theme.foreground).child(slot.label()))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(if pending.is_some() { theme.danger } else { theme.muted_foreground })
-                            .whitespace_normal()
-                            .child(summary),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded(px(5.))
-                    .text_size(px(11.5))
-                    .bg(if selected { theme.primary.opacity(0.24) } else { theme.secondary })
-                    .text_color(if selected { theme.accent_foreground } else { theme.foreground.opacity(0.82) })
-                    .child(if selected { "收起" } else { "编辑" }),
-            )
-            .child(self.probe_overlay(format!("screen-slot-{}", slot.key())))
-            .on_click(move |_, window, cx| {
-                view_toggle.update(cx, |this, cx| this.toggle_screen_slot(slot, window, cx));
-            });
+            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::LeftTop), cx)))
+            .child(div().flex_1().min_w(px(0.)).child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Top), cx)))
+            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::RightTop), cx)));
+        let screen_box = div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(150.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(crate::theme::inset(dark))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("屏幕"))
+            .child(self.probe_overlay("screen-schematic-screen"));
+        let row_mid = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Left), cx)))
+            .child(screen_box)
+            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Right), cx)));
+        let row_bottom = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::LeftBottom), cx)))
+            .child(div().flex_1().min_w(px(0.)).child(self.screen_slot_button(view, ScreenSlot::Edge(ScreenEdge::Bottom), cx)))
+            .child(div().w(px(140.)).flex_none().child(self.screen_slot_button(view, ScreenSlot::Corner(ScreenCorner::RightBottom), cx)));
         div()
             .relative()
             .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(row_top)
+            .child(row_mid)
+            .child(row_bottom)
+            .child(self.probe_overlay("screen-schematic"))
+    }
+
+    fn screen_slot_button(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let selected = self.screen_slot == Some(slot);
+        let pending = self.screen_pending.get(&slot).map(|(_, message)| message.clone());
+        let binding = self.draft.config.screen_action(slot);
+        let (summary, full) = if pending.is_some() {
+            ("动作有误".to_string(), "动作草稿有错误".to_string())
+        } else if let Some(binding) = binding {
+            let description = model::action_text(&binding.action);
+            match binding.name.as_deref().filter(|name| !name.trim().is_empty()) {
+                Some(name) => (name.to_string(), format!("{name} · {description}")),
+                None => (model::action_value(&binding.action), description),
+            }
+        } else {
+            ("什么也不做".to_string(), "什么也不做".to_string())
+        };
+        let view_click = view.clone();
+        let hover_bg = crate::theme::hover(dark);
+        div()
+            .id(format!("screen-slot-{}", slot.key()))
+            .role(Role::Button)
+            .aria_label(format!("{}：{}", slot.label(), full))
+            .relative()
+            .w_full()
+            .h(px(56.))
+            .px_3()
+            .py(px(6.))
             .rounded(px(8.))
-            .overflow_hidden()
-            .bg(if selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.5) })
             .border_1()
-            .border_color(if selected { theme.primary.opacity(0.65) } else { theme.border.opacity(0.65) })
+            .border_color(if selected { theme.primary } else { theme.border.opacity(0.65) })
+            .bg(if selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.55) })
+            .cursor_pointer()
+            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_1()
             .when(selected, |this| {
                 this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
             })
-            .child(header)
-            .when(selected, |this| {
-                this.child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7))).child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(self.screen_slot_editor(view, slot, cx))
-                        .child(self.probe_overlay(format!("screen-editor-{}", slot.key()))),
-                )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_semibold()
+                    .text_color(if selected { theme.accent_foreground } else { theme.foreground })
+                    .child(slot.label()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(if pending.is_some() { theme.danger } else { theme.muted_foreground })
+                    .child(summary),
+            )
+            .child(self.probe_overlay(format!("screen-slot-{}", slot.key())))
+            .on_click(move |_, window, cx| {
+                view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
             })
-            .child(self.probe_overlay(format!("screen-slot-card-{}", slot.key())))
+            .into_any_element()
     }
 
     fn screen_slot_editor(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> Div {
         let theme = cx.theme();
         let current_kind = self.screen_action.as_ref().map(|action| action.kind());
-        let mut body = div().w_full().flex().flex_col().gap_2().px_3().pb_3().pt_2();
+        let mut body = div().w_full().flex().flex_col().gap_2().pt_2().pb_1();
+        body = body.child(
+            div()
+                .text_size(px(13.))
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(slot.label()),
+        );
 
-        let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
-        let view_none = view.clone();
-        let none_button = soft_button("screen-action-kind-none", "什么也不做", current_kind.is_none(), cx);
-        kind_row = kind_row.child(self.probed(
-            "screen-action-kind-none",
-            none_button.on_click(move |_, window, cx| {
-                view_none.update(cx, |this, cx| this.clear_screen_action(window, cx));
-            }),
-        ));
-        for (index, kind) in ActionKind::ALL.iter().enumerate() {
-            let kind = *kind;
-            let view_kind = view.clone();
-            let button = soft_button(format!("screen-action-kind-{index}"), kind.label(), current_kind == Some(kind), cx);
-            kind_row = kind_row.child(self.probed(
-                format!("screen-action-kind-{index}"),
-                button.on_click(move |_, window, cx| {
-                    view_kind.update(cx, |this, cx| this.set_screen_action_kind(kind, window, cx));
-                }),
-            ));
-        }
+        let mut kind_options: Vec<Option<ActionKind>> = vec![None];
+        kind_options.extend(ActionKind::ALL.iter().copied().map(Some));
+        let kind_select = self.compact_select(
+            view,
+            SelectMenu::ScreenActionKind,
+            "screen-action-kind",
+            current_kind,
+            &kind_options,
+            |kind| kind.map(|kind| kind.label().to_string()).unwrap_or_else(|| "什么也不做".to_string()),
+            |this, kind, window, cx| match kind {
+                Some(kind) => this.set_screen_action_kind(kind, window, cx),
+                None => this.clear_screen_action(window, cx),
+            },
+            cx,
+        );
         body = body.child(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_2()
                 .child(
                     div()
                         .w(px(64.))
                         .flex_none()
-                        .pt(px(5.))
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
                         .child("动作"),
                 )
-                .child(div().flex_1().min_w(px(0.)).child(kind_row)),
+                .child(div().flex_1().min_w(px(0.)).child(kind_select)),
         );
 
         if let Some(action) = &self.screen_action {
@@ -7797,6 +8239,24 @@ impl AppShell {
                     ActionKind::Volume => ("步进", "填 0 或正整数。"),
                     _ => ("内容", ""),
                 };
+                let mut field_control = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.probed("screen-input-action", Input::new(&self.screen_action_input).cleanable(true).w_full())),
+                    );
+                if kind == ActionKind::Keys {
+                    field_control = field_control.child(self.hotkey_record_button(
+                        view,
+                        "screen-action-record",
+                        CaptureTarget::ScreenAction(slot),
+                        cx,
+                    ));
+                }
                 body = body.child(
                     div()
                         .flex()
@@ -7810,12 +8270,7 @@ impl AppShell {
                                 .text_color(theme.muted_foreground)
                                 .child(label),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(self.probed("screen-input-action", Input::new(&self.screen_action_input).cleanable(true).w_full())),
-                        ),
+                        .child(div().flex_1().min_w(px(0.)).child(field_control)),
                 );
                 if !hint.is_empty() {
                     body = body.child(div().pl(px(72.)).child(self.hint_line(hint, cx)));
@@ -7876,34 +8331,30 @@ impl AppShell {
                     );
                 }
                 ActionDraft::Window { op } => {
-                    let current = *op;
-                    let mut ops_row = div().flex().flex_wrap().items_center().gap_1();
-                    for (index, op) in model::ALL_WINDOW_OPS.iter().enumerate() {
-                        let op = *op;
-                        let view_op = view.clone();
-                        let button = soft_button(format!("screen-window-op-{index}"), model::window_op_text(op), current == op, cx);
-                        ops_row = ops_row.child(self.probed(
-                            format!("screen-window-op-{index}"),
-                            button.on_click(move |_, window, cx| {
-                                view_op.update(cx, |this, cx| this.set_screen_window_op(op, window, cx));
-                            }),
-                        ));
-                    }
+                    let window_select = self.compact_select(
+                        view,
+                        SelectMenu::ScreenWindowOp,
+                        "screen-window-op",
+                        *op,
+                        &model::ALL_WINDOW_OPS,
+                        |op| model::window_op_text(op).to_string(),
+                        |this, op, window, cx| this.set_screen_window_op(op, window, cx),
+                        cx,
+                    );
                     body = body.child(
                         div()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap_2()
                             .child(
                                 div()
                                     .w(px(64.))
                                     .flex_none()
-                                    .pt(px(5.))
                                     .text_size(px(12.))
                                     .text_color(theme.muted_foreground)
                                     .child("窗口"),
                             )
-                            .child(div().flex_1().min_w(px(0.)).child(ops_row)),
+                            .child(div().flex_1().min_w(px(0.)).child(window_select)),
                     );
                 }
                 ActionDraft::TaskSwitcher => {}
@@ -8162,19 +8613,17 @@ impl AppShell {
     }
 
     fn position_choices(&self, view: &Entity<Self>, cx: &App) -> Div {
-        let theme = cx.theme();
         let current = self.draft.config.display.gesture_name_position;
-        let mut row = div().flex().flex_wrap().items_center().gap_1();
-        for (index, position) in model::ALL_POSITIONS.iter().enumerate() {
-            let position = *position;
-            let view = view.clone();
-            let button = soft_button(format!("opt-position-{index}"), model::position_text(position), position == current, cx);
-            row = row.child(button.on_click(move |_, _window, cx| {
-                view.update(cx, |this, cx| this.set_position_value(position, cx));
-            }));
-        }
-        let _ = theme;
-        row
+        self.compact_select(
+            view,
+            SelectMenu::NamePosition,
+            "opt-position",
+            current,
+            &model::ALL_POSITIONS,
+            |position| model::position_text(position).to_string(),
+            |this, position, _window, cx| this.set_position_value(position, cx),
+            cx,
+        )
     }
 
     // ── 渲染：关于页与快速入门 ──────────────────────────────────
@@ -8508,38 +8957,12 @@ impl AppShell {
 
         let mut input_card = self.page_card(cx).child(self.card_title("这一笔", cx));
         input_card = input_card.child(self.setting_row(
-            "起手键",
-            self.choice_row(
-                view,
-                &model::ALL_TRIGGERS,
-                self.test.trigger,
-                model::trigger_text,
-                "test-trigger",
-                |this, trigger, cx| {
-                    this.test.trigger = trigger;
-                    cx.notify();
-                },
-                cx,
-            ),
-            None,
+            "触发方式",
+            self.trigger_capture_field(view, CaptureTarget::TestTrigger, self.test.trigger, &self.test.modifiers, cx),
+            Some("键盘=起手按住；鼠标=过程事件。"),
             None,
             cx,
         ));
-        let mut modifier_chips = div().flex().flex_wrap().items_center().gap_1();
-        for (index, modifier) in model::ALL_MODIFIERS.iter().enumerate() {
-            let modifier = *modifier;
-            let active = self.test.modifiers.contains(&modifier);
-            let view_mod = view.clone();
-            let button = soft_button(format!("test-mod-{index}"), model::modifier_text(modifier), active, cx);
-            modifier_chips = modifier_chips.child(button.on_click(move |_, _window, cx| {
-                view_mod.update(cx, |this, cx| {
-                    let on = !this.test.modifiers.contains(&modifier);
-                    this.test.toggle_modifier(modifier, on);
-                    cx.notify();
-                });
-            }));
-        }
-        input_card = input_card.child(self.setting_row("修饰键", modifier_chips, Some("键盘=起手按住；鼠标=过程事件。"), None, cx));
         input_card = input_card
             .child(self.setting_row("模拟进程名", self.text_input_control(&self.test_process), None, None, cx))
             .child(self.setting_row("模拟完整路径", self.text_input_control(&self.test_path), None, None, cx))
@@ -8590,9 +9013,14 @@ impl AppShell {
         }
         content = content.child(result_card);
 
-        div().flex_1().min_h(px(0.)).flex().flex_col().child(
-            div().id("test-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content),
-        )
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(div().id("test-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+            .child(self.probe_overlay("test-viewport"))
     }
 
     // ── 渲染：录制页 ────────────────────────────────────────────
@@ -10729,7 +11157,7 @@ impl Render for AppShell {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(page_column);
-        if self.confirm_recover_default {
+        let root = if self.confirm_recover_default {
             root.child(self.dialog_layer(self.recover_default_dialog(&view, cx), "dialog-recover", cx))
         } else if self.confirm_restore {
             root.child(self.dialog_layer(self.restore_default_dialog(&view, cx), "dialog-restore", cx))
@@ -10739,6 +11167,11 @@ impl Render for AppShell {
             root.child(self.dialog_layer(self.overwrite_external_dialog(&view, cx), "dialog-overwrite", cx))
         } else if self.pending_close {
             root.child(self.dialog_layer(self.close_dialog(&view, cx), "dialog-close", cx))
+        } else {
+            root
+        };
+        if self.key_capture.is_some() {
+            root.child(self.capture_overlay(cx))
         } else {
             root
         }
@@ -11050,11 +11483,13 @@ pub fn mount(
         external_conflict: None,
         confirm_overwrite_external: false,
         overwrite_disk_state: None,
-        screen_slot: None,
+        screen_slot: Some(ScreenSlot::Corner(ScreenCorner::LeftBottom)),
         screen_name_input: screen_name_input.clone(),
         screen_action_input: screen_action_input.clone(),
         screen_action: None,
         screen_pending: BTreeMap::new(),
+        open_select: None,
+        key_capture: None,
         reload_error: initial_reload_error,
         resident,
         window_width: 1200.0,
@@ -11184,6 +11619,7 @@ pub fn mount(
         }
         this.refresh_elevation(window, cx);
         this.sync_rule_editor_inputs(window, cx);
+        this.reload_screen_editor(window, cx);
         this.sync_scene_inputs(window, cx);
         if let Some(raw) = initial_select {
             if raw < this.draft.config.gestures.len() {

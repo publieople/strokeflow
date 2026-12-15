@@ -66,6 +66,7 @@ impl TestPanel {
         matching::match_gesture(config, self.trigger, &self.modifiers, &self.stroke, &self.window())
     }
 
+    #[cfg(test)]
     pub fn toggle_modifier(&mut self, modifier: Modifier, on: bool) {
         self.modifiers.retain(|known| *known != modifier);
         if on {
