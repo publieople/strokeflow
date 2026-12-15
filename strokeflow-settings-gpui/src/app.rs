@@ -9574,7 +9574,8 @@ impl AppShell {
                         view_discard.update(cx, |this, cx| this.discard(window, cx));
                     }),
             )
-            .child(
+            .child(self.probed(
+                "save",
                 Button::new("save")
                     .small()
                     .primary()
@@ -9583,7 +9584,7 @@ impl AppShell {
                     .on_click(move |_, window, cx| {
                         view_save.update(cx, |this, cx| this.save(window, cx));
                     }),
-            );
+            ));
         if self.animations_enabled && !self.self_test {
             let duration = theme.motion.duration_normal;
             if !duration.is_zero() {
@@ -9678,14 +9679,16 @@ async fn ui_click(
 }
 
 /// 在真实滚动容器上派发滚轮事件，把目标行滚到可见范围内（不调用内部选中/滚动方法）。
+/// 返回实际派发的滚轮事件数，用于证明目标行确实经过滚动才被点击。
 async fn ui_scroll_into_view(
     probe: &UiProbeMap,
     cx: &mut gpui::AsyncWindowContext,
     list_key: &str,
     target_key: &str,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut sign = -1.0f32;
     let mut calibrated = false;
+    let mut steps = 0usize;
     for _ in 0..80 {
         let (list, target) = {
             let map = probe.borrow();
@@ -9706,12 +9709,12 @@ async fn ui_scroll_into_view(
                 };
                 if (next - previous).abs().as_f32() < 0.5 {
                     ui_sleep(cx, 55).await;
-                    return Ok(());
+                    return Ok(steps);
                 }
                 previous = next;
             }
             ui_sleep(cx, 80).await;
-            return Ok(());
+            return Ok(steps);
         }
         let want_down = center.y > list_center.y;
         let y_before = center.y;
@@ -9730,6 +9733,7 @@ async fn ui_scroll_into_view(
             window.refresh();
         })
         .map_err(|error| format!("派发滚轮失败：{error}"))?;
+        steps += 1;
         ui_sleep(cx, 55).await;
         if !calibrated {
             calibrated = true;
@@ -9746,6 +9750,34 @@ async fn ui_scroll_into_view(
         }
     }
     Err(format!("滚动后目标仍不可见：{target_key}"))
+}
+
+/// 与外部截图脚本握手：写 ready 文件并等 done 回执，避免在同一轮 UI 测试里反复开窗。
+async fn ui_shot(cx: &mut gpui::AsyncWindowContext, name: &str) -> Option<Result<(), String>> {
+    let dir = std::env::var_os("STROKEFLOW_UI_TEST_SHOTS")?;
+    let dir = PathBuf::from(dir);
+    let ready = dir.join(format!("{name}.ready"));
+    let done = dir.join(format!("{name}.done"));
+    let _ = std::fs::remove_file(&done);
+    if let Err(error) = std::fs::write(&ready, b"ready") {
+        return Some(Err(format!("写截图握手文件失败：{error}")));
+    }
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "uitest_shot_ready={name}");
+        let _ = out.flush();
+    }
+    for _ in 0..300 {
+        if done.exists() {
+            let _ = std::fs::remove_file(&ready);
+            let _ = std::fs::remove_file(&done);
+            return Some(Ok(()));
+        }
+        ui_sleep(cx, 50).await;
+    }
+    let _ = std::fs::remove_file(&ready);
+    Some(Err("等待外部截图超时".into()))
 }
 
 impl AppShell {
@@ -9774,6 +9806,17 @@ impl AppShell {
                     let detail = $detail.to_string();
                     println!("uitest_case={name} FAIL {detail}");
                     failures.push(format!("{name}: {detail}"));
+                }};
+            }
+            macro_rules! shot {
+                ($name:expr) => {{
+                    let name = $name.to_string();
+                    ui_sleep(&mut *async_cx, 140).await;
+                    match ui_shot(&mut *async_cx, &name).await {
+                        Some(Ok(())) => println!("uitest_shot={name} ok"),
+                        Some(Err(error)) => fail!(format!("shot_{name}"), error),
+                        None => {}
+                    }
                 }};
             }
 
@@ -9806,11 +9849,18 @@ impl AppShell {
                     Ok(()) => {
                         let now = async_cx.update(|_, cx| entity.read(cx).page).unwrap_or(Page::Gestures);
                         check!(format!("nav_click_{}", page.id()), now == page, format!("期望 {:?} 实际 {:?}", page, now));
+                        shot!(format!("page-{}", page.id()));
                     }
                     Err(error) => fail!(format!("nav_click_{}", page.id()), error),
                 }
             }
             let _ = ui_click(&probe, &mut *async_cx, "nav-gestures").await;
+
+            let config_path: Option<PathBuf> = async_cx
+                .update(|_, cx| entity.read(cx).config_override.clone())
+                .ok()
+                .flatten();
+            check!("config_path", config_path.is_some(), "UI 测试缺少隔离配置副本路径");
 
             match ui_click(&probe, &mut *async_cx, "scene-manager-toggle").await {
                 Ok(()) => {
@@ -9839,10 +9889,13 @@ impl AppShell {
 
             for (index, (name, matches_len)) in scenes.iter().enumerate() {
                 let key = format!("scene-select-{index}");
-                if let Err(error) = ui_scroll_into_view(&probe, &mut *async_cx, "scene-list", &key).await {
-                    fail!(format!("scene_visible_{index}"), error);
-                    continue;
-                }
+                let steps = match ui_scroll_into_view(&probe, &mut *async_cx, "scene-list", &key).await {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        fail!(format!("scene_visible_{index}"), error);
+                        continue;
+                    }
+                };
                 if let Err(error) = ui_click(&probe, &mut *async_cx, &key).await {
                     fail!(format!("scene_click_{index}"), error);
                     continue;
@@ -9880,7 +9933,58 @@ impl AppShell {
                     ok,
                     format!("name={name} selected={selected} expect={index} match={match_selected} detail_sync={detail_ok}")
                 );
-                println!("uitest_scene={index} name={name} matches={matches_len} ok={ok}");
+                println!("uitest_scene={index} name={name} matches={matches_len} wheel={steps} ok={ok}");
+            }
+
+            // 从列表末尾用滚轮回到第 3 项，再滚到末项，确认真实滚轮命中后才点击。
+            if scenes.len() >= 3 {
+                let last = scenes.len() - 1;
+                for (label, index) in [("third", 2usize), ("last", last)] {
+                    let key = format!("scene-select-{index}");
+                    match ui_scroll_into_view(&probe, &mut *async_cx, "scene-list", &key).await {
+                        Ok(steps) => {
+                            check!(format!("scene_{label}_scroll"), steps > 0, format!("滚轮事件数={steps}"));
+                            ui_sleep(&mut *async_cx, 80).await;
+                            if let Err(error) = ui_click(&probe, &mut *async_cx, &key).await {
+                                fail!(format!("scene_{label}_click"), error);
+                            } else {
+                                let (selected, detail_ok) = async_cx
+                                    .update(|_, cx| {
+                                        let shell = entity.read(cx);
+                                        let selected = shell.scene_selected;
+                                        let expected = shell
+                                            .draft
+                                            .config
+                                            .scenes
+                                            .get(selected)
+                                            .and_then(|scene| scene.matches.first())
+                                            .map(|app| {
+                                                (
+                                                    app.process.clone().unwrap_or_default(),
+                                                    app.path.clone().unwrap_or_default(),
+                                                    app.title.clone().unwrap_or_default(),
+                                                )
+                                            })
+                                            .unwrap_or_default();
+                                        let actual = (
+                                            shell.scene_input(ScopeField::Process).map(|input| input.read(cx).value().to_string()).unwrap_or_default(),
+                                            shell.scene_input(ScopeField::Path).map(|input| input.read(cx).value().to_string()).unwrap_or_default(),
+                                            shell.scene_input(ScopeField::Title).map(|input| input.read(cx).value().to_string()).unwrap_or_default(),
+                                        );
+                                        (selected, expected == actual)
+                                    })
+                                    .unwrap_or((usize::MAX, false));
+                                check!(
+                                    format!("scene_{label}_click"),
+                                    selected == index && detail_ok,
+                                    format!("selected={selected} expect={index} detail_sync={detail_ok}")
+                                );
+                            }
+                            shot!(format!("scene-manager-{label}"));
+                        }
+                        Err(error) => fail!(format!("scene_{label}_scroll"), error),
+                    }
+                }
             }
 
             // 多匹配 + 编辑后切换场景/匹配，验证草稿不丢
@@ -9990,6 +10094,110 @@ impl AppShell {
                     input_val == after0 && draft_val == after0,
                     format!("input={input_val:?} draft={draft_val:?} expect={after0:?}")
                 );
+
+                // 真实点击底栏保存：先制造只读副本验证失败阻断，再恢复权限验证落盘与重读。
+                if let Some(config_path) = config_path.as_ref() {
+                    let set_readonly = |readonly: bool| -> Result<(), String> {
+                        let mut permissions = std::fs::metadata(config_path)
+                            .map_err(|error| error.to_string())?
+                            .permissions();
+                        permissions.set_readonly(readonly);
+                        std::fs::set_permissions(config_path, permissions).map_err(|error| error.to_string())
+                    };
+                    let disk_before = std::fs::read(config_path).unwrap_or_default();
+                    match set_readonly(true) {
+                        Ok(()) => println!("uitest_case=save_block_setup ok"),
+                        Err(error) => fail!("save_block_setup", error),
+                    }
+                    if let Err(error) = ui_click(&probe, &mut *async_cx, "save").await {
+                        fail!("save_blocked_click", error);
+                    }
+                    ui_sleep(&mut *async_cx, 220).await;
+                    let disk_after_fail = std::fs::read(config_path).unwrap_or_default();
+                    let blocked = async_cx
+                        .update(|_, cx| {
+                            let shell = entity.read(cx);
+                            (shell.is_dirty(), shell.status_kind, shell.status.to_string())
+                        })
+                        .ok();
+                    let blocked_dirty = blocked.as_ref().map(|state| state.0).unwrap_or(false);
+                    let blocked_error = blocked.as_ref().is_some_and(|state| state.1 == StatusKind::Error);
+                    let blocked_status = blocked.as_ref().map(|state| state.2.clone()).unwrap_or_default();
+                    check!(
+                        "save_failure_blocked",
+                        blocked_dirty && blocked_error && disk_after_fail == disk_before && blocked_status.contains("未保存"),
+                        format!(
+                            "dirty={blocked_dirty} kind_error={blocked_error} disk_same={} status={blocked_status:?}",
+                            disk_after_fail == disk_before
+                        )
+                    );
+                    println!(
+                        "uitest_save_blocked=1 disk_same={} dirty={blocked_dirty}",
+                        disk_after_fail == disk_before
+                    );
+
+                    match set_readonly(false) {
+                        Ok(()) => println!("uitest_case=save_retry_setup ok"),
+                        Err(error) => fail!("save_retry_setup", error),
+                    }
+                    if let Err(error) = ui_click(&probe, &mut *async_cx, "save").await {
+                        fail!("save_success_click", error);
+                    }
+                    ui_sleep(&mut *async_cx, 320).await;
+                    let disk_after_save = std::fs::read(config_path).unwrap_or_default();
+                    let parsed_saved = std::str::from_utf8(&disk_after_save)
+                        .ok()
+                        .and_then(|text| Config::from_toml(text).ok());
+                    let saved_info = async_cx
+                        .update(|_, cx| {
+                            let shell = entity.read(cx);
+                            let input = shell
+                                .scene_input(ScopeField::Process)
+                                .map(|input| input.read(cx).value().to_string());
+                            (
+                                shell.is_dirty(),
+                                shell.status_kind,
+                                shell.status.to_string(),
+                                input,
+                                shell.draft.config.clone(),
+                            )
+                        })
+                        .ok();
+                    let save_dirty = saved_info.as_ref().map(|state| state.0).unwrap_or(true);
+                    let save_kind_ok = saved_info.as_ref().is_some_and(|state| state.1 == StatusKind::Ok);
+                    let save_status = saved_info.as_ref().map(|state| state.2.clone()).unwrap_or_default();
+                    let input_synced = saved_info
+                        .as_ref()
+                        .is_some_and(|state| state.3.as_deref() == Some(after0.as_str()));
+                    let disk_process_ok = parsed_saved
+                        .as_ref()
+                        .and_then(|config| config.scenes.get(target_scene))
+                        .and_then(|scene| scene.matches.first())
+                        .and_then(|app| app.process.as_deref())
+                        == Some(after0.as_str());
+                    let reread_eq_draft = saved_info
+                        .as_ref()
+                        .is_some_and(|state| parsed_saved.as_ref() == Some(&state.4));
+                    let disk_changed = disk_after_save != disk_before && !disk_after_save.is_empty();
+                    check!(
+                        "save_written",
+                        !save_dirty
+                            && save_kind_ok
+                            && save_status.contains("已保存到")
+                            && input_synced
+                            && disk_changed
+                            && disk_process_ok
+                            && reread_eq_draft,
+                        format!(
+                            "dirty={save_dirty} kind_ok={save_kind_ok} input_synced={input_synced} disk_changed={disk_changed} disk_process={disk_process_ok} reread_eq_draft={reread_eq_draft} status={save_status:?}"
+                        )
+                    );
+                    println!(
+                        "uitest_save_written=1 disk_bytes={} disk_changed={disk_changed} input_synced={input_synced} reread_eq_draft={reread_eq_draft}",
+                        disk_after_save.len()
+                    );
+                    shot!("scene-manager-saved");
+                }
 
                 let matches_before = async_cx
                     .update(|_, cx| {
@@ -10136,6 +10344,48 @@ impl AppShell {
                     p_input == new_val && p_draft == new_val && p_dirty && p_matches == matches_before + 1,
                     format!("input={p_input:?} draft={p_draft:?} dirty={p_dirty} matches={p_matches}")
                 );
+
+                if let Some(config_path) = config_path.as_ref() {
+                    if let Err(error) = ui_click(&probe, &mut *async_cx, "save").await {
+                        fail!("save_multi_click", error);
+                    }
+                    ui_sleep(&mut *async_cx, 320).await;
+                    let disk_after_multi = std::fs::read(config_path).unwrap_or_default();
+                    let parsed_multi = std::str::from_utf8(&disk_after_multi)
+                        .ok()
+                        .and_then(|text| Config::from_toml(text).ok());
+                    let multi_saved = async_cx
+                        .update(|_, cx| {
+                            let shell = entity.read(cx);
+                            (shell.is_dirty(), shell.status_kind == StatusKind::Ok, shell.status.to_string())
+                        })
+                        .unwrap_or((false, false, String::new()));
+                    let parsed_matches = parsed_multi
+                        .as_ref()
+                        .and_then(|config| config.scenes.get(target_scene))
+                        .map(|scene| {
+                            (
+                                scene.matches.len(),
+                                scene.matches.last().and_then(|app| app.process.clone()).unwrap_or_default(),
+                            )
+                        });
+                    let disk_multi_ok = parsed_matches.as_ref().is_some_and(|(count, process)| {
+                        *count == matches_before + 1 && process == &new_val
+                    });
+                    check!(
+                        "save_multi_match",
+                        !multi_saved.0 && multi_saved.1 && disk_multi_ok,
+                        format!(
+                            "dirty={} kind_ok={} matches={parsed_matches:?} expect_process={new_val:?} status={:?}",
+                            multi_saved.0, multi_saved.1, multi_saved.2
+                        )
+                    );
+                    println!(
+                        "uitest_save_multi=1 matches={} process={new_val:?} dirty={}",
+                        matches_before + 1,
+                        multi_saved.0
+                    );
+                }
             }
 
             if ui_bounds(&probe, "scene-back").is_some() {
