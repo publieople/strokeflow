@@ -2,3 +2,5 @@
 members = ["gesture-core", "strokeflow-win", "strokeflow-settings-core", "strokeflow-settings", "strokeflow-settings-iced", "strokeflow-settings-gpui"]
 resolver = "2"
 
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
