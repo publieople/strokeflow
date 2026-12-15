@@ -1,4 +1,4 @@
-//! 主题：跟随系统明暗，强调色取彗尾标识中层蓝（#2074D5 / 深色 #4C8DFF）。
+//! 主题：跟随系统明暗；深蓝灰分层底色 + 钴蓝强调，保持高密度工具感与清晰层次。
 
 use std::time::Duration;
 
@@ -8,53 +8,193 @@ use gpui_component::Theme;
 
 use strokeflow_settings_core as settings;
 
-/// 生成一组钴蓝，明暗各一套（色相 212°）。
-struct Cobalt {
-    primary: Hsla,
+#[derive(Clone, Copy)]
+struct Palette {
+    canvas: Hsla,
+    surface: Hsla,
+    surface_alt: Hsla,
+    inset: Hsla,
+    border: Hsla,
+    border_strong: Hsla,
+    text: Hsla,
+    text_secondary: Hsla,
+    text_muted: Hsla,
+    accent: Hsla,
+    accent_hover: Hsla,
+    accent_active: Hsla,
+    accent_soft: Hsla,
+    accent_soft_fg: Hsla,
+    selection: Hsla,
     hover: Hsla,
-    active: Hsla,
-    soft: Hsla,
-    soft_fg: Hsla,
+    success: Hsla,
+    warning: Hsla,
+    danger: Hsla,
+    info: Hsla,
+    sidebar: Hsla,
+    scrim: Hsla,
 }
 
-fn cobalt(dark: bool) -> Cobalt {
+fn palette(dark: bool) -> Palette {
     if dark {
-        Cobalt {
-            primary: rgb(0x4C8DFF).into(),
-            hover: rgb(0x6BA2FF).into(),
-            active: rgb(0x3B7AE0).into(),
-            soft: rgb(0x1E3350).into(),
-            soft_fg: rgb(0xDCEAFF).into(),
+        Palette {
+            canvas: rgb(0x0F141C).into(),
+            surface: rgb(0x161E2B).into(),
+            surface_alt: rgb(0x1B2636).into(),
+            inset: rgb(0x0B1119).into(),
+            border: rgb(0x263447).into(),
+            border_strong: rgb(0x3A4D67).into(),
+            text: rgb(0xE9EFF8).into(),
+            text_secondary: rgb(0xA7B5CA).into(),
+            text_muted: rgb(0x79899F).into(),
+            accent: rgb(0x4C8DFF).into(),
+            accent_hover: rgb(0x6BA3FF).into(),
+            accent_active: rgb(0x3575E0).into(),
+            accent_soft: rgb(0x182D4B).into(),
+            accent_soft_fg: rgb(0xD7E7FF).into(),
+            selection: rgb(0x182D4A).into(),
+            hover: rgb(0x172231).into(),
+            success: rgb(0x4CC38A).into(),
+            warning: rgb(0xF0B45C).into(),
+            danger: rgb(0xFF6B6B).into(),
+            info: rgb(0x60B4FF).into(),
+            sidebar: rgb(0x121A26).into(),
+            scrim: rgb(0x05080D).opacity(0.72).into(),
         }
     } else {
-        Cobalt {
-            primary: rgb(0x2074D5).into(),
-            hover: rgb(0x175297).into(),
-            active: rgb(0x14447B).into(),
-            soft: rgb(0xE8F1FC).into(),
-            soft_fg: rgb(0x14447B).into(),
+        Palette {
+            canvas: rgb(0xF2F5FA).into(),
+            surface: rgb(0xFFFFFF).into(),
+            surface_alt: rgb(0xF7F9FC).into(),
+            inset: rgb(0xEDF2F9).into(),
+            border: rgb(0xDCE4EF).into(),
+            border_strong: rgb(0xC2CFE0).into(),
+            text: rgb(0x172033).into(),
+            text_secondary: rgb(0x5C6B81).into(),
+            text_muted: rgb(0x8493A8).into(),
+            accent: rgb(0x1E6FD9).into(),
+            accent_hover: rgb(0x165DB8).into(),
+            accent_active: rgb(0x114A94).into(),
+            accent_soft: rgb(0xE2EEFD).into(),
+            accent_soft_fg: rgb(0x14549E).into(),
+            selection: rgb(0xE4F0FE).into(),
+            hover: rgb(0xF0F5FC).into(),
+            success: rgb(0x16805A).into(),
+            warning: rgb(0xB26A00).into(),
+            danger: rgb(0xD14343).into(),
+            info: rgb(0x2C7BE5).into(),
+            sidebar: rgb(0xEBF1F8).into(),
+            scrim: rgb(0x0B1424).opacity(0.45).into(),
         }
     }
 }
 
-/// 先按系统外观选明/暗，再覆盖钴蓝强调色与选中底。
+/// 次级面板/内嵌区域底色。
+pub fn surface_alt(dark: bool) -> Hsla {
+    palette(dark).surface_alt
+}
+
+/// 更深一层的输入/表头/嵌套区域底色。
+pub fn inset(dark: bool) -> Hsla {
+    palette(dark).inset
+}
+
+/// 悬停底色。
+pub fn hover(dark: bool) -> Hsla {
+    palette(dark).hover
+}
+
+/// 强分隔线（输入框/选中边框）。
+pub fn border_strong(dark: bool) -> Hsla {
+    palette(dark).border_strong
+}
+
+/// 模态遮罩。
+pub fn scrim(dark: bool) -> Hsla {
+    palette(dark).scrim
+}
+
+/// 先按系统外观选明/暗，再覆盖整套表面、强调、文字与交互状态色。
 pub fn apply(cx: &mut App, window: Option<&mut Window>) {
     Theme::sync_system_appearance(window, cx);
     Theme::update(cx, |theme| {
-        let colors = cobalt(theme.is_dark());
-        theme.colors.primary = colors.primary;
-        theme.colors.primary_hover = colors.hover;
-        theme.colors.primary_active = colors.active;
+        let dark = theme.is_dark();
+        let p = palette(dark);
+        theme.colors.background = p.canvas;
+        theme.colors.foreground = p.text;
+        theme.colors.border = p.border;
+        theme.colors.input = p.border_strong;
+        theme.colors.muted = p.surface;
+        theme.colors.muted_foreground = p.text_muted;
+        theme.colors.secondary = p.surface_alt;
+        theme.colors.secondary_hover = p.hover;
+        theme.colors.secondary_active = p.selection;
+        theme.colors.secondary_foreground = p.text_secondary;
+        theme.colors.button = p.surface_alt;
+        theme.colors.button_hover = p.hover;
+        theme.colors.button_active = p.selection;
+        theme.colors.button_foreground = p.text;
+        theme.colors.accent = p.accent_soft;
+        theme.colors.accent_foreground = p.accent_soft_fg;
+        theme.colors.primary = p.accent;
+        theme.colors.primary_hover = p.accent_hover;
+        theme.colors.primary_active = p.accent_active;
         theme.colors.primary_foreground = rgb(0xFFFFFF).into();
-        theme.colors.button_primary = colors.primary;
-        theme.colors.button_primary_hover = colors.hover;
-        theme.colors.button_primary_active = colors.active;
+        theme.colors.button_primary = p.accent;
+        theme.colors.button_primary_hover = p.accent_hover;
+        theme.colors.button_primary_active = p.accent_active;
         theme.colors.button_primary_foreground = rgb(0xFFFFFF).into();
-        theme.colors.list_active = colors.soft;
-        theme.colors.list_hover = colors.soft;
-        theme.colors.sidebar_primary = colors.soft;
-        theme.colors.sidebar_primary_foreground = colors.soft_fg;
-        theme.colors.sidebar_accent = colors.soft;
+        theme.colors.ring = p.accent;
+        theme.colors.caret = p.accent;
+        theme.colors.selection = p.accent_soft;
+        theme.colors.link = p.accent;
+        theme.colors.link_hover = p.accent_hover;
+        theme.colors.link_active = p.accent_active;
+        theme.colors.list = p.surface;
+        theme.colors.list_even = p.surface;
+        theme.colors.list_active = p.selection;
+        theme.colors.list_active_border = p.accent;
+        theme.colors.list_hover = p.hover;
+        theme.colors.list_head = p.inset;
+        theme.colors.list_highlight_foreground = p.accent;
+        theme.colors.popover = p.surface_alt;
+        theme.colors.popover_foreground = p.text;
+        theme.colors.sidebar = p.sidebar;
+        theme.colors.sidebar_border = p.border;
+        theme.colors.sidebar_foreground = p.text_secondary;
+        theme.colors.sidebar_accent = p.hover;
+        theme.colors.sidebar_accent_foreground = p.text;
+        theme.colors.sidebar_primary = p.selection;
+        theme.colors.sidebar_primary_foreground = p.accent_soft_fg;
+        theme.colors.title_bar = p.canvas;
+        theme.colors.title_bar_border = p.border;
+        theme.colors.status_bar = p.surface;
+        theme.colors.status_bar_border = p.border;
+        theme.colors.success = p.success;
+        theme.colors.success_foreground = rgb(0xFFFFFF).into();
+        theme.colors.success_hover = p.success.opacity(0.88);
+        theme.colors.warning = p.warning;
+        theme.colors.warning_foreground = rgb(0xFFFFFF).into();
+        theme.colors.warning_hover = p.warning.opacity(0.88);
+        theme.colors.danger = p.danger;
+        theme.colors.danger_foreground = rgb(0xFFFFFF).into();
+        theme.colors.danger_hover = p.danger.opacity(0.88);
+        theme.colors.info = p.info;
+        theme.colors.info_foreground = rgb(0xFFFFFF).into();
+        theme.colors.info_hover = p.info.opacity(0.88);
+        theme.colors.button_danger = p.danger;
+        theme.colors.button_danger_hover = p.danger.opacity(0.88);
+        theme.colors.button_danger_active = p.danger.opacity(0.78);
+        theme.colors.button_danger_foreground = rgb(0xFFFFFF).into();
+        theme.colors.switch = p.border_strong;
+        theme.colors.switch_thumb = rgb(0xF8FAFF).into();
+        theme.colors.scrollbar = p.canvas;
+        theme.colors.scrollbar_thumb = p.border_strong;
+        theme.colors.scrollbar_thumb_hover = p.accent.opacity(0.65);
+        theme.colors.skeleton = p.surface_alt;
+        theme.colors.popover = p.surface_alt;
+        theme.colors.overlay = p.scrim;
+        theme.radius = gpui::px(6.);
+        theme.radius_lg = gpui::px(12.);
         // 减少动态效果只跟随系统设置，不写配置项
         if !settings::system_animations_enabled() {
             theme.motion.duration_fast = Duration::ZERO;

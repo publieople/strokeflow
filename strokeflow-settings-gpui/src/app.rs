@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 use gesture_core::action::WindowOp;
 use gesture_core::config::{Config, GestureRule, Modifier, NamePosition, ScreenAction, TriggerKey};
 use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
+use gesture_core::action::Action;
+use gesture_core::direction::Direction;
 use gpui::{
     Animation, AnimationExt as _, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
     IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy, SharedString, Styled as _, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*, px, rgba, svg, uniform_list,
+    Transformation, UniformListScrollHandle, Window, div, ease_out_quint, prelude::*, px, radians, rgb, rgba, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Root, Sizable, StyledExt as _,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
     switch::Switch,
 };
@@ -35,14 +37,36 @@ use crate::transfer::{self, Gate, TransferState};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const ICON_GESTURES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M2 12c3-7 10-10 17-7l-2-4 7 3-3 7-2-4c-5-3-11-1-14 5z"/></svg>"##;
-const ICON_OPTIONS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M3 5h18v2H3zM3 11h18v2H3zM3 17h18v2H3zM7 3h4v6H7zM13 9h4v6h-4zM9 15h4v6H9z"/></svg>"##;
-const ICON_RECORD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 4a6 6 0 1 1 0 12 6 6 0 0 1 0-12z"/></svg>"##;
-const ICON_TEST: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M6 4l14 8-14 8z"/></svg>"##;
-const ICON_TRANSFER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M11 4l1 0 0 10 4 0-6 6-6-6 4 0zM19 4l1 0 0 10 3 0-5 5-5-5 3 0z" transform="translate(1 0)"/></svg>"##;
-const ICON_ABOUT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 8h2v7h-2zm0-3h2v2h-2z"/></svg>"##;
-const ICON_QUICKSTART: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M12 2l2.7 7.1L22 12l-7.3 2.9L12 22l-2.7-7.1L2 12l7.3-2.9z"/></svg>"##;
-const ICON_CORNERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M3 3h7v3H6v4H3zm11 0h7v7h-3V6h-4zM3 14h3v4h4v3H3zm15 4v-4h3v7h-7v-3z"/></svg>"##;
+macro_rules! stroke_icon {
+    ($name:ident, $body:literal) => {
+        const $name: &[u8] = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">"##,
+            $body,
+            r##"</svg>"##
+        )
+        .as_bytes();
+    };
+}
+
+stroke_icon!(ICON_GESTURES, r##"<path d="M5.5 4.5 11 19l2.2-5.3L18.5 11 5.5 4.5Z"/><path d="M16.5 4.5c1.8 1 3.2 2.4 4 4.2"/>"##);
+stroke_icon!(ICON_CORNERS, r##"<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M6 8h2M16 8h2M6 12h2M16 12h2"/>"##);
+stroke_icon!(ICON_OPTIONS, r##"<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>"##);
+stroke_icon!(ICON_RECORD, r##"<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>"##);
+stroke_icon!(ICON_TEST, r##"<circle cx="12" cy="12" r="8.5"/><path d="M10 8.5 16 12l-6 3.5v-7Z"/>"##);
+stroke_icon!(ICON_TRANSFER, r##"<path d="M8 4v12M8 4 4.5 7.5M8 4l3.5 3.5M16 20V8M16 20l-3.5-3.5M16 20l3.5-3.5"/>"##);
+stroke_icon!(ICON_ABOUT, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.5h.01"/>"##);
+stroke_icon!(ICON_QUICKSTART, r##"<circle cx="12" cy="12" r="8.5"/><path d="m15 9-1.8 4.2L9 15l1.8-4.2L15 9Z"/>"##);
+stroke_icon!(ICON_SEARCH, r##"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>"##);
+stroke_icon!(ICON_CHEVRON, r##"<path d="m7 10 5 5 5-5"/>"##);
+stroke_icon!(ICON_COPY, r##"<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"##);
+stroke_icon!(ICON_TRASH, r##"<path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13M10 11v5M14 11v5"/>"##);
+stroke_icon!(ICON_PLUS, r##"<path d="M12 5v14M5 12h14"/>"##);
+stroke_icon!(ICON_REFRESH, r##"<path d="M20 11a8 8 0 0 0-14-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14 4l2-2M20 20v-5h-5"/>"##);
+stroke_icon!(ICON_EXTERNAL, r##"<path d="M14 5h5v5M19 5l-8 8M9 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/>"##);
+stroke_icon!(ICON_WARNING, r##"<path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 9v5M12 16.5h.01"/>"##);
+stroke_icon!(ICON_CHECK, r##"<path d="m5 12 4 4 10-10"/>"##);
+stroke_icon!(ICON_FOLDER, r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>"##);
+
 
 fn page_icon(page: Page) -> &'static [u8] {
     match page {
@@ -55,6 +79,144 @@ fn page_icon(page: Page) -> &'static [u8] {
         Page::QuickStart => ICON_QUICKSTART,
         Page::ScreenEdges => ICON_CORNERS,
     }
+}
+
+fn icon(data: &'static [u8], size: f32, color: Hsla) -> gpui::Svg {
+    svg().data(data).size(px(size)).text_color(color)
+}
+
+fn tone(dark: bool, dark_color: u32, light_color: u32) -> Hsla {
+    rgb(if dark { dark_color } else { light_color }).into()
+}
+
+fn trigger_color(trigger: TriggerKey, cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    match trigger {
+        TriggerKey::Right => tone(dark, 0x6BA3FF, 0x1E6FD9),
+        TriggerKey::Middle => tone(dark, 0xB49BFF, 0x6E52D3),
+        TriggerKey::X1 => tone(dark, 0x45C4F0, 0x0D87B5),
+        TriggerKey::X2 => tone(dark, 0xF2B45C, 0xA96500),
+    }
+}
+
+fn action_kind_of(action: &Action) -> ActionKind {
+    match action {
+        Action::Keys { .. } => ActionKind::Keys,
+        Action::SendText { .. } => ActionKind::SendText,
+        Action::Shell { .. } => ActionKind::Shell,
+        Action::Window { .. } => ActionKind::Window,
+        Action::Launch { .. } => ActionKind::Launch,
+        Action::WebSearch { .. } => ActionKind::WebSearch,
+        Action::Volume { .. } => ActionKind::Volume,
+        Action::TaskSwitcher => ActionKind::TaskSwitcher,
+    }
+}
+
+fn action_color(kind: ActionKind, cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    match kind {
+        ActionKind::Keys => tone(dark, 0x6BA3FF, 0x1E6FD9),
+        ActionKind::SendText => tone(dark, 0x4FD1C5, 0x0E8F82),
+        ActionKind::Shell => tone(dark, 0xF2B45C, 0xB26A00),
+        ActionKind::Window => tone(dark, 0x9FB0C8, 0x5B6B82),
+        ActionKind::Launch => tone(dark, 0x5AD68F, 0x16805A),
+        ActionKind::WebSearch => tone(dark, 0x62B8FF, 0x2C7BE5),
+        ActionKind::Volume => tone(dark, 0xF38BC6, 0xC2417E),
+        ActionKind::TaskSwitcher => tone(dark, 0xB49BFF, 0x6E52D3),
+    }
+}
+
+fn action_label_short(kind: ActionKind) -> &'static str {
+    match kind {
+        ActionKind::Keys => "按键",
+        ActionKind::SendText => "文本",
+        ActionKind::Shell => "命令",
+        ActionKind::Window => "窗口",
+        ActionKind::Launch => "启动",
+        ActionKind::WebSearch => "搜索",
+        ActionKind::Volume => "音量",
+        ActionKind::TaskSwitcher => "任务",
+    }
+}
+
+fn scene_color(id: &str, cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    let palette = [
+        (0x6BA3FF, 0x1E6FD9),
+        (0x4FD1C5, 0x0E8F82),
+        (0xF2B45C, 0xB26A00),
+        (0xF38BC6, 0xC2417E),
+        (0xB49BFF, 0x6E52D3),
+        (0x5AD68F, 0x16805A),
+    ];
+    let mut hash = 2166136261u32;
+    for byte in id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    let (d, l) = palette[(hash as usize) % palette.len()];
+    tone(dark, d, l)
+}
+
+fn direction_glyphs(stroke: &[Direction]) -> String {
+    if stroke.is_empty() {
+        return "仅修饰".to_string();
+    }
+    stroke
+        .iter()
+        .map(|direction| match direction {
+            Direction::N => "↑",
+            Direction::NE => "↗",
+            Direction::E => "→",
+            Direction::SE => "↘",
+            Direction::S => "↓",
+            Direction::SW => "↙",
+            Direction::W => "←",
+            Direction::NW => "↖",
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn modifier_line(rule: &GestureRule, _cx: &App) -> String {
+    if rule.modifiers.is_empty() {
+        "无修饰键".to_string()
+    } else {
+        rule.modifiers
+            .iter()
+            .map(|modifier| model::modifier_text(*modifier))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
+fn soft_variant(active: bool, cx: &App) -> ButtonCustomVariant {
+    let theme = cx.theme();
+    if active {
+        ButtonCustomVariant::new(cx)
+            .color(theme.primary)
+            .foreground(theme.accent_foreground)
+            .hover(theme.primary.opacity(0.28))
+            .active(theme.primary.opacity(0.40))
+    } else {
+        ButtonCustomVariant::new(cx)
+            .color(theme.muted_foreground)
+            .foreground(theme.foreground.opacity(0.86))
+            .hover(theme.secondary)
+            .active(theme.selection)
+    }
+}
+
+fn soft_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool, cx: &App) -> Button {
+    Button::new(id).small().custom(soft_variant(active, cx)).label(label)
+}
+
+fn anim_fast(cx: &App) -> Animation {
+    Animation::new(cx.theme().motion.duration_fast).with_easing(ease_out_quint())
+}
+
+fn anim_normal(cx: &App) -> Animation {
+    Animation::new(cx.theme().motion.duration_normal).with_easing(ease_out_quint())
 }
 
 const ELEVATE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -553,6 +715,20 @@ fn sort_rows(config: &Config, rows: &mut [usize], mode: SortMode, desc: bool, re
 static RENDERED_PAGE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// 最近一帧实际渲染的页面（自检用来确认导航确实切页并画出内容）。
+/// 隔离截图用演示步数；不接真实输入、不安装钩子，只在 --config 副本上驱动界面内部状态。
+pub fn demo_steps(name: &str) -> usize {
+    match name {
+        "gestures" => 6,
+        "scene" => 5,
+        "options" => 4,
+        "record" => 4,
+        "nav" => 4,
+        "empty" => 2,
+        "dialogs" => 6,
+        _ => 0,
+    }
+}
+
 pub fn rendered_page() -> Option<Page> {
     Page::ALL.get(RENDERED_PAGE.load(Ordering::Relaxed)).copied()
 }
@@ -620,6 +796,10 @@ impl UpdateUiState {
 
 pub struct AppShell {
     page: Page,
+    previous_page: Page,
+    filter_revision: u64,
+    group_versions: BTreeMap<String, u64>,
+    record_preview_revision: u64,
     draft: Draft,
     config_override: Option<PathBuf>,
     config_path: String,
@@ -689,6 +869,8 @@ pub struct AppShell {
     window_width: f32,
     narrow_detail: bool,
     status_revision: u64,
+    option_pulse_field: Option<SwitchField>,
+    option_revision: u64,
     focus_handle: FocusHandle,
     started: Instant,
     first_frame_ms: Option<f64>,
@@ -769,8 +951,10 @@ impl AppShell {
 
     fn toggle_group(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.expanded_groups.remove(&key) {
-            self.expanded_groups.insert(key);
+            self.expanded_groups.insert(key.clone());
         }
+        let version = self.group_versions.entry(key).or_insert(0);
+        *version = version.wrapping_add(1);
         cx.notify();
     }
 
@@ -964,6 +1148,7 @@ impl AppShell {
         }
         self.draft.set_query(query);
         self.clear_selection_if_hidden(window, cx);
+        self.filter_revision = self.filter_revision.wrapping_add(1);
         let count = self.visible().len();
         self.set_status(format!("命中 {count} 条"), StatusKind::Info);
         cx.notify();
@@ -992,8 +1177,19 @@ impl AppShell {
         }
         self.scene_filter = filter;
         self.clear_selection_if_hidden(window, cx);
+        self.filter_revision = self.filter_revision.wrapping_add(1);
         let count = self.visible().len();
         self.set_status(format!("场景筛选：{}（{count} 条）", self.scene_filter.label()), StatusKind::Info);
+        cx.notify();
+    }
+
+    fn clear_gesture_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft.set_query(String::new());
+        self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.scene_filter = SceneFilter::All;
+        self.filter_revision = self.filter_revision.wrapping_add(1);
+        self.clear_selection_if_hidden(window, cx);
+        self.set_status("已清除搜索与场景筛选", StatusKind::Info);
         cx.notify();
     }
 
@@ -1749,6 +1945,7 @@ impl AppShell {
             self.sort_mode = mode;
             self.sort_desc = false;
         }
+        self.filter_revision = self.filter_revision.wrapping_add(1);
         let count = self.visible().len();
         self.set_status(
             format!("排序：{}{}（{count} 条）", self.sort_mode.label(), if self.sort_desc { " 降序" } else { " 升序" }),
@@ -2106,6 +2303,7 @@ impl AppShell {
         self.record_recording = false;
         self.record_last = None;
         self.record_note = None;
+        self.record_preview_revision = self.record_preview_revision.wrapping_add(1);
         self.draft.select(Some(index));
         self.sync_name_input(window, cx);
         self.sync_rule_editor_inputs(window, cx);
@@ -2186,6 +2384,7 @@ impl AppShell {
                         let arrows = model::stroke_text(&recorded.stroke);
                         self.record_last = Some(recorded);
                         self.record_note = None;
+                        self.record_preview_revision = self.record_preview_revision.wrapping_add(1);
                         self.set_status(format!("预览：{arrows}（最后一笔为准，点「保存录制」写入草稿）"), StatusKind::Ok);
                     }
                     None => {
@@ -2193,6 +2392,7 @@ impl AppShell {
                         let note = stroke.note.unwrap_or_else(|| "这一笔没有录到东西".to_string());
                         self.record_last = None;
                         self.record_note = Some(note.clone());
+                        self.record_preview_revision = self.record_preview_revision.wrapping_add(1);
                         self.set_status(format!("这一笔作废（最后一笔为准）：{note}"), StatusKind::Warn);
                     }
                 },
@@ -2223,6 +2423,7 @@ impl AppShell {
         self.record_recording = false;
         self.record_last = None;
         self.record_note = None;
+        self.record_preview_revision = self.record_preview_revision.wrapping_add(1);
         self.cleanup_new_recording_rule();
         cancel_session_async(session);
         self.set_status("已取消录制，规则保持原样", StatusKind::Info);
@@ -2265,6 +2466,7 @@ impl AppShell {
         self.note_draft_changed();
         self.record_last = None;
         self.record_note = None;
+        self.record_preview_revision = self.record_preview_revision.wrapping_add(1);
         self.page = Page::Gestures;
         self.sync_inputs(window, cx);
         if let Some(position) = self.display_position(target) {
@@ -2684,6 +2886,8 @@ impl AppShell {
             return;
         }
         self.draft.set_switch(field, value);
+        self.option_pulse_field = Some(field);
+        self.option_revision = self.option_revision.wrapping_add(1);
         self.note_draft_changed();
         if let Some(problem) = self.draft.problems.general.clone() {
             self.set_status(problem, StatusKind::Error);
@@ -3585,6 +3789,9 @@ impl AppShell {
         // 不在导入导出页时，任何未完成的二次确认都作废；离开再回来要重新确认
         if page != Page::Transfer {
             self.transfer.clear_confirmations();
+        }
+        if self.page != page {
+            self.previous_page = self.page;
         }
         self.page = page;
         self.narrow_detail = false;
@@ -4784,8 +4991,8 @@ impl AppShell {
         let theme = cx.theme();
         div()
             .mx_5()
-            .mt_3()
-            .p_4()
+            .mt_4()
+            .p(px(18.))
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
@@ -4803,21 +5010,33 @@ impl AppShell {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_base().font_semibold().text_color(theme.foreground).child(title.to_string()))
-            .child(div().w_full().min_w(px(0.)).whitespace_normal().text_size(px(12.)).text_color(theme.muted_foreground).child(description.to_string()))
+            .child(div().text_size(px(15.)).font_semibold().text_color(theme.foreground).child(title.to_string()))
+            .child(div().w_full().min_w(px(0.)).whitespace_normal().text_size(px(11.5)).text_color(theme.muted_foreground).child(description.to_string()))
+    }
+
+    fn section_heading(&self, title: &str, cx: &App) -> Div {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().w(px(3.)).h(px(12.)).rounded(px(2.)).bg(theme.primary))
+            .child(div().text_size(px(12.)).font_semibold().text_color(theme.foreground).child(title.to_string()))
     }
 
     fn notice_box(&self, text: impl Into<String>, color: Hsla, cx: &App) -> Div {
         let theme = cx.theme();
+        let alpha = if theme.is_dark() { 0.09 } else { 0.06 };
         div()
             .w_full()
             .min_w(px(0.))
             .whitespace_normal()
-            .rounded(theme.radius)
+            .rounded(px(8.))
             .border_1()
-            .border_color(color)
-            .px_2()
-            .py_1()
+            .border_color(color.opacity(0.32))
+            .bg(color.opacity(alpha))
+            .px_3()
+            .py_2()
             .text_size(px(12.))
             .text_color(color)
             .child(text.into())
@@ -4828,7 +5047,7 @@ impl AppShell {
             .w_full()
             .min_w(px(0.))
             .whitespace_normal()
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .text_color(cx.theme().muted_foreground)
             .child(text.to_string())
     }
@@ -4849,7 +5068,7 @@ impl AppShell {
                     .w_full()
                     .min_w(px(0.))
                     .whitespace_normal()
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
                     .text_color(theme.muted_foreground)
                     .child(description.to_string()),
             );
@@ -4862,7 +5081,8 @@ impl AppShell {
             .flex()
             .items_start()
             .gap_3()
-            .child(div().w(px(208.)).flex_none().pt_1().text_sm().text_color(theme.foreground).child(label.to_string()))
+            .py_1()
+            .child(div().w(px(176.)).flex_none().pt(px(6.)).text_size(px(12.5)).text_color(theme.foreground.opacity(0.92)).child(label.to_string()))
             .child(right)
     }
 
@@ -4875,18 +5095,18 @@ impl AppShell {
         let text = field.get(&self.draft.options);
         let swatch = match model::parse_color(field, text) {
             Ok([r, g, b, a]) => div()
-                .w(px(18.))
-                .h(px(18.))
+                .w(px(22.))
+                .h(px(22.))
                 .flex_none()
-                .rounded(px(4.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(theme.border)
                 .bg(rgba(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | a as u32)),
             Err(_) => div()
-                .w(px(18.))
-                .h(px(18.))
+                .w(px(22.))
+                .h(px(22.))
                 .flex_none()
-                .rounded(px(4.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(theme.border),
         };
@@ -4915,6 +5135,20 @@ impl AppShell {
             })
     }
 
+    fn option_switch_wrap(&self, field: SwitchField, switch: Switch, cx: &App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let base = theme.primary;
+        let wrap = div().w(px(46.)).h(px(28.)).p(px(4.)).rounded(px(10.)).flex().items_center().justify_center().child(switch);
+        if self.option_pulse_field == Some(field) && self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+            wrap.with_animation(format!("opt-pulse-{field:?}-{}", self.option_revision), anim_normal(cx), move |el, delta| {
+                el.bg(base.opacity(0.32 * (1.0 - delta)))
+            })
+            .into_any_element()
+        } else {
+            wrap.into_any_element()
+        }
+    }
+
     fn choice_row<T: Copy + PartialEq + 'static>(
         &self,
         view: &Entity<Self>,
@@ -4923,16 +5157,14 @@ impl AppShell {
         label: impl Fn(T) -> &'static str + Copy + 'static,
         id_prefix: &'static str,
         on_pick: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
+        cx: &App,
     ) -> Div {
         let mut row = div().flex().flex_wrap().items_center().gap_1();
         for (index, option) in options.iter().enumerate() {
             let option = *option;
             let active = option == current;
             let view = view.clone();
-            let button = Button::new(format!("{id_prefix}-{index}"))
-                .small()
-                .label(label(option));
-            let button = if active { button.primary() } else { button.ghost() };
+            let button = soft_button(format!("{id_prefix}-{index}"), label(option), active, cx);
             row = row.child(button.on_click(move |_, _window, cx| {
                 view.update(cx, |this, cx| on_pick(this, option, cx));
             }));
@@ -4954,9 +5186,7 @@ impl AppShell {
         let active = self.scene_filter == filter;
         let view = view.clone();
         let click_filter = filter;
-        let button = Button::new(id).xsmall().label(format!("{label} ({count})"));
-        let button = if active { button.primary() } else { button.ghost() };
-        let _ = cx;
+        let button = soft_button(id, format!("{label}  {count}"), active, cx);
         button.on_click(move |_, window, cx| {
             let filter = click_filter.clone();
             view.update(cx, |this, cx| this.set_scene_filter(filter, window, cx));
@@ -4965,53 +5195,95 @@ impl AppShell {
 
     fn gestures_toolbar(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
+        let dark = theme.is_dark();
         let visible = self.visible();
         let total = self.draft.config.gestures.len();
         let has_selection = self.visible_selected().is_some();
+        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
 
         let view_add = view.clone();
         let view_copy = view.clone();
         let view_delete = view.clone();
+        let count_badge = div()
+            .h(px(26.))
+            .px_2()
+            .rounded(px(13.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(crate::theme::surface_alt(dark))
+            .flex()
+            .items_center()
+            .text_size(px(11.5))
+            .text_color(theme.muted_foreground)
+            .child(format!("{} / {} 条", visible.len(), total));
+        let count_badge: gpui::AnyElement = if anim && self.filter_revision > 0 {
+            count_badge
+                .with_animation(("filter-count", self.filter_revision), anim_fast(cx), |el, delta| {
+                    el.opacity(0.55 + 0.45 * delta).relative().top(px((1.0 - delta) * 2.0))
+                })
+                .into_any_element()
+        } else {
+            count_badge.into_any_element()
+        };
         let row = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(div().flex_1().child(Input::new(&self.search).cleanable(true)))
-            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(format!("命中 {} / {} 条", visible.len(), total)))
-            .child(Button::new("rule-add").small().label("新增").on_click(move |_, window, cx| {
+            .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.search).cleanable(true).w_full()))
+            .child(count_badge)
+            .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
+            .child(Button::new("rule-add").small().primary().label("＋ 新增").on_click(move |_, window, cx| {
                 view_add.update(cx, |this, cx| this.start_new_rule_recording(window, cx));
             }))
             .child(
-                Button::new("rule-copy")
-                    .small()
-                    .label("复制")
+                soft_button("rule-copy", "复制", false, cx)
                     .disabled(!has_selection)
                     .on_click(move |_, window, cx| {
                         view_copy.update(cx, |this, cx| this.copy_rule(window, cx));
                     }),
             )
             .child(
-                Button::new("rule-delete")
-                    .small()
-                    .label("删除")
+                soft_button("rule-delete", "删除", false, cx)
                     .disabled(!has_selection)
                     .on_click(move |_, window, cx| {
                         view_delete.update(cx, |this, cx| this.delete_rule(window, cx));
                     }),
-            );
+            )
+            .child(div().w(px(1.)).h(px(20.)).bg(theme.border));
 
-        // 场景筛选保持单行横向滚动，不再换成三行挤占列表高度
-        let mut chips = div()
-            .id("scene-chips-scroll")
+        let mut sort_group = div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
-            .w_full()
-            .h(px(28.))
+            .h(px(32.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(crate::theme::inset(dark))
+            .child(div().px_2().text_size(px(11.)).text_color(theme.muted_foreground).child("排序"));
+        for (index, mode) in SortMode::ALL.iter().enumerate() {
+            let mode = *mode;
+            let active = self.sort_mode == mode;
+            let view_sort = view.clone();
+            let label = if active && self.sort_desc { format!("{} ↓", mode.label()) } else { mode.label().to_string() };
+            let button = soft_button(format!("sort-{index}"), label, active, cx);
+            sort_group = sort_group.child(button.on_click(move |_, _window, cx| {
+                view_sort.update(cx, |this, cx| this.set_sort(mode, cx));
+            }));
+        }
+
+        let mut chips = div()
+            .id("scene-chips-scroll")
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .items_center()
+            .gap_1()
+            .h(px(32.))
             .overflow_x_scroll()
-            .whitespace_nowrap()
-            .child(div().flex_none().text_size(px(12.)).text_color(theme.muted_foreground).child("场景"));
+            .whitespace_nowrap();
         let global_count = self.draft.config.gestures.iter().filter(|rule| rule.scene.is_none()).count();
         chips = chips
             .child(div().flex_none().child(self.scene_chip(view, "scene-all".into(), "全部", total, SceneFilter::All, cx)))
@@ -5026,7 +5298,7 @@ impl AppShell {
         for (index, scene) in self.draft.config.scenes.iter().enumerate() {
             let count = self.draft.config.gestures.iter().filter(|rule| rule.scene.as_deref() == Some(scene.id.as_str())).count();
             let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
-            let label = if scene.enabled { name } else { format!("{name}（已停用）") };
+            let label = if scene.enabled { name } else { format!("{name}停用") };
             chips = chips.child(div().flex_none().child(self.scene_chip(
                 view,
                 format!("scene-{index}"),
@@ -5037,53 +5309,44 @@ impl AppShell {
             )));
         }
 
-        let mut sort_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("排序"));
-        for (index, mode) in SortMode::ALL.iter().enumerate() {
-            let mode = *mode;
-            let active = self.sort_mode == mode;
-            let view_sort = view.clone();
-            let label = if active && self.sort_desc { format!("{} ↓", mode.label()) } else { mode.label().to_string() };
-            let button = Button::new(format!("sort-{index}")).xsmall().label(label);
-            let button = if active { button.primary() } else { button.ghost() };
-            sort_row = sort_row.child(button.on_click(move |_, _window, cx| {
-                view_sort.update(cx, |this, cx| this.set_sort(mode, cx));
-            }));
-        }
         let view_scene = view.clone();
-        let scene_button = Button::new("scene-manager-toggle")
-            .xsmall()
-            .label(if self.scene_manager_open { "关闭场景管理" } else { "管理场景" });
-        let scene_button = if self.scene_manager_open { scene_button.primary() } else { scene_button.ghost() };
-        sort_row = sort_row.child(div().w(px(8.))).child(scene_button.on_click(move |_, window, cx| {
+        let scene_button = soft_button(
+            "scene-manager-toggle",
+            if self.scene_manager_open { "关闭场景" } else { "场景管理" },
+            self.scene_manager_open,
+            cx,
+        )
+        .on_click(move |_, window, cx| {
             view_scene.update(cx, |this, cx| this.toggle_scene_manager(window, cx));
-        }));
+        });
         let view_restore = view.clone();
-        sort_row = sort_row.child(Button::new("restore-default").xsmall().ghost().label("恢复默认").on_click(
-            move |_, _window, cx| {
-                view_restore.update(cx, |this, cx| {
-                    this.confirm_restore = true;
-                    this.set_status("确认恢复默认手势？确认后只写草稿，仍可放弃修改", StatusKind::Warn);
-                    cx.notify();
-                });
-            },
-        ));
+        let restore_button = soft_button("restore-default", "恢复默认", false, cx).on_click(move |_, _window, cx| {
+            view_restore.update(cx, |this, cx| {
+                this.confirm_restore = true;
+                this.set_status("确认恢复默认手势？确认后只写草稿，仍可放弃修改", StatusKind::Warn);
+                cx.notify();
+            });
+        });
 
         div()
             .px_5()
-            .py_2()
+            .pt_2()
+            .pb_3()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
+            .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
-            .child(row)
-            .child(sort_row)
-            .child(chips)
+            .child(row.child(scene_button).child(restore_button))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(sort_group)
+                    .child(chips),
+            )
     }
 
     fn gestures_list(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -5096,110 +5359,232 @@ impl AppShell {
             }
         }
         let name_counts = std::rc::Rc::new(name_counts);
-        let two_line = self.is_medium();
+        let medium = self.is_medium();
         let narrow = self.is_narrow();
-        // uniform_list 按第一个元素的测量高度排布全部项；组头和规则行必须同高
-        let row_height = if two_line { 52. } else { 36. };
-        let list = uniform_list(
-            "gestures-list",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let theme = cx.theme();
-                let view = cx.entity();
-                let items = items.clone();
-                let name_counts = name_counts.clone();
-                range
-                    .filter_map(|position| {
-                        let row = items.get(position)?.clone();
-                        match row {
-                            GestureRow::Group { key, label, count, enabled, expanded } => {
-                                let view_group = view.clone();
-                                let arrow = if expanded { "▾" } else { "▸" };
-                                let status = if expanded { "已展开" } else { "已折叠" };
-                                let toggle_key = key.clone();
-                                let label_for_aria = label.clone();
-                                Some(
-                                    div()
-                                        .id(format!("gesture-group-{key}"))
-                                        .role(Role::Button)
-                                        .aria_label(format!("{label_for_aria}，{count} 条，{status}"))
+        let row_height = if medium { 52. } else { 56. };
+        let gesture_w = if narrow { 112. } else if medium { 124. } else { 146. };
+        let scope_w = if narrow { 104. } else if medium { 116. } else { 148. };
+        let actions_w = if medium { 0. } else { 66. };
+        let empty = count == 0;
+        let filter_active = !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All;
+        let view_empty = cx.entity();
+        let inner = if empty {
+            let theme = cx.theme();
+            let mut box_el = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_6()
+                .child(
+                    div()
+                        .size(px(42.))
+                        .rounded_full()
+                        .bg(crate::theme::surface_alt(theme.is_dark()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(ICON_SEARCH, 20., theme.muted_foreground)),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(no_selection_text(self.draft.config.gestures.len(), self.visible().len(), filter_active)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child("换一个名称、起手键、场景或动作关键词再试。"),
+                );
+            if filter_active {
+                box_el = box_el.child(
+                    Button::new("clear-gesture-filters")
+                        .small()
+                        .custom(soft_variant(true, cx))
+                        .label("清除搜索与筛选")
+                        .on_click(move |_, window, cx| {
+                            view_empty.update(cx, |this, cx| this.clear_gesture_filters(window, cx));
+                        }),
+                );
+            }
+            if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+                box_el
+                    .with_animation(("gesture-empty", self.filter_revision), anim_normal(cx), |el, delta| {
+                        el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 6.0))
+                    })
+                    .into_any_element()
+            } else {
+                box_el.into_any_element()
+            }
+        } else {
+            let list = uniform_list(
+                "gestures-list",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let theme = cx.theme();
+                    let dark = theme.is_dark();
+                    let view = cx.entity();
+                    let items = items.clone();
+                    let name_counts = name_counts.clone();
+                    let anim = this.animations_enabled && !this.self_test && !theme.motion.duration_fast.is_zero();
+                    range
+                        .filter_map(|position| {
+                            let row = items.get(position)?.clone();
+                            match row {
+                                GestureRow::Group { key, label, count, enabled, expanded } => {
+                                    let view_group = view.clone();
+                                    let status = if expanded { "已展开" } else { "已折叠" };
+                                    let toggle_key = key.clone();
+                                    let label_for_aria = label.clone();
+                                    let accent = if key == "g:" { theme.primary } else { scene_color(&key, cx) };
+                                    let chevron = icon(
+                                        ICON_CHEVRON,
+                                        14.,
+                                        if enabled { theme.muted_foreground } else { theme.muted_foreground.opacity(0.6) },
+                                    );
+                                    let chevron: gpui::AnyElement = if anim {
+                                        let open = expanded;
+                                        let start = if open { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+                                        let end = if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
+                                        chevron
+                                            .with_animation(format!("group-chevron-{key}-{expanded}"), anim_fast(cx), move |el, delta| {
+                                                el.with_transformation(Transformation::rotate(radians(start + (end - start) * delta)))
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        chevron
+                                            .with_transformation(Transformation::rotate(radians(if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 })))
+                                            .into_any_element()
+                                    };
+                                    let hover_bg = crate::theme::hover(dark);
+                                    Some(
+                                        div()
+                                            .id(format!("gesture-group-{key}"))
+                                            .role(Role::Button)
+                                            .aria_label(format!("{label_for_aria}，{count} 条，{status}"))
+                                            .h(px(row_height))
+                                            .w_full()
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .child(
+                                                div()
+                                                    .id(format!("gesture-group-inner-{key}"))
+                                                    .size_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .px_3()
+                                                    .rounded(px(8.))
+                                                    .cursor_pointer()
+                                                    .bg(crate::theme::surface_alt(dark))
+                                                    .border_1()
+                                                    .border_color(theme.border.opacity(0.8))
+                                                    .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
+                                                    .hover(move |style| style.bg(hover_bg))
+                                                    .on_click(move |_, _window, cx| {
+                                                        view_group.update(cx, |this, cx| this.toggle_group(toggle_key.clone(), cx));
+                                                    })
+                                                    .child(chevron)
+                                                    .child(div().w(px(8.)).h(px(8.)).rounded(px(2.)).bg(if enabled { accent } else { theme.muted_foreground }))
+                                                    .child(div().min_w(px(0.)).truncate().text_size(px(12.5)).font_semibold().child(label))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .h(px(20.))
+                                                            .px(px(2.))
+                                                            .rounded(px(10.))
+                                                            .bg(crate::theme::inset(dark))
+                                                            .flex()
+                                                            .items_center()
+                                                            .text_size(px(11.))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!("{count}")),
+                                                    )
+                                                    .child(if enabled {
+                                                        div().into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .flex_none()
+                                                            .h(px(20.))
+                                                            .px_2()
+                                                            .rounded(px(10.))
+                                                            .bg(theme.warning.opacity(0.14))
+                                                            .flex()
+                                                            .items_center()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.warning)
+                                                            .child("已停用")
+                                                            .into_any_element()
+                                                    }),
+                                            ).into_any_element(),
+                                    )
+                                }
+                                GestureRow::Rule(raw) => {
+                                    let rule = this.draft.config.gestures.get(raw)?;
+                                    let active = this.effective_selected() == Some(raw);
+                                    let dirty = this.dirty_rules.contains(&raw);
+                                    let problem = this.draft.problems.rule(raw).is_some() || this.draft.has_pending_action(raw);
+                                    let editing = this.inline_rename == Some(raw);
+                                    let hovered = this.hovered_row == Some(raw);
+                                    let view_row = view.clone();
+                                    let view_name = view.clone();
+                                    let view_switch = view.clone();
+                                    let view_hover = view.clone();
+                                    let view_copy_row = view.clone();
+                                    let view_delete_row = view.clone();
+                                    let rename_input = this.rename_input.clone();
+                                    let rule_name = rule.name.clone().unwrap_or_default();
+                                    let display_name = if rule_name.trim().is_empty() { "未命名".to_string() } else { rule_name.clone() };
+                                    let glyph = direction_glyphs(&rule.stroke);
+                                    let sign = signature(rule);
+                                    let scope = compact_scope(rule, &this.draft.config);
+                                    let action = model::action_text(&rule.action);
+                                    let enabled = rule.enabled;
+                                    let trigger_ink = trigger_color(rule.trigger, cx);
+                                    let kind = action_kind_of(&rule.action);
+                                    let kind_ink = action_color(kind, cx);
+                                    let duplicate_count = rule
+                                        .name
+                                        .as_ref()
+                                        .filter(|name| !name.trim().is_empty())
+                                        .and_then(|name| name_counts.get(name).copied())
+                                        .unwrap_or(0);
+                                    let group = group_key(rule.scene.as_deref());
+                                    let group_ver = this.group_versions.get(&group).copied();
+                                    let (scene_label, scene_ink, scene_disabled) = match &rule.scene {
+                                        Some(id) => match this.draft.config.scenes.iter().find(|scene| &scene.id == id) {
+                                            Some(scene) => (
+                                                if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() },
+                                                scene_color(&scene.id, cx),
+                                                !scene.enabled,
+                                            ),
+                                            None => (format!("{id}（不存在）"), theme.muted_foreground, true),
+                                        },
+                                        None => ("全局".to_string(), theme.muted_foreground, false),
+                                    };
+                                    let aria = format!("{display_name}；{sign}；{scope}；{action}");
+                                    let hover_bg = crate::theme::hover(dark);
+                                    let mut row_el = div()
+                                        .id(format!("gesture-row-{raw}"))
+                                        .role(Role::ListItem)
+                                        .aria_label(aria)
+                                        .relative()
                                         .h(px(row_height))
                                         .w_full()
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .px_3()
-                                        .text_size(px(12.))
-                                        .font_semibold()
-                                        .cursor_pointer()
-                                        .bg(theme.muted)
-                                        .border_b_1()
-                                        .border_color(theme.border)
-                                        .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
-                                        .on_click(move |_, _window, cx| {
-                                            view_group.update(cx, |this, cx| this.toggle_group(toggle_key.clone(), cx));
-                                        })
-                                        .child(div().w(px(12.)).child(arrow))
-                                        .child(div().truncate().child(label))
-                                        .child(div().flex_none().text_color(theme.muted_foreground).child(format!("{count} 条")))
-                                        .child(if enabled {
-                                            div()
-                                        } else {
-                                            div()
-                                                .flex_none()
-                                                .px_1()
-                                                .rounded(px(4.))
-                                                .bg(theme.warning.opacity(0.16))
-                                                .text_color(theme.warning)
-                                                .child("已停用")
-                                        }),
-                                )
-                            }
-                            GestureRow::Rule(raw) => {
-                                let rule = this.draft.config.gestures.get(raw)?;
-                                let active = this.effective_selected() == Some(raw);
-                                let dirty = this.dirty_rules.contains(&raw);
-                                let problem = this.draft.problems.rule(raw).is_some() || this.draft.has_pending_action(raw);
-                                let editing = this.inline_rename == Some(raw);
-                                let hovered = this.hovered_row == Some(raw);
-                                let view_row = view.clone();
-                                let view_name = view.clone();
-                                let view_switch = view.clone();
-                                let view_hover = view.clone();
-                                let view_copy_row = view.clone();
-                                let view_delete_row = view.clone();
-                                let rename_input = this.rename_input.clone();
-                                let rule_name = rule.name.clone().unwrap_or_default();
-                                let display_name = if rule_name.trim().is_empty() { "未命名".to_string() } else { rule_name.clone() };
-                                let glyph = model::stroke_text(&rule.stroke);
-                                let sign = signature(rule);
-                                let scope = compact_scope(rule, &this.draft.config);
-                                let action = model::action_text(&rule.action);
-                                let enabled = rule.enabled;
-                                let duplicate_count = rule
-                                    .name
-                                    .as_ref()
-                                    .filter(|name| !name.trim().is_empty())
-                                    .and_then(|name| name_counts.get(name).copied())
-                                    .unwrap_or(0);
-                                let aria = format!("{display_name}；{sign}；{scope}；{action}");
-                                Some(
-                                    div()
-                                        .id(format!("gesture-row-{raw}"))
-                                        .role(Role::ListItem)
-                                        .aria_label(aria)
-                                        .h(px(row_height))
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_2()
-                                        .text_sm()
+                                        .px(px(12.))
+                                        .pr(px(10.))
                                         .cursor_pointer()
                                         .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
                                         .border_b_1()
-                                        .border_color(theme.border)
-                                        .bg(if active { theme.list_active } else { gpui::transparent_black() })
+                                        .border_color(theme.border.opacity(0.55))
                                         .on_hover(move |inside, _window, cx| {
                                             let inside = *inside;
                                             view_hover.update(cx, |this, cx| {
@@ -5224,158 +5609,364 @@ impl AppShell {
                                                     }
                                                 });
                                             }
-                                        })
+                                        });
+                                    if active {
+                                        let bg = div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full()
+                                            .bg(theme.list_active);
+                                        if anim {
+                                            row_el = row_el.child(
+                                                bg.with_animation(("row-selected", raw), anim_fast(cx), |el, delta| el.opacity(delta))
+                                                    .into_any_element(),
+                                            );
+                                        } else {
+                                            row_el = row_el.child(bg);
+                                        }
+                                        let rail = div()
+                                            .absolute()
+                                            .left(px(1.))
+                                            .top(px(12.))
+                                            .w(px(3.))
+                                            .rounded_full()
+                                            .bg(theme.primary);
+                                        if anim {
+                                            row_el = row_el.child(
+                                                rail.with_animation(("row-rail", raw), anim_fast(cx), move |el, delta| {
+                                                    el.opacity(delta).h(px((row_height - 24.) * (0.5 + 0.5 * delta)))
+                                                })
+                                                .into_any_element(),
+                                            );
+                                        } else {
+                                            row_el = row_el.child(rail.h(px(row_height - 24.)));
+                                        }
+                                    } else if hovered {
+                                        let bg = div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full()
+                                            .bg(crate::theme::hover(dark).opacity(0.9));
+                                        if anim {
+                                            row_el = row_el.child(
+                                                bg.with_animation(("row-hover", raw), anim_fast(cx), |el, delta| el.opacity(delta))
+                                                    .into_any_element(),
+                                            );
+                                        } else {
+                                            row_el = row_el.child(bg);
+                                        }
+                                    }
+                                    let mut content_row = div()
+                                        .w(px(gesture_w))
+                                        .flex_none()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
                                         .child(
-                                            div()
-                                                .w(px(2.))
-                                                .h(px(16.))
-                                                .rounded(px(1.))
-                                                .bg(if dirty { theme.primary } else { gpui::transparent_black() }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(14.))
-                                                .text_size(px(12.))
-                                                .text_color(if problem { theme.danger } else { gpui::transparent_black() })
-                                                .child(if problem { "!" } else { "" }),
-                                        )
-                                        .child(div().w(if two_line { px(40.) } else { px(48.) }).text_size(px(12.)).text_color(theme.muted_foreground).truncate().child(glyph))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(80.))
-                                                .flex()
-                                                .when(two_line, |this| this.flex_col().justify_center().gap_0())
-                                                .when(!two_line, |this| this.flex_row().items_center().gap_1())
-                                                .truncate()
-                                                .child(
-                                                    div()
-                                                        .when(two_line, |this| this.w_full())
-                                                        .min_w(px(0.))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .truncate()
-                                                        .child(if editing {
-                                                            div()
-                                                                .w(px(150.))
-                                                                .flex_none()
-                                                                .child(Input::new(&rename_input).small().w_full())
-                                                                .into_any_element()
-                                                        } else {
-                                                            div().text_sm().truncate().child(display_name).into_any_element()
-                                                        })
-                                                        .child(if duplicate_count > 1 && !editing {
-                                                            div()
-                                                                .flex_none()
-                                                                .px_1()
-                                                                .rounded(px(4.))
-                                                                .bg(theme.primary.opacity(0.18))
-                                                                .text_size(px(11.5))
-                                                                .text_color(theme.primary)
-                                                                .child(format!("×{duplicate_count}"))
-                                                                .into_any_element()
-                                                        } else {
-                                                            div().into_any_element()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .when(two_line, |this| this.w_full())
-                                                        .min_w(px(0.))
-                                                        .text_size(px(12.))
-                                                        .text_color(theme.muted_foreground)
-                                                        .truncate()
-                                                        .child(if two_line {
-                                                            if narrow {
-                                                                format!("{sign} · {scope}")
-                                                            } else {
-                                                                format!("{sign} · {scope} · {action}")
-                                                            }
-                                                        } else {
-                                                            sign.clone()
-                                                        }),
-                                                ),
-                                        )
-                                        .child(if two_line {
-                                                            div().into_any_element()
-                                                        } else {
-                                                            div()
-                                                                .w(px(84.))
-                                                                .text_size(px(12.))
-                                                                .text_color(theme.muted_foreground)
-                                                                .truncate()
-                                                                .child(scope.clone())
-                                                                .into_any_element()
-                                                        })
-                                        .child(if two_line {
-                                                            div().into_any_element()
-                                                        } else {
-                                                            div()
-                                                                .w(px(110.))
-                                                                .text_size(px(12.))
-                                                                .text_color(theme.muted_foreground)
-                                                                .truncate()
-                                                                .child(action.clone())
-                                                                .into_any_element()
-                                                        })
-                                        .child(if !two_line && (active || hovered) {
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .gap_1()
-                                                .flex_none()
                                                 .child(
-                                                    Button::new(format!("row-copy-{raw}"))
-                                                        .xsmall()
-                                                        .ghost()
-                                                        .label("复制")
-                                                        .on_click(move |_, window, cx| {
-                                                            cx.stop_propagation();
-                                                            view_copy_row.update(cx, |this, cx| {
-                                                                this.commit_inline_rename(window, cx);
-                                                                this.draft.select(Some(raw));
-                                                                this.copy_rule(window, cx);
-                                                            });
-                                                        }),
+                                                    div()
+                                                        .flex_none()
+                                                        .h(px(20.))
+                                                        .px(px(7.))
+                                                        .rounded(px(5.))
+                                                        .bg(trigger_ink.opacity(if dark { 0.18 } else { 0.12 }))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(trigger_ink))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .font_semibold()
+                                                                .text_color(trigger_ink)
+                                                                .child(model::trigger_text(rule.trigger)),
+                                                        ),
                                                 )
                                                 .child(
-                                                    Button::new(format!("row-delete-{raw}"))
-                                                        .xsmall()
-                                                        .ghost()
-                                                        .label("删除")
-                                                        .on_click(move |_, window, cx| {
-                                                            cx.stop_propagation();
-                                                            view_delete_row.update(cx, |this, cx| {
-                                                                this.inline_rename = None;
-                                                                this.draft.select(Some(raw));
-                                                                this.delete_rule(window, cx);
-                                                            });
-                                                        }),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div().into_any_element()
-                                        })
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .text_size(px(17.))
+                                                        .font_semibold()
+                                                        .text_color(if enabled && !rule.stroke.is_empty() {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .child(glyph),
+                                                ),
+                                        )
+                                        .when(!rule.modifiers.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(modifier_line(rule, cx)),
+                                            )
+                                        });
+                                    if !enabled {
+                                        content_row = content_row.opacity(0.62);
+                                    }
+                                    let main_col = div()
+                                        .flex_1()
+                                        .min_w(px(96.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .when(!enabled, |this| this.opacity(0.62))
                                         .child(
-                                            Switch::new(format!("rule-switch-{raw}"))
-                                                .small()
-                                                .checked(enabled)
-                                                .on_change(move |checked, _window, cx| {
-                                                    let checked = *checked;
-                                                    view_switch.update(cx, |this, cx| this.toggle_rule(raw, checked, cx));
+                                            div()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(if editing {
+                                                    div()
+                                                        .w(px(150.))
+                                                        .flex_none()
+                                                        .child(Input::new(&rename_input).small().w_full())
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .text_size(px(13.5))
+                                                        .font_semibold()
+                                                        .child(display_name)
+                                                        .into_any_element()
+                                                })
+                                                .child(if duplicate_count > 1 && !editing {
+                                                    div()
+                                                        .flex_none()
+                                                        .h(px(18.))
+                                                        .px(px(5.))
+                                                        .rounded(px(4.))
+                                                        .bg(theme.primary.opacity(if dark { 0.18 } else { 0.10 }))
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.primary)
+                                                        .child(format!("×{duplicate_count}"))
+                                                        .into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                })
+                                                .when(dirty && !editing, |this| {
+                                                    this.child(div().size(px(6.)).rounded_full().bg(theme.warning))
+                                                })
+                                                .when(problem, |this| {
+                                                    this.child(icon(ICON_WARNING, 14., theme.danger))
                                                 }),
-                                        ),
-                                )
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .h(px(18.))
+                                                        .px(px(6.))
+                                                        .rounded(px(4.))
+                                                        .bg(kind_ink.opacity(if dark { 0.16 } else { 0.10 }))
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(10.5))
+                                                        .font_semibold()
+                                                        .text_color(kind_ink)
+                                                        .child(action_label_short(kind)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(action),
+                                                ),
+                                        );
+                                    let scope_chip = div()
+                                        .w(px(scope_w))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .max_w(px(scope_w))
+                                                .h(px(22.))
+                                                .px(px(8.))
+                                                .rounded(px(11.))
+                                                .when(rule.scene.is_some(), |this| {
+                                                    this.bg(scene_ink.opacity(if dark { 0.14 } else { 0.10 }))
+                                                        .border_1()
+                                                        .border_color(scene_ink.opacity(0.28))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(if scene_disabled { theme.muted_foreground } else { scene_ink }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .text_color(if scene_disabled {
+                                                            theme.muted_foreground
+                                                        } else if rule.scene.is_some() {
+                                                            scene_ink
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .child(if scene_disabled { format!("{scene_label} 停用") } else { scene_label }),
+                                                ),
+                                        );
+                                    let actions = if actions_w > 0. && (active || hovered) {
+                                        let export_icon = icon(ICON_COPY, 14., theme.muted_foreground);
+                                        div()
+                                            .w(px(actions_w))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id(format!("row-copy-{raw}"))
+                                                    .role(Role::Button)
+                                                    .aria_label("复制这条规则")
+                                                    .size(px(26.))
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |style| style.bg(hover_bg))
+                                                    .child(export_icon)
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        view_copy_row.update(cx, |this, cx| {
+                                                            this.commit_inline_rename(window, cx);
+                                                            this.draft.select(Some(raw));
+                                                            this.copy_rule(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(format!("row-delete-{raw}"))
+                                                    .role(Role::Button)
+                                                    .aria_label("删除这条规则")
+                                                    .size(px(26.))
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |style| style.bg(theme.danger.opacity(0.14)))
+                                                    .child(icon(ICON_TRASH, 14., theme.muted_foreground))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        view_delete_row.update(cx, |this, cx| {
+                                                            this.inline_rename = None;
+                                                            this.draft.select(Some(raw));
+                                                            this.delete_rule(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                    } else {
+                                        div().w(px(actions_w)).flex_none()
+                                    };
+                                    row_el = row_el
+                                        .child(content_row.relative())
+                                        .child(main_col.relative())
+                                        .child(scope_chip.relative())
+                                        .child(actions.relative())
+                                        .child(
+                                            div()
+                                                .w(px(34.))
+                                                .flex_none()
+                                                .flex()
+                                                .justify_center()
+                                                .child(
+                                                    Switch::new(format!("rule-switch-{raw}"))
+                                                        .small()
+                                                        .checked(enabled)
+                                                        .on_change(move |checked, _window, cx| {
+                                                            let checked = *checked;
+                                                            view_switch.update(cx, |this, cx| this.toggle_rule(raw, checked, cx));
+                                                        }),
+                                                ),
+                                        );
+                                    if let Some(version) = group_ver {
+                                        if anim {
+                                            Some(
+                                                row_el
+                                                    .with_animation(format!("group-row-enter-{raw}-{version}"), anim_normal(cx), |el, delta| {
+                                                        el.opacity(0.2 + 0.8 * delta).relative().left(px((1.0 - delta) * 8.0))
+                                                    })
+                                                    .into_any_element(),
+                                            )
+                                        } else {
+                                            Some(row_el.into_any_element())
+                                        }
+                                    } else {
+                                        Some(row_el.into_any_element())
+                                    }
+                                }
                             }
-                        }
-                    })
-                    .collect()
-            }),
-        )
-        .h_full()
-        .track_scroll(&self.list_scroll);
-        div().flex_1().h_full().child(list)
+                        })
+                        .collect()
+                }),
+            )
+            .h_full()
+            .track_scroll(&self.list_scroll);
+            div().flex_1().h_full().min_w(px(0.)).child(list).into_any_element()
+        };
+
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(32.))
+            .px(px(12.))
+            .pr(px(10.))
+            .bg(crate::theme::inset(dark))
+            .border_b_1()
+            .border_color(theme.border)
+            .text_size(px(11.))
+            .text_color(theme.muted_foreground)
+            .child(div().w(px(gesture_w)).flex_none().child("触发 / 方向"))
+            .child(div().flex_1().min_w(px(96.)).child("名称 / 动作"))
+            .child(div().w(px(scope_w)).flex_none().child("作用范围"))
+            .when(actions_w > 0., |this| this.child(div().w(px(actions_w)).flex_none()))
+            .child(div().w(px(34.)).flex_none().flex().justify_center().child("启用"));
+        div()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .bg(theme.muted)
+            .child(header)
+            .child(div().flex_1().min_h(px(0.)).min_w(px(0.)).child(inner))
     }
 
     fn gestures_detail(&self, view: &Entity<Self>, cx: &App) -> Div {
@@ -5383,6 +5974,7 @@ impl AppShell {
             return self.scene_manager_panel(view, cx);
         }
         let theme = cx.theme();
+        let dark = theme.is_dark();
         let outer = div()
             .w(if self.is_narrow() { px(0.) } else { px(self.detail_width()) })
             .when(self.is_narrow(), |this| this.w_full())
@@ -5390,46 +5982,295 @@ impl AppShell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
+            .bg(theme.muted)
             .when(!self.is_narrow(), |this| this.border_l_1().border_color(theme.border));
         let Some(raw) = self.active_selected() else {
             let visible = self.visible();
             let filter_active = !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All;
             let prompt = no_selection_text(self.draft.config.gestures.len(), visible.len(), filter_active);
-            return outer.child(div().p_4().text_sm().text_color(theme.muted_foreground).child(prompt));
+            return outer.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_6()
+                    .child(
+                        div()
+                            .size(px(46.))
+                            .rounded_full()
+                            .bg(crate::theme::inset(dark))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(ICON_GESTURES, 22., theme.muted_foreground)),
+                    )
+                    .child(div().text_size(px(14.)).font_semibold().text_color(theme.foreground).child("选择一条手势开始编辑"))
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(prompt)),
+            );
         };
         let Some(rule) = self.draft.config.gestures.get(raw).cloned() else { return outer };
         let editor = self.draft.editor.clone();
-        let scope = model::scope_text(&rule, &self.draft.config);
         let action = model::action_text(&rule.action);
-        let stroke = model::stroke_text(&rule.stroke);
+        let action_for_copy = action.clone();
         let hidden = !self.visible().contains(&raw);
+        let trigger_ink = trigger_color(rule.trigger, cx);
+        let (scene_label, scene_ink, scene_disabled) = match &rule.scene {
+            Some(id) => match self.draft.config.scenes.iter().find(|scene| &scene.id == id) {
+                Some(scene) => (
+                    if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() },
+                    scene_color(&scene.id, cx),
+                    !scene.enabled,
+                ),
+                None => (format!("{id}（不存在）"), theme.muted_foreground, true),
+            },
+            None => ("全局".to_string(), theme.muted_foreground, false),
+        };
+        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
 
-        let mut content = div().p_4().flex().flex_col().gap_3().w_full().min_w(px(0.));
-        let detail_anim_duration = cx.theme().motion.duration_fast;
+        let mut header = div()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border);
         if self.is_narrow() {
             let view_back = view.clone();
-            content = content.child(div().flex().items_center().child(
-                Button::new("detail-back").small().ghost().label("← 手势列表").on_click(move |_, window, cx| {
-                    view_back.update(cx, |this, cx| {
-                        this.narrow_detail = false;
-                        let focus = this.focus_handle.clone();
-                        window.focus(&focus, cx);
-                        cx.notify();
-                    });
-                }),
-            ));
+            header = header.child(
+                div().flex().items_center().child(
+                    Button::new("detail-back")
+                        .small()
+                        .custom(soft_variant(false, cx))
+                        .label("← 手势列表")
+                        .on_click(move |_, window, cx| {
+                            view_back.update(cx, |this, cx| {
+                                this.narrow_detail = false;
+                                let focus = this.focus_handle.clone();
+                                window.focus(&focus, cx);
+                                cx.notify();
+                            });
+                        }),
+                ),
+            );
         }
-        content = content
-            .child(div().flex().items_center().justify_between().child(
-                div().text_size(px(12.)).text_color(theme.muted_foreground).child(format!("第 {} 条 · {}", raw + 1, scope)),
-            ))
-            .child(div().text_base().font_semibold().child(if rule.name.as_deref().unwrap_or("").trim().is_empty() {
-                "未命名".to_string()
-            } else {
-                rule.name.clone().unwrap_or_default()
-            }))
-            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(signature(&rule)));
+        let view_toggle = view.clone();
+        let view_record = view.clone();
+        let view_copy = view.clone();
+        header = header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h(px(22.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .bg(crate::theme::inset(dark))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("第 {} 条", raw + 1)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(22.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .bg(if rule.scene.is_some() {
+                                        scene_ink.opacity(if dark { 0.14 } else { 0.10 })
+                                    } else {
+                                        crate::theme::inset(dark)
+                                    })
+                                    .border_1()
+                                    .border_color(if rule.scene.is_some() {
+                                        scene_ink.opacity(0.3)
+                                    } else {
+                                        theme.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().size(px(5.)).rounded_full().bg(if scene_disabled { theme.muted_foreground } else { scene_ink }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(if scene_disabled {
+                                                theme.muted_foreground
+                                            } else if rule.scene.is_some() {
+                                                scene_ink
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(scene_label.clone()),
+                                    ),
+                            )
+                            .when(self.dirty_rules.contains(&raw), |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.warning)
+                                        .child(div().size(px(5.)).rounded_full().bg(theme.warning))
+                                        .child("未保存"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("启用"))
+                            .child(
+                                Switch::new("detail-enabled").checked(rule.enabled).on_change(move |checked, _window, cx| {
+                                    let checked = *checked;
+                                    view_toggle.update(cx, |this, cx| this.toggle_selected(checked, cx));
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("手势名"))
+                    .child(Input::new(&self.name).cleanable(true).w_full()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(crate::theme::inset(dark))
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .px_2()
+                            .rounded(px(8.))
+                            .bg(trigger_ink.opacity(if dark { 0.18 } else { 0.12 }))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().size(px(7.)).rounded_full().bg(trigger_ink))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(trigger_ink)
+                                    .child(model::trigger_text(rule.trigger)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(20.))
+                                    .font_semibold()
+                                    .text_color(if rule.stroke.is_empty() { theme.muted_foreground } else { theme.foreground })
+                                    .child(if rule.stroke.is_empty() { "仅修饰键".to_string() } else { direction_glyphs(&rule.stroke) }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(modifier_line(&rule, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("detail-rerecord")
+                            .small()
+                            .custom(soft_variant(false, cx))
+                            .label("重录这条")
+                            .disabled(self.record_locked())
+                            .on_click(move |_, window, cx| {
+                                view_record.update(cx, |this, cx| this.start_record_session(raw, false, window, cx));
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(crate::theme::surface_alt(dark))
+                    .child(
+                        div()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(action_color(action_kind_of(&rule.action), cx).opacity(if dark { 0.16 } else { 0.10 }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .text_color(action_color(action_kind_of(&rule.action), cx))
+                            .child(action_label_short(action_kind_of(&rule.action))),
+                    )
+                    .child(
+                        div()
+                            .id("detail-action-full")
+                            .role(Role::Label)
+                            .aria_label(format!("动作全文：{action}"))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_normal()
+                            .text_size(px(12.))
+                            .text_color(theme.foreground.opacity(0.88))
+                            .child(action.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("detail-copy-action")
+                            .role(Role::Button)
+                            .aria_label("复制动作文本")
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(crate::theme::hover(theme.is_dark())))
+                            .child(icon(ICON_COPY, 14., theme.muted_foreground))
+                            .on_click(move |_, _window, cx| {
+                                let text = action_for_copy.clone();
+                                view_copy.update(cx, |this, cx| this.copy_to_clipboard(text, "动作文本", cx));
+                            }),
+                    ),
+            );
+
+        let mut content = div().px_5().py_4().flex().flex_col().gap_4().w_full().min_w(px(0.));
         if hidden {
             content = content.child(self.notice_box(
                 "当前搜索/场景下这条已不在列表里，仍可继续编辑；换筛选会清掉选中。",
@@ -5441,115 +6282,90 @@ impl AppShell {
             content = content.child(self.notice_box(problem.to_string(), theme.danger, cx));
         }
 
-        // 名称与启用
-        let view_toggle = view.clone();
-        content = content
-            .child(div().text_sm().child("手势名"))
-            .child(Input::new(&self.name).cleanable(true).w_full())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_sm().child("启用"))
-                    .child(Switch::new("detail-enabled").checked(rule.enabled).on_change(move |checked, _window, cx| {
-                        let checked = *checked;
-                        view_toggle.update(cx, |this, cx| this.toggle_selected(checked, cx));
-                    })),
-            );
-        let view_record = view.clone();
+        // 触发方式
         content = content.child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
                 .gap_2()
-                .child(
+                .child(self.section_heading("触发方式", cx))
+                .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("起手键"))
+                .child(self.choice_row(
+                    view,
+                    &model::ALL_TRIGGERS,
+                    rule.trigger,
+                    model::trigger_text,
+                    "detail-trigger",
+                    |this, trigger, cx| this.select_trigger(trigger, cx),
+                    cx,
+                ))
+                .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("修饰键"))
+                .child({
+                    let mut modifier_chips = div().flex().flex_wrap().items_center().gap_1();
+                    for (index, modifier) in model::ALL_MODIFIERS.iter().enumerate() {
+                        let modifier = *modifier;
+                        let active = rule.modifiers.contains(&modifier);
+                        let view_mod = view.clone();
+                        let button = soft_button(format!("detail-mod-{index}"), model::modifier_text(modifier), active, cx);
+                        modifier_chips = modifier_chips.child(button.on_click(move |_, _window, cx| {
+                            view_mod.update(cx, |this, cx| this.toggle_rule_modifier(modifier, !active, cx));
+                        }));
+                    }
+                    modifier_chips
+                })
+                .child({
+                    let view_timing = view.clone();
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("方向序列（只读，靠录制修改）"))
-                        .child(div().text_sm().text_color(theme.primary).child(if stroke.is_empty() { "（空）".to_string() } else { stroke })),
-                )
-                .child(
-                    Button::new("detail-rerecord")
-                        .small()
-                        .label("重录这条")
-                        .disabled(self.record_locked())
-                        .on_click(move |_, window, cx| {
-                            view_record.update(cx, |this, cx| this.start_record_session(raw, false, window, cx));
-                        }),
-                ),
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pt_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_size(px(12.5)).text_color(theme.foreground).child("修饰键一到就执行"))
+                                .child(self.hint_line("关闭时松手才执行；打开时第一个鼠标修饰键到达即执行。", cx)),
+                        )
+                        .child(
+                            Switch::new("detail-execute-on-modifier")
+                                .checked(rule.execute_on_modifier)
+                                .on_change(move |checked, _window, cx| {
+                                    let checked = *checked;
+                                    view_timing.update(cx, |this, cx| this.toggle_execute_on_modifier(checked, cx));
+                                }),
+                        )
+                }),
         );
 
-        // 起手键与修饰键
-        content = content.child(div().text_sm().child("起手键"));
-        content = content.child(self.choice_row(
-            view,
-            &model::ALL_TRIGGERS,
-            rule.trigger,
-            model::trigger_text,
-            "detail-trigger",
-            |this, trigger, cx| this.select_trigger(trigger, cx),
-        ));
-        content = content.child(div().text_sm().child("修饰键"));
-        let mut modifier_chips = div().flex().flex_wrap().items_center().gap_1();
-        for (index, modifier) in model::ALL_MODIFIERS.iter().enumerate() {
-            let modifier = *modifier;
-            let active = rule.modifiers.contains(&modifier);
-            let view_mod = view.clone();
-            let button = Button::new(format!("detail-mod-{index}")).xsmall().label(model::modifier_text(modifier));
-            let button = if active { button.primary() } else { button.ghost() };
-            modifier_chips = modifier_chips.child(button.on_click(move |_, _window, cx| {
-                view_mod.update(cx, |this, cx| this.toggle_rule_modifier(modifier, !active, cx));
-            }));
-        }
-        content = content.child(modifier_chips);
-        let view_timing = view.clone();
-        content = content.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_sm().child("修饰键一到就执行"))
-                        .child(self.hint_line("关闭时松手才执行；打开时第一个鼠标修饰键一到就冻结方向并执行。", cx)),
-                )
-                .child(Switch::new("detail-execute-on-modifier").checked(rule.execute_on_modifier).on_change(move |checked, _window, cx| {
-                    let checked = *checked;
-                    view_timing.update(cx, |this, cx| this.toggle_execute_on_modifier(checked, cx));
-                })),
-        );
-
-        content = content.child(div().h(px(1.)).bg(theme.border));
+        content = content.child(div().h(px(1.)).bg(theme.border.opacity(0.7)));
 
         // 作用范围
         let scope_kind = editor.as_ref().map(|editor| editor.scope.kind()).unwrap_or(ScopeKind::Global);
-        content = content.child(div().text_sm().child("作用范围"));
-        let mut scope_kind_row = div().flex().flex_wrap().items_center().gap_1();
-        for (index, kind) in ScopeKind::ALL.iter().enumerate() {
-            let kind = *kind;
-            let view_scope = view.clone();
-            let active = scope_kind == kind;
-            let button = Button::new(format!("detail-scope-kind-{index}")).small().label(kind.label());
-            let button = if active { button.primary() } else { button.ghost() };
-            scope_kind_row = scope_kind_row.child(button.on_click(move |_, window, cx| {
-                view_scope.update(cx, |this, cx| this.set_rule_scope_kind(kind, window, cx));
-            }));
-        }
-        content = content.child(scope_kind_row);
+        let mut scope_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.section_heading("作用范围", cx))
+            .child({
+                let mut scope_kind_row = div().flex().flex_wrap().items_center().gap_1();
+                for (index, kind) in ScopeKind::ALL.iter().enumerate() {
+                    let kind = *kind;
+                    let view_scope = view.clone();
+                    let button = soft_button(format!("detail-scope-kind-{index}"), kind.label(), scope_kind == kind, cx);
+                    scope_kind_row = scope_kind_row.child(button.on_click(move |_, window, cx| {
+                        view_scope.update(cx, |this, cx| this.set_rule_scope_kind(kind, window, cx));
+                    }));
+                }
+                scope_kind_row
+            });
         match scope_kind {
             ScopeKind::Global => {
-                content = content.child(self.hint_line("全局：任何窗口都生效。", cx));
+                scope_section = scope_section.child(self.hint_line("任何窗口都生效。", cx));
             }
             ScopeKind::Scene => {
                 let current_scene = editor.as_ref().and_then(|editor| match &editor.scope {
@@ -5562,59 +6378,79 @@ impl AppShell {
                     let id = scene.id.clone();
                     let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
                     let active = current_scene.as_deref() == Some(scene.id.as_str());
-                    let button = Button::new(format!("detail-scope-scene-{index}")).xsmall().label(name);
-                    let button = if active { button.primary() } else { button.ghost() };
+                    let button = soft_button(format!("detail-scope-scene-{index}"), name, active, cx);
                     scenes_row = scenes_row.child(button.on_click(move |_, _window, cx| {
                         let id = id.clone();
                         view_scene.update(cx, |this, cx| this.set_rule_scope_scene(id, cx));
                     }));
                 }
-                content = content.child(scenes_row);
-                content = content.child(self.hint_line("这条规则只在所选场景命中时生效；场景可点工具栏「管理场景」编辑。", cx));
+                scope_section = scope_section.child(scenes_row).child(self.hint_line("只在所选场景命中时生效；场景可在工具栏「场景管理」编辑。", cx));
             }
             ScopeKind::App => {
-                content = content
-                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("可执行文件完整路径"))
+                scope_section = scope_section
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("可执行文件完整路径"))
                     .child(Input::new(&self.scope_path).cleanable(true).w_full())
-                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("进程名"))
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("进程名"))
                     .child(Input::new(&self.scope_process).cleanable(true).w_full())
-                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("窗口标题"))
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("窗口标题"))
                     .child(Input::new(&self.scope_title).cleanable(true).w_full());
                 let view_pick = view.clone();
                 let view_browse = view.clone();
-                content = content.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Button::new("detail-pick-window").small().label("拾取窗口").on_click(move |_, window, cx| {
-                            view_pick.update(cx, |this, cx| this.pick_rule_window(window, cx));
-                        }))
-                        .child(Button::new("detail-browse-exe").small().label("浏览…").on_click(move |_, window, cx| {
-                            view_browse.update(cx, |this, cx| this.browse_rule_exe(window, cx));
-                        })),
-                );
-                content = content.child(self.hint_line("写了的字段都要满足（AND）；至少要填一项，全空就改回「全局」。", cx));
+                scope_section = scope_section
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                soft_button("detail-pick-window", "拾取窗口", false, cx).on_click(move |_, window, cx| {
+                                    view_pick.update(cx, |this, cx| this.pick_rule_window(window, cx));
+                                }),
+                            )
+                            .child(soft_button("detail-browse-exe", "浏览…", false, cx).on_click(move |_, window, cx| {
+                                view_browse.update(cx, |this, cx| this.browse_rule_exe(window, cx));
+                            })),
+                    )
+                    .child(self.hint_line("写了的字段都要满足（AND）；至少填一项，全空就改回「全局」。", cx));
             }
         }
+        content = content.child(scope_section);
 
-        content = content.child(div().h(px(1.)).bg(theme.border));
+        content = content.child(div().h(px(1.)).bg(theme.border.opacity(0.7)));
 
         // 动作
         let current_kind = editor.as_ref().map(|editor| editor.action.kind()).unwrap_or(ActionKind::Keys);
-        content = content.child(div().text_sm().child("动作"));
-        let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
-        for (index, kind) in ActionKind::ALL.iter().enumerate() {
-            let kind = *kind;
-            let view_kind = view.clone();
-            let active = current_kind == kind;
-            let button = Button::new(format!("detail-action-kind-{index}")).xsmall().label(kind.label());
-            let button = if active { button.primary() } else { button.ghost() };
-            kind_row = kind_row.child(button.on_click(move |_, window, cx| {
-                view_kind.update(cx, |this, cx| this.set_rule_action_kind(kind, window, cx));
-            }));
-        }
-        content = content.child(kind_row);
+        let mut action_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.section_heading("动作", cx))
+            .child({
+                let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
+                for (index, kind) in ActionKind::ALL.iter().enumerate() {
+                    let kind = *kind;
+                    let view_kind = view.clone();
+                    let active = current_kind == kind;
+                    let ink = action_color(kind, cx);
+                    let variant = if active {
+                        ButtonCustomVariant::new(cx)
+                            .color(ink.opacity(if dark { 0.18 } else { 0.12 }))
+                            .foreground(ink)
+                            .hover(ink.opacity(if dark { 0.22 } else { 0.16 }))
+                            .active(ink.opacity(if dark { 0.26 } else { 0.20 }))
+                    } else {
+                        soft_variant(false, cx)
+                    };
+                    let button = Button::new(format!("detail-action-kind-{index}"))
+                        .small()
+                        .custom(variant)
+                        .label(kind.label());
+                    kind_row = kind_row.child(button.on_click(move |_, window, cx| {
+                        view_kind.update(cx, |this, cx| this.set_rule_action_kind(kind, window, cx));
+                    }));
+                }
+                kind_row
+            });
         if let Some(editor) = &editor {
             if let Some(field) = action_field(current_kind) {
                 let label = match current_kind {
@@ -5625,11 +6461,11 @@ impl AppShell {
                     ActionKind::Volume => "每次滚动的步进",
                     _ => "内容",
                 };
-                content = content
-                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(label))
+                action_section = action_section
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(label))
                     .child(Input::new(&self.action_input).cleanable(true).w_full());
                 let hint = match current_kind {
-                    ActionKind::Keys => "单段组合键用 + 连接（如 ctrl+c），多段用 → 或逗号隔开（如 ctrl+tab → enter）。",
+                    ActionKind::Keys => "单段用 + 连接（如 ctrl+c），多段用 → 或逗号隔开。",
                     ActionKind::SendText => "文字里的 {sleep 毫秒} 是延时。",
                     ActionKind::Shell => "交给系统 shell 执行的命令行。",
                     ActionKind::Launch => "要启动的程序或文件。",
@@ -5638,44 +6474,49 @@ impl AppShell {
                     _ => "",
                 };
                 if !hint.is_empty() {
-                    content = content.child(self.hint_line(hint, cx));
+                    action_section = action_section.child(self.hint_line(hint, cx));
                 }
                 if let Some(error) = &editor.action_error {
-                    content = content.child(self.notice_box(format!("{}：{}", field.label(), error), theme.danger, cx));
+                    action_section = action_section.child(self.notice_box(format!("{}：{}", field.label(), error), theme.danger, cx));
                 }
             }
             match &editor.action {
                 ActionDraft::Shell { show_window, auto_set_working_dir, .. } => {
                     let view_show = view.clone();
                     let view_workdir = view.clone();
-                    content = content.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_sm().child("显示命令行窗口"))
-                                    .child(Switch::new("detail-shell-show").checked(*show_window).on_change(move |checked, _window, cx| {
+                    action_section = action_section
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(div().text_size(px(12.5)).text_color(theme.foreground).child("显示命令行窗口"))
+                                .child(
+                                    Switch::new("detail-shell-show").checked(*show_window).on_change(move |checked, _window, cx| {
                                         let checked = *checked;
                                         view_show.update(cx, |this, cx| this.toggle_action_flag(ActionFlag::ShowWindow, checked, cx));
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_sm().child("自动把工作目录切到窗口所在目录"))
-                                    .child(Switch::new("detail-shell-workdir").checked(*auto_set_working_dir).on_change(move |checked, _window, cx| {
-                                        let checked = *checked;
-                                        view_workdir.update(cx, |this, cx| this.toggle_action_flag(ActionFlag::AutoSetWorkingDir, checked, cx));
-                                    })),
-                            ),
-                    );
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(div().text_size(px(12.5)).text_color(theme.foreground).child("工作目录切到窗口所在目录"))
+                                .child(
+                                    Switch::new("detail-shell-workdir")
+                                        .checked(*auto_set_working_dir)
+                                        .on_change(move |checked, _window, cx| {
+                                            let checked = *checked;
+                                            view_workdir.update(cx, |this, cx| {
+                                                this.toggle_action_flag(ActionFlag::AutoSetWorkingDir, checked, cx)
+                                            });
+                                        }),
+                                ),
+                        );
                 }
                 ActionDraft::Window { op } => {
                     let current = *op;
@@ -5683,71 +6524,58 @@ impl AppShell {
                     for (index, op) in model::ALL_WINDOW_OPS.iter().enumerate() {
                         let op = *op;
                         let view_op = view.clone();
-                        let button = Button::new(format!("detail-window-op-{index}")).xsmall().label(model::window_op_text(op));
-                        let button = if current == op { button.primary() } else { button.ghost() };
+                        let button = soft_button(format!("detail-window-op-{index}"), model::window_op_text(op), current == op, cx);
                         ops_row = ops_row.child(button.on_click(move |_, _window, cx| {
                             view_op.update(cx, |this, cx| this.set_rule_window_op(op, cx));
                         }));
                     }
-                    content = content.child(ops_row);
+                    action_section = action_section.child(ops_row);
                 }
                 ActionDraft::TaskSwitcher => {
-                    content = content.child(self.hint_line("任务切换（Alt+Tab），没有额外字段。", cx));
+                    action_section = action_section.child(self.hint_line("任务切换（Alt+Tab），没有额外字段。", cx));
                 }
                 _ => {}
             }
         }
-
-        // 完整动作全文与复制
-        let view_copy = view.clone();
-        let action_for_copy = action.clone();
-        content = content.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .id("detail-action-full")
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(12.))
-                        .role(Role::Label)
-                        .aria_label(format!("动作全文：{action}"))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("动作全文：{action}")),
-                )
-                .child(Button::new("detail-copy-action").xsmall().ghost().label("复制").on_click(move |_, _window, cx| {
-                    let text = action_for_copy.clone();
-                    view_copy.update(cx, |this, cx| this.copy_to_clipboard(text, "动作文本", cx));
-                })),
-        );
+        content = content.child(action_section);
         content = content.child(self.hint_line("改动只进草稿；底栏「保存」写入配置文件并生效。", cx));
 
-        let content_el: gpui::AnyElement = if self.animations_enabled && !self.self_test && !detail_anim_duration.is_zero() {
+        let normal = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
+        let content_el: gpui::AnyElement = if normal {
             content
-                .with_animation(("detail", raw), Animation::new(detail_anim_duration), |el, delta| {
-                    el.opacity(0.4 + 0.6 * delta)
+                .with_animation(("detail-body", raw), anim_normal(cx), |el, delta| {
+                    el.opacity(0.2 + 0.8 * delta).relative().left(px((1.0 - delta) * 10.0))
                 })
                 .into_any_element()
         } else {
             content.into_any_element()
         };
-        outer.child(
-            div()
-                .id("detail-scroll")
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                .overflow_x_hidden()
-                .overflow_y_scroll()
-                .child(content_el),
-        )
+        let header_el: gpui::AnyElement = if normal {
+            header
+                .with_animation(("detail-header", raw), anim_normal(cx), |el, delta| {
+                    el.opacity(0.25 + 0.75 * delta).relative().left(px((1.0 - delta) * 8.0))
+                })
+                .into_any_element()
+        } else {
+            header.into_any_element()
+        };
+        outer
+            .child(header_el)
+            .child(
+                div()
+                    .id("detail-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .child(content_el),
+            )
     }
 
     fn scene_manager_panel(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
+        let dark = theme.is_dark();
         let outer = div()
             .w(if self.is_narrow() { px(0.) } else { px(self.detail_width()) })
             .when(self.is_narrow(), |this| this.w_full())
@@ -5755,23 +6583,27 @@ impl AppShell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
+            .bg(theme.muted)
             .when(!self.is_narrow(), |this| this.border_l_1().border_color(theme.border));
-        let mut content = div().p_4().flex().flex_col().gap_3().w_full().min_w(px(0.));
+        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
+        let mut content = div().px_5().pt_4().pb_4().flex().flex_col().gap_3().w_full().min_w(px(0.));
         if self.is_narrow() {
             let view_back = view.clone();
-            content = content.child(div().flex().items_center().child(
-                Button::new("scene-back").small().ghost().label("← 手势列表").on_click(move |_, window, cx| {
-                    view_back.update(cx, |this, cx| {
-                        this.narrow_detail = false;
-                        this.scene_manager_open = false;
-                        let focus = this.focus_handle.clone();
-                        window.focus(&focus, cx);
-                        cx.notify();
-                    });
-                }),
-            ));
+            content = content.child(
+                div().flex().items_center().child(
+                    Button::new("scene-back").small().ghost().label("← 手势列表").on_click(move |_, window, cx| {
+                        view_back.update(cx, |this, cx| {
+                            this.narrow_detail = false;
+                            this.scene_manager_open = false;
+                            let focus = this.focus_handle.clone();
+                            window.focus(&focus, cx);
+                            cx.notify();
+                        });
+                    }),
+                ),
+            );
         }
+        let scene_count = self.draft.config.scenes.len();
         let view_new_scene = view.clone();
         content = content.child(
             div()
@@ -5783,12 +6615,32 @@ impl AppShell {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_base().font_semibold().child("场景管理"))
-                        .child(Button::new("scene-new").xsmall().label("新建场景").on_click(move |_, window, cx| {
-                            view_new_scene.update(cx, |this, cx| this.add_scene_action(window, cx));
-                        })),
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_2()
+                                .child(div().text_size(px(16.)).font_semibold().text_color(theme.foreground).child("场景管理"))
+                                .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(format!("{scene_count} 个"))),
+                        )
+                        .child(
+                            Button::new("scene-new")
+                                .xsmall()
+                                .primary()
+                                .label("新建场景")
+                                .on_click(move |_, window, cx| {
+                                    view_new_scene.update(cx, |this, cx| this.add_scene_action(window, cx));
+                                }),
+                        ),
                 )
-                .child(self.hint_line("同一场景可挂多个程序/进程（命中任意一条即属于该场景）；改动同样进草稿。", cx)),
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_normal()
+                        .child("同一场景可挂多个程序/进程；改动进草稿。"),
+                ),
         );
         if let Some(problem) = &self.draft.problems.general {
             content = content.child(self.notice_box(format!("配置校验：{problem}"), theme.danger, cx));
@@ -5799,7 +6651,7 @@ impl AppShell {
         }
 
         let selected = self.scene_selected.min(self.draft.config.scenes.len() - 1);
-        let mut scene_list = div().id("scene-list").flex().flex_col().gap_1().max_h(px(170.)).overflow_y_scroll();
+        let mut scene_list = div().id("scene-list").flex().flex_col().gap_1().max_h(px(172.)).overflow_y_scroll();
         for (index, scene) in self.draft.config.scenes.iter().enumerate() {
             let view_select = view.clone();
             let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
@@ -5811,32 +6663,108 @@ impl AppShell {
                 rules,
                 scene.matches.len()
             );
-            let button = Button::new(format!("scene-select-{index}")).xsmall().label(label);
-            let button = if index == selected { button.primary() } else { button.ghost() };
-            scene_list = scene_list.child(button.on_click(move |_, window, cx| {
-                view_select.update(cx, |this, cx| this.select_scene(index, window, cx));
-            }));
+            let is_selected = index == selected;
+            let ink = scene_color(&scene.id, cx);
+            let hover_bg = crate::theme::hover(dark);
+            scene_list = scene_list.child(
+                div()
+                    .id(format!("scene-select-{index}"))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .relative()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .bg(if is_selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.55) })
+                    .border_1()
+                    .border_color(if is_selected { theme.primary.opacity(0.7) } else { theme.border.opacity(0.7) })
+                    .hover(move |style| style.bg(if is_selected { theme.list_active } else { hover_bg }))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().w(px(3.)).h(px(18.)).rounded_full().bg(if is_selected { theme.primary } else { ink.opacity(0.55) }))
+                    .child(div().flex_none().size(px(8.)).rounded_full().bg(if scene.enabled { ink } else { theme.muted_foreground }))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().min_w(px(0.)).truncate().text_size(px(12.5)).font_semibold().text_color(if scene.enabled { theme.foreground } else { theme.muted_foreground }).child(name))
+                                    .when(!scene.enabled, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .h(px(18.))
+                                                .px(px(6.))
+                                                .rounded(px(9.))
+                                                .bg(theme.muted_foreground.opacity(0.16))
+                                                .text_size(px(10.))
+                                                .text_color(theme.muted_foreground)
+                                                .child("已停用"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{rules} 条规则 · {} 条匹配", scene.matches.len())),
+                            ),
+                    )
+                    .on_click(move |_, window, cx| {
+                        view_select.update(cx, |this, cx| this.select_scene(index, window, cx));
+                    }),
+            );
         }
         content = content.child(scene_list);
         if let Some(scene) = self.draft.config.scenes.get(selected).cloned() {
+            let ink = scene_color(&scene.id, cx);
+            let scene_name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
             let view_enable = view.clone();
-            content = content.child(
+            let mut section = div().flex().flex_col().gap_3().w_full().min_w(px(0.));
+            section = section.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
+                    .pt_1()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().font_semibold().child(if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() }))
-                            .child(self.hint_line(&format!("id：{}", scene.id), cx)),
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_none().w(px(9.)).h(px(9.)).rounded_full().bg(if scene.enabled { ink } else { theme.muted_foreground }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(div().text_size(px(13.5)).font_semibold().text_color(theme.foreground).child(scene_name))
+                                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(format!("id：{}", scene.id))),
+                            ),
                     )
-                    .child(Switch::new(format!("scene-enabled-{selected}")).checked(scene.enabled).on_change(move |checked, _window, cx| {
-                        let checked = *checked;
-                        view_enable.update(cx, |this, cx| this.toggle_scene_enabled(selected, checked, cx));
-                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(if scene.enabled { "启用" } else { "已停用" }))
+                            .child(Switch::new(format!("scene-enabled-{selected}")).small().checked(scene.enabled).on_change(move |checked, _window, cx| {
+                                let checked = *checked;
+                                view_enable.update(cx, |this, cx| this.toggle_scene_enabled(selected, checked, cx));
+                            })),
+                    ),
             );
             let mut matches = div().flex().flex_col().gap_1();
             for (index, app) in scene.matches.iter().enumerate() {
@@ -5848,26 +6776,50 @@ impl AppShell {
                     .or_else(|| app.title.clone())
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or_else(|| "未填写匹配".to_string());
-                let button = Button::new(format!("scene-match-{index}")).xsmall().label(format!("匹配 {}：{summary}", index + 1));
-                let button = if index == self.scene_match_selected { button.primary() } else { button.ghost() };
-                matches = matches.child(button.on_click(move |_, window, cx| {
-                    view_select.update(cx, |this, cx| this.select_scene_match(index, window, cx));
-                }));
+                let match_label = format!("匹配 {}：{summary}", index + 1);
+                let is_selected = index == self.scene_match_selected;
+                matches = matches.child(
+                    div()
+                        .id(format!("scene-match-{index}"))
+                        .role(Role::Button)
+                        .aria_label(match_label.clone())
+                        .w_full()
+                        .px_3()
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .bg(if is_selected { theme.list_active } else { gpui::transparent_black() })
+                        .border_1()
+                        .border_color(if is_selected { theme.primary.opacity(0.55) } else { theme.border.opacity(0.55) })
+                        .text_size(px(12.))
+                        .text_color(if is_selected { theme.accent_foreground } else { theme.foreground })
+                        .child(
+                            div().min_w(px(0.)).truncate().child(match_label),
+                        )
+                        .on_click(move |_, window, cx| {
+                            view_select.update(cx, |this, cx| this.select_scene_match(index, window, cx));
+                        }),
+                );
             }
-            content = content.child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("匹配列表（AND 字段里至少填一项）")).child(matches);
+            section = section
+                .child(self.section_heading("匹配列表", cx))
+                .child(matches)
+                .child(self.hint_line("匹配字段为 AND，至少填一项；点一行选中再改。", cx));
             let view_add = view.clone();
             let view_remove = view.clone();
             let view_folder = view.clone();
             let view_copy = view.clone();
-            content = content.child(
+            section = section.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(Button::new("scene-add-match").small().label("添加程序/进程").on_click(move |_, window, cx| {
-                        view_add.update(cx, |this, cx| this.add_scene_match_action(window, cx));
-                    }))
+                    .child(
+                        Button::new("scene-add-match").small().label("添加程序/进程").on_click(move |_, window, cx| {
+                            view_add.update(cx, |this, cx| this.add_scene_match_action(window, cx));
+                        }),
+                    )
                     .child(
                         Button::new("scene-remove-match")
                             .small()
@@ -5877,39 +6829,60 @@ impl AppShell {
                                 view_remove.update(cx, |this, cx| this.remove_scene_match_action(window, cx));
                             }),
                     )
-                    .child(Button::new("scene-open-folder").small().label("打开所在文件夹").on_click(move |_, _window, cx| {
-                        view_folder.update(cx, |this, cx| this.open_scene_folder_action(cx));
-                    }))
-                    .child(Button::new("scene-copy-config").small().label("复制程序配置").on_click(move |_, window, cx| {
-                        view_copy.update(cx, |this, cx| this.copy_scene_action(window, cx));
-                    })),
+                    .child(
+                        Button::new("scene-open-folder").small().ghost().label("打开所在文件夹").on_click(move |_, _window, cx| {
+                            view_folder.update(cx, |this, cx| this.open_scene_folder_action(cx));
+                        }),
+                    )
+                    .child(
+                        Button::new("scene-copy-config").small().ghost().label("复制程序配置").on_click(move |_, window, cx| {
+                            view_copy.update(cx, |this, cx| this.copy_scene_action(window, cx));
+                        }),
+                    ),
             );
             if !scene.matches.is_empty() {
-                let match_index = self.scene_match_selected.min(scene.matches.len() - 1);
                 for (field, label) in [
                     (ScopeField::Process, "进程名"),
                     (ScopeField::Path, "完整路径"),
                     (ScopeField::Title, "窗口标题"),
                 ] {
                     if let Some(input) = self.scene_input(field) {
-                        content = content
-                            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(label))
+                        section = section
+                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(label))
                             .child(Input::new(input).cleanable(true).w_full());
                     }
                 }
-                let _ = match_index;
-                content = content.child(self.hint_line("修改的是上面选中的那条匹配；每改一处都会回到草稿，保存后才落盘。", cx));
+                section = section.child(self.hint_line("修改的是选中的那条匹配；保存后才落盘。", cx));
             } else {
-                content = content.child(self.notice_box("这个场景没有匹配：至少要有一条匹配才能保存。", theme.warning, cx));
+                section = section.child(self.notice_box("这个场景没有匹配：至少要有一条匹配才能保存。", theme.warning, cx));
             }
             for (index, rule) in self.draft.config.gestures.iter().enumerate() {
                 if rule.scene.as_deref() == Some(scene.id.as_str()) {
                     if let Some(problem) = self.draft.problems.rule(index) {
-                        content = content.child(self.notice_box(problem.to_string(), theme.danger, cx));
+                        section = section.child(self.notice_box(problem.to_string(), theme.danger, cx));
                     }
                 }
             }
+            let section_el: gpui::AnyElement = if anim {
+                section
+                    .with_animation(format!("scene-detail-{selected}"), anim_normal(cx), |el, delta| {
+                        el.opacity(0.15 + 0.85 * delta).relative().top(px((1.0 - delta) * 8.0))
+                    })
+                    .into_any_element()
+            } else {
+                section.into_any_element()
+            };
+            content = content.child(section_el);
         }
+        let body: gpui::AnyElement = if anim {
+            content
+                .with_animation("scene-manager-panel", anim_normal(cx), |el, delta| {
+                    el.opacity(0.15 + 0.85 * delta).relative().top(px((1.0 - delta) * 8.0))
+                })
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
         outer.child(
             div()
                 .id("scene-scroll")
@@ -5918,7 +6891,7 @@ impl AppShell {
                 .w_full()
                 .overflow_x_hidden()
                 .overflow_y_scroll()
-                .child(content),
+                .child(body),
         )
     }
 
@@ -5966,25 +6939,25 @@ impl AppShell {
             .page_card(cx)
             .child(self.card_heading(
                 "触发角与摩擦边",
-                "按 WGestures 的行为还原：四个触发角与左/右摩擦边默认来自出厂库；上/下摩擦边安全默认设为「什么也不做」。可按槽位改成任意动作或「什么也不做」。",
+                "四个触发角与左/右摩擦边默认来自出厂库；上/下摩擦边默认「什么也不做」。点槽位可改成任意动作。",
                 cx,
             ))
             .child(self.setting_row(
                 "启用触发角",
                 hot_switch,
-                Some("指针进入屏幕角落 2px 内触发；离开该角落 40px 后可再次触发。每个显示器的四个角都生效，按指针所在显示器计算。"),
+                Some("进入屏幕角落 2px 内触发；离开该角落 40px 后可再次触发。每个显示器按指针所在屏单独计算。"),
                 None,
                 cx,
             ))
             .child(self.setting_row(
                 "启用摩擦边",
                 rub_switch,
-                Some("指针贴着屏幕边缘内侧（16 个逻辑像素 × 该屏有效 DPI）来回移动，单次换向位移 ≥80px、间隔 600ms 内累计 4 次触发；触发后离开边缘 50px 或 1.5s 内无新计数才复位。"),
+                Some("贴边来回摩擦：单次换向 ≥80px、600ms 内累计 4 次触发；离开边缘 50px 或 1.5s 无新计数后复位。"),
                 None,
                 cx,
             ))
             .child(self.hint_line(
-                "任意鼠标键（含侧键 X1/X2）按下时不触发；录制中、暂停、全屏自动禁用或当前应用在禁用手势名单里时同样不触发；与手势共用隔离规则。",
+                "任意鼠标键按下、录制中、暂停、全屏或当前应用在禁用名单内时不触发；与手势共用隔离规则。",
                 cx,
             ));
         content = content.child(intro);
@@ -6024,7 +6997,7 @@ impl AppShell {
             self.page_card(cx).child(self.setting_row(
                 "恢复默认",
                 restore,
-                Some("把 8 个槽位与两个总开关恢复为出厂默认（上/下摩擦边默认什么也不做，不会仅靠摩擦锁屏或关机），不改动手势、场景、选项和显示；确认后只进草稿，保存前可「放弃修改」还原。"),
+                Some("把 8 个槽位与两个总开关恢复为出厂默认（上/下摩擦边什么也不做，不自动锁屏或关机）；确认后只进草稿，可放弃还原。"),
                 None,
                 cx,
             )),
@@ -6052,27 +7025,34 @@ impl AppShell {
             "什么也不做".to_string()
         };
         let view_click = view.clone();
+        let dark = theme.is_dark();
+        let hover_bg = crate::theme::hover(dark);
         div()
             .id(format!("screen-slot-{}", slot.key()))
+            .relative()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
             .px_3()
-            .py_2()
-            .rounded(theme.radius)
+            .py(px(9.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .bg(if selected { theme.list_active } else { gpui::transparent_black() })
+            .bg(if selected { theme.list_active } else { crate::theme::surface_alt(dark).opacity(0.5) })
             .border_1()
-            .border_color(if selected { theme.primary } else { gpui::transparent_black() })
+            .border_color(if selected { theme.primary.opacity(0.65) } else { theme.border.opacity(0.65) })
+            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
+            .when(selected, |this| {
+                this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .gap_0p5()
-                    .child(div().text_sm().font_semibold().child(slot.label()))
+                    .gap_1()
+                    .child(div().text_size(px(13.)).font_semibold().text_color(theme.foreground).child(slot.label()))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -6084,6 +7064,7 @@ impl AppShell {
             .child(
                 Button::new(format!("screen-slot-edit-{}", slot.key()))
                     .xsmall()
+                    .custom(soft_variant(selected, cx))
                     .label(if selected { "正在编辑" } else { "编辑" })
                     .on_click(move |_, window, cx| {
                         view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
@@ -6102,16 +7083,17 @@ impl AppShell {
         let current_kind = self.screen_action.as_ref().map(|action| action.kind());
         let mut kind_row = div().flex().flex_wrap().items_center().gap_1();
         let view_none = view.clone();
-        let none_button = Button::new("screen-action-kind-none").xsmall().label("什么也不做");
-        let none_button = if current_kind.is_none() { none_button.primary() } else { none_button.ghost() };
+        let none_button = Button::new("screen-action-kind-none")
+            .small()
+            .custom(soft_variant(current_kind.is_none(), cx))
+            .label("什么也不做");
         kind_row = kind_row.child(none_button.on_click(move |_, window, cx| {
             view_none.update(cx, |this, cx| this.clear_screen_action(window, cx));
         }));
         for (index, kind) in ActionKind::ALL.iter().enumerate() {
             let kind = *kind;
             let view_kind = view.clone();
-            let button = Button::new(format!("screen-action-kind-{index}")).xsmall().label(kind.label());
-            let button = if current_kind == Some(kind) { button.primary() } else { button.ghost() };
+            let button = soft_button(format!("screen-action-kind-{index}"), kind.label(), current_kind == Some(kind), cx);
             kind_row = kind_row.child(button.on_click(move |_, window, cx| {
                 view_kind.update(cx, |this, cx| this.set_screen_action_kind(kind, window, cx));
             }));
@@ -6206,8 +7188,7 @@ impl AppShell {
                     for (index, op) in model::ALL_WINDOW_OPS.iter().enumerate() {
                         let op = *op;
                         let view_op = view.clone();
-                        let button = Button::new(format!("screen-window-op-{index}")).xsmall().label(model::window_op_text(op));
-                        let button = if current == op { button.primary() } else { button.ghost() };
+                        let button = soft_button(format!("screen-window-op-{index}"), model::window_op_text(op), current == op, cx);
                         ops_row = ops_row.child(button.on_click(move |_, window, cx| {
                             view_op.update(cx, |this, cx| this.set_screen_window_op(op, window, cx));
                         }));
@@ -6257,21 +7238,29 @@ impl AppShell {
         // 通用
         let auto_start = self.draft.config.general.auto_start;
         let view_switch = view.clone();
-        let auto_start_control = self.switch_control(
-            "opt-auto-start".into(),
-            auto_start,
-            false,
-            move |checked, _window, cx| view_switch.update(cx, |this, cx| this.set_switch_field(SwitchField::AutoStart, checked, cx)),
+        let auto_start_control = self.option_switch_wrap(
+            SwitchField::AutoStart,
+            self.switch_control(
+                "opt-auto-start".into(),
+                auto_start,
+                false,
+                move |checked, _window, cx| view_switch.update(cx, |this, cx| this.set_switch_field(SwitchField::AutoStart, checked, cx)),
+            ),
+            cx,
         );
         let view_switch = view.clone();
         let auto_start_elevated = self.draft.config.general.auto_start_elevated;
-        let elevated_control = self.switch_control(
-            "opt-auto-start-elevated".into(),
-            auto_start_elevated,
-            !auto_start,
-            move |checked, _window, cx| {
-                view_switch.update(cx, |this, cx| this.set_switch_field(SwitchField::AutoStartElevated, checked, cx))
-            },
+        let elevated_control = self.option_switch_wrap(
+            SwitchField::AutoStartElevated,
+            self.switch_control(
+                "opt-auto-start-elevated".into(),
+                auto_start_elevated,
+                !auto_start,
+                move |checked, _window, cx| {
+                    view_switch.update(cx, |this, cx| this.set_switch_field(SwitchField::AutoStartElevated, checked, cx))
+                },
+            ),
+            cx,
         );
 
         let can_elevate = self.can_elevate();
@@ -6386,7 +7375,8 @@ impl AppShell {
                 move |checked, _window, cx| view_switch.update(cx, |this, cx| this.set_switch_field(field, checked, cx)),
             );
             let description = (field == SwitchField::EnableWindowsKey).then_some("按住 Windows 键划动，等价于右键起手。");
-            params_card = params_card.child(self.setting_row(label, switch, description, None, cx));
+            let control = self.option_switch_wrap(field, switch, cx);
+            params_card = params_card.child(self.setting_row(label, control, description, None, cx));
         }
         content = content.child(params_card);
 
@@ -6406,7 +7396,8 @@ impl AppShell {
                 false,
                 move |checked, _window, cx| view_switch.update(cx, |this, cx| this.set_switch_field(field, checked, cx)),
             );
-            display_card = display_card.child(self.setting_row(label, switch, None, None, cx));
+            let control = self.option_switch_wrap(field, switch, cx);
+            display_card = display_card.child(self.setting_row(label, control, None, None, cx));
         }
         for field in [TextField::ColorRight, TextField::ColorMiddle, TextField::ColorX, TextField::ColorUnrecognized] {
             let input = self.option_input(field).clone();
@@ -6426,6 +7417,7 @@ impl AppShell {
             false,
             move |checked, _window, cx| view_switch.update(cx, |this, cx| this.set_switch_field(SwitchField::ShowGestureName, checked, cx)),
         );
+        let show_name_switch = self.option_switch_wrap(SwitchField::ShowGestureName, show_name_switch, cx);
         display_card = display_card.child(self.setting_row("显示手势名称", show_name_switch, None, None, cx));
         display_card = display_card.child(self.setting_row(
             "手势名称位置",
@@ -6450,6 +7442,7 @@ impl AppShell {
             false,
             move |checked, _window, cx| view_switch.update(cx, |this, cx| this.set_switch_field(SwitchField::FadeOut, checked, cx)),
         );
+        let fade_switch = self.option_switch_wrap(SwitchField::FadeOut, fade_switch, cx);
         display_card = display_card.child(self.setting_row(
             "执行后淡出",
             fade_switch,
@@ -6471,10 +7464,7 @@ impl AppShell {
         for (index, position) in model::ALL_POSITIONS.iter().enumerate() {
             let position = *position;
             let view = view.clone();
-            let button = Button::new(format!("opt-position-{index}"))
-                .small()
-                .label(model::position_text(position));
-            let button = if position == current { button.primary() } else { button.ghost() };
+            let button = soft_button(format!("opt-position-{index}"), model::position_text(position), position == current, cx);
             row = row.child(button.on_click(move |_, _window, cx| {
                 view.update(cx, |this, cx| this.set_position_value(position, cx));
             }));
@@ -6506,20 +7496,16 @@ impl AppShell {
                     .gap_3()
                     .child(
                         svg()
-                            .data(if cx.theme().is_dark() {
-                                include_bytes!("../../icons/strokeflow-inverse.svg") as &'static [u8]
-                            } else {
-                                include_bytes!("../../icons/strokeflow.svg") as &'static [u8]
-                            })
-                            .size(px(48.))
-                            .text_color(theme.foreground),
+                            .data(include_bytes!("../../icons/strokeflow-small.svg") as &'static [u8])
+                            .size(px(44.))
+                            .text_color(theme.primary),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_lg().font_semibold().child("strokeflow"))
+                            .child(div().text_size(px(18.)).font_semibold().text_color(theme.foreground).child("strokeflow"))
                             .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("全局鼠标手势工具 · 设置界面（GPUI）")),
                     ),
             )
@@ -6629,11 +7615,11 @@ impl AppShell {
             ));
         }
         daemon_card = daemon_card.child(self.hint_line(
-            "保存到正式配置后立即生效、常驻进程会自动重新加载，不用重启 strokeflow；使用配置副本试用时只写副本，不会改动真实配置或常驻进程。保存会按当前内容重写配置文件，原文件里的注释会丢失，上一份原文件留在备份里。",
+            "保存到正式配置后立即生效并自动重载；配置副本只写副本，不动真实配置或常驻进程。原文件注释会丢失，上一份留在 .bak。",
             cx,
         ));
         daemon_card = daemon_card.child(self.hint_line(
-            "托盘右键四项与左键双击通过本地 IPC 显隐已常驻的 GPUI 设置窗口：关闭窗口只隐藏不退出，再次打开秒开同一扇窗口；常驻进程退出或重启时会一并关闭设置窗口与通信通道，并在下次启动时重新预热。找不到 GPUI 设置程序时回退旧设置入口。",
+            "关闭设置窗口只隐藏不退出；托盘左键双击或右键「设置」可再次打开同一窗口。",
             cx,
         ));
 
@@ -6673,33 +7659,63 @@ impl AppShell {
 
     fn quick_start_page(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
-        let lines = [
-            "strokeflow 是全局鼠标手势工具：按住起手鼠标键（默认右键）在屏幕上划出方向，松开即执行对应动作；常驻在托盘。",
-            "第一次使用：托盘右键四项——暂停 / 继续（括号内是当前快捷键）、设置、快速入门、退出；左键双击托盘图标打开设置，单击不弹菜单。",
-            "托盘右键四项与左键双击经本地 IPC 热开本设置窗口（同目录 strokeflow-gpui.exe）：关闭窗口只隐藏不退出；常驻程序退出/重启会关闭设置窗口并在下次启动重新预热。点「快速入门」直接定位到本页。触发角（四角 2px 内触发、离开 40px 复位）与摩擦边（贴边来回摩擦 4 次）已实现，默认动作按 WGestures 出厂库并做了安全调整（上/下摩擦边默认什么也不做）；在「触发角与摩擦边」页可逐项改动作/关闭，或点「恢复默认触发角与摩擦边」。手势页「恢复默认」可恢复 66 条默认手势，确认后只写草稿仍可放弃。",
-            "改配置的流程：改动先落在草稿里；底栏「保存」写盘，保存到正式配置后常驻进程会自动重新加载生效，「放弃修改」回到上次保存的内容。使用配置副本试用时保存只写副本，不会改动真实配置、常驻进程或系统自启。所有错误都内联显示，不弹窗报错。",
-            "录制：在手势页点「新增」「重录这条」，或在录制页点「录制这条」「新建并录制」，点击即进入录制；按住实际鼠标键画、松开只预览，可直接连续画、最后一笔为准、不设超时；点「保存录制」才结束并把最后一笔写入草稿（仍由底栏「保存」写盘）；「取消录制」、关窗、或设置窗口有焦点时按 Esc 作废。录制中不能切页、换规则或增删规则。",
-            "场景：同一场景可以挂多个程序/进程，单独启停，打开程序所在文件夹，或复制程序配置成带规则的新场景；复制出的新场景要先修改匹配条件或停用其中一个，否则保存会被冲突检查拦下。场景改动同样进草稿、由底栏保存落盘。跨场景命中同一窗口且起手键、修饰键、方向都相同时，保存会被现有校验拦下并提示（运行期并列不触发）。",
-            "一次性提权在「选项 → 通用」：显示当前权限，区分等待 UAC / 成功 / 取消 / 失败原因；「开机自启时以管理员身份运行」是独立的另一项，默认关。",
-            "导入导出：导入会替换手势、场景、参数、显示与快捷键/禁用名单，本机的「开机自动运行」和「开机自启时以管理员身份运行」两项保留当前已保存设置；原配置先备份到同目录 .bak，写盘是原子的。",
-            "配置文件位置：%APPDATA%\\strokeflow\\config.toml；保存前会把上一份原文件备份为同目录的 config.toml.bak，写盘先临时文件再原子替换。",
+        let dark = theme.is_dark();
+        let steps = [
+            ("画一笔", "按住起手鼠标键（默认右键）划出方向，松开即执行。默认带 66 条手势与 3 个场景。"),
+            ("托盘与设置", "托盘右键：暂停 / 继续、设置、快速入门、退出；左键双击打开设置，关闭窗口只隐藏不退出。"),
+            ("录制与重录", "手势页「重录这条」或录制页「录制这条 / 新建并录制」，松开只预览，最后一笔为准，点「保存录制」写入草稿。"),
+            ("触发角与摩擦边", "四角 2px 触发、离开 40px 复位；贴边来回摩擦 4 次触发。上 / 下摩擦边默认什么也不做。"),
+            ("草稿与保存", "改动先进草稿，底栏「保存」写盘并自动生效，「放弃修改」还原；副本模式只写副本；错误内联显示。"),
+            ("配置文件", "位置 %APPDATA%\\strokeflow\\config.toml；保存前备份 config.toml.bak，临时文件原子替换。导入不改本机开机自启设置。"),
         ];
-        let mut list = div().flex().flex_col().gap_2().w_full().min_w(px(0.));
-        for line in lines {
-            list = list.child(div().text_sm().text_color(theme.muted_foreground).child(format!("· {line}")));
+        let mut rows = div().flex().flex_col().w_full().min_w(px(0.));
+        for (index, (title, body)) in steps.iter().enumerate() {
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .py_3()
+                    .when(index > 0, |this| this.border_t_1().border_color(theme.border.opacity(0.7)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(24.))
+                            .rounded_full()
+                            .bg(theme.primary.opacity(if dark { 0.18 } else { 0.12 }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(theme.primary)
+                            .child(format!("{}", index + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_size(px(13.5)).font_semibold().text_color(theme.foreground).child(*title))
+                            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).whitespace_normal().child(*body)),
+                    ),
+            );
         }
         div().flex_1().h_full().flex().flex_col().child(
             div().id("quickstart-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(
                 div().pb_4().child(
                     self.page_card(cx)
-                        .child(div().text_base().font_semibold().child("快速入门"))
-                        .child(list),
+                        .child(self.card_heading("快速入门", "六步上手 strokeflow。", cx))
+                        .child(rows),
                 ),
             ),
         )
     }
 
-    // ── 渲染：测试页 ────────────────────────────────────────────
+
 
     fn test_page(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
@@ -6814,6 +7830,7 @@ impl AppShell {
                     this.test.trigger = trigger;
                     cx.notify();
                 },
+                cx,
             ),
             None,
             None,
@@ -6824,10 +7841,7 @@ impl AppShell {
             let modifier = *modifier;
             let active = self.test.modifiers.contains(&modifier);
             let view_mod = view.clone();
-            let button = Button::new(format!("test-mod-{index}"))
-                .small()
-                .label(model::modifier_text(modifier));
-            let button = if active { button.primary() } else { button.ghost() };
+            let button = soft_button(format!("test-mod-{index}"), model::modifier_text(modifier), active, cx);
             modifier_chips = modifier_chips.child(button.on_click(move |_, _window, cx| {
                 view_mod.update(cx, |this, cx| {
                     let on = !this.test.modifiers.contains(&modifier);
@@ -6838,9 +7852,9 @@ impl AppShell {
         }
         input_card = input_card.child(self.setting_row("修饰键", modifier_chips, Some("键盘类是起手时按住的键，鼠标类是手势过程中发生的事件。"), None, cx));
         input_card = input_card
-            .child(self.setting_row("模拟进程名", self.text_input_control(&self.test_process), Some("留空表示不限。"), None, cx))
-            .child(self.setting_row("模拟完整路径", self.text_input_control(&self.test_path), Some("留空表示不限。"), None, cx))
-            .child(self.setting_row("模拟窗口标题", self.text_input_control(&self.test_title), Some("留空表示不限。"), None, cx));
+            .child(self.setting_row("模拟进程名", self.text_input_control(&self.test_process), None, None, cx))
+            .child(self.setting_row("模拟完整路径", self.text_input_control(&self.test_path), None, None, cx))
+            .child(self.setting_row("模拟窗口标题", self.text_input_control(&self.test_title), None, None, cx));
         let view_pick = view.clone();
         let pick_button = Button::new("test-pick")
             .small()
@@ -6909,7 +7923,7 @@ impl AppShell {
     fn recording_indicator(&self, cx: &App) -> gpui::AnyElement {
         let color = cx.theme().warning;
         let dot = div().size(px(10.)).rounded_full().bg(color);
-        if self.animations_enabled {
+        if self.animations_enabled && !self.self_test {
             dot.with_animation("record-pulse-dot", Animation::new(Duration::from_millis(1000)).repeat(), move |element, delta| {
                 let phase = if delta < 0.5 { delta * 2.0 } else { (1.0 - delta) * 2.0 };
                 element.opacity(0.3 + 0.7 * phase)
@@ -6940,7 +7954,7 @@ impl AppShell {
                 .page_card(cx)
                 .child(self.card_heading(
                     "录制手势",
-                    "录制中：按住实际鼠标键画，松开只预览；可直接连续画，最后一笔为准，不设超时；点「保存录制」才结束并写入草稿。",
+                    "按住鼠标键画，松开只预览；可连续画，最后一笔为准；点「保存录制」写入草稿。",
                     cx,
                 ))
                 .child(div().text_sm().text_color(theme.foreground).child(target_name));
@@ -6965,20 +7979,36 @@ impl AppShell {
                     recorded.modifiers.iter().map(|m| model::modifier_text(*m)).collect::<Vec<_>>().join("+")
                 };
                 let arrows = if recorded.stroke.is_empty() { "（空方向，只按修饰键）".to_string() } else { model::stroke_text(&recorded.stroke) };
-                card = card.child(
-                    div()
-                        .w_full()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.primary)
-                        .p_3()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("最后一笔预览（尚未写入草稿）"))
-                        .child(div().text_size(px(30.)).text_color(theme.primary).child(arrows))
-                        .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(format!("{trigger} · {mods}"))),
-                );
+                let preview = div()
+                    .w_full()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.45))
+                    .bg(theme.primary.opacity(0.07))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_none().h(px(4.)).w(px(16.)).rounded_full().bg(theme.primary))
+                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("最后一笔预览（尚未写入草稿）")),
+                    )
+                    .child(div().text_size(px(34.)).font_semibold().text_color(theme.primary).child(arrows))
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(format!("{trigger} · {mods}")));
+                let preview: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+                    preview
+                        .with_animation(format!("record-preview-{}", self.record_preview_revision), anim_normal(cx), |el, delta| {
+                            el.opacity(0.2 + 0.8 * delta).relative().top(px((1.0 - delta) * 10.0))
+                        })
+                        .into_any_element()
+                } else {
+                    preview.into_any_element()
+                };
+                card = card.child(preview);
             } else if !self.record_starting {
                 card = card.child(self.notice_box("还没有录到有效的一笔：按住鼠标键在屏幕上画出方向再松开。", theme.warning, cx));
             }
@@ -7018,7 +8048,7 @@ impl AppShell {
 
         let mut pick_card = self.page_card(cx).child(self.card_heading(
             "录制手势",
-            "点「录制这条」或「新建并录制」后直接进入录制：按住实际鼠标键画，松开只预览；可连续画，最后一笔为准，不设超时；点「保存录制」结束并把最后一笔写入草稿。",
+            "点「录制这条」或「新建并录制」直接进入录制；按住鼠标键画，松开只预览，最后一笔为准，点「保存录制」写入草稿。",
             cx,
         ));
         let target_line = target
@@ -7052,12 +8082,12 @@ impl AppShell {
                 })),
         );
         pick_card = pick_card.child(self.hint_line(
-            "点「录制这条」/「新建并录制」即进入录制，没有第二次开始按钮；录制结果只换起手键、方向与修饰键，名称/动作/作用范围/启用保持原样。",
+            "录制只改起手键、方向与修饰键；名称、动作、作用范围、启用保持原样。",
             cx,
         ));
         content = content.child(pick_card);
 
-        let mut rules_card = self.page_card(cx).child(self.card_heading("选择要录制的规则", "点一行选中目标（不会立刻开始）；再点上面的「录制这条」。", cx));
+        let mut rules_card = self.page_card(cx).child(self.card_heading("选择要录制的规则", "点一行选中目标，再点上面的「录制这条」。", cx));
         let rows = self.draft.config.gestures.len();
         let view_list = view.clone();
         let current_target = self.record_target.or(self.active_selected());
@@ -7074,28 +8104,73 @@ impl AppShell {
                         let active = current_target == Some(raw);
                         let sign = signature(rule);
                         let view_row = view_list.clone();
+                        let dark = theme.is_dark();
+                        let trigger_ink = trigger_color(rule.trigger, cx);
+                        let hover_bg = crate::theme::hover(dark);
+                        let enabled = rule.enabled;
+                        let stroke = if rule.stroke.is_empty() { "仅修饰".to_string() } else { model::stroke_text(&rule.stroke) };
                         Some(
                             div()
                                 .id(format!("record-rule-{raw}"))
                                 .role(Role::ListItem)
                                 .aria_label(format!("第 {} 条，{name}，{sign}", raw + 1))
-                                .h(px(34.))
+                                .relative()
+                                .h(px(42.))
                                 .w_full()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .px_2()
-                                .rounded(theme.radius)
+                                .gap_3()
+                                .px_3()
+                                .mb(px(2.))
+                                .rounded(px(8.))
                                 .cursor_pointer()
-                                .text_sm()
                                 .bg(if active { theme.list_active } else { gpui::transparent_black() })
+                                .border_1()
+                                .border_color(if active { theme.primary.opacity(0.55) } else { gpui::transparent_black() })
+                                .hover(move |style| style.bg(if active { theme.list_active } else { hover_bg }))
+                                .when(active, |this| {
+                                    this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
+                                })
                                 .on_click(move |_, window, cx| {
                                     view_row.update(cx, |this, cx| this.choose_record_target(raw, window, cx));
                                 })
-                                .child(div().w(px(38.)).text_size(px(12.)).text_color(theme.muted_foreground).child(format!("{}", raw + 1)))
-                                .child(div().w(px(150.)).truncate().child(name.clone()))
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(theme.muted_foreground).truncate().child(sign))
-                                .child(div().w(px(110.)).text_size(px(12.)).text_color(theme.muted_foreground).truncate().child(model::stroke_text(&rule.stroke))),
+                                .child(div().w(px(28.)).flex_none().text_size(px(11.5)).text_color(theme.muted_foreground).child(format!("{}", raw + 1)))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(20.))
+                                        .px(px(7.))
+                                        .rounded(px(5.))
+                                        .bg(trigger_ink.opacity(if dark { 0.18 } else { 0.12 }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.))
+                                        .font_semibold()
+                                        .text_color(trigger_ink)
+                                        .child(model::trigger_text(rule.trigger)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(160.))
+                                        .flex_none()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
+                                        .child(name.clone()),
+                                )
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(theme.muted_foreground).truncate().child(modifier_line(rule, cx)))
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .flex_none()
+                                        .text_right()
+                                        .truncate()
+                                        .text_size(px(16.))
+                                        .font_semibold()
+                                        .text_color(if enabled && !rule.stroke.is_empty() { theme.foreground } else { theme.muted_foreground })
+                                        .child(stroke),
+                                ),
                         )
                     })
                     .collect()
@@ -7278,15 +8353,15 @@ impl AppShell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(crate::theme::scrim(theme.is_dark()))
             .child(
                 div()
                     .w(px(460.))
                     .p_5()
                     .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(crate::theme::border_strong(theme.is_dark()))
+                    .bg(crate::theme::surface_alt(theme.is_dark()))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -7329,15 +8404,15 @@ impl AppShell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(crate::theme::scrim(theme.is_dark()))
             .child(
                 div()
                     .w(px(500.))
                     .p_5()
                     .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(crate::theme::border_strong(theme.is_dark()))
+                    .bg(crate::theme::surface_alt(theme.is_dark()))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -7377,15 +8452,15 @@ impl AppShell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(crate::theme::scrim(theme.is_dark()))
             .child(
                 div()
                     .w(px(480.))
                     .p_5()
                     .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(crate::theme::border_strong(theme.is_dark()))
+                    .bg(crate::theme::surface_alt(theme.is_dark()))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -7436,15 +8511,15 @@ impl AppShell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(crate::theme::scrim(theme.is_dark()))
             .child(
                 div()
                     .w(px(480.))
                     .p_5()
                     .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(crate::theme::border_strong(theme.is_dark()))
+                    .bg(crate::theme::surface_alt(theme.is_dark()))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -7481,15 +8556,15 @@ impl AppShell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(crate::theme::scrim(theme.is_dark()))
             .child(
                 div()
                     .w(px(500.))
                     .p_5()
                     .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(crate::theme::border_strong(theme.is_dark()))
+                    .bg(crate::theme::surface_alt(theme.is_dark()))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -7513,42 +8588,214 @@ impl AppShell {
             )
     }
 
+    pub fn run_demo_step(&mut self, demo: &str, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.draft.config.gestures.len().saturating_sub(1);
+        match (demo, step) {
+            ("gestures", 0) => self.select_raw(4.min(last), window, cx),
+            ("gestures", 1) => {
+                let key = group_key(None);
+                if self.expanded_groups.contains(&key) {
+                    self.toggle_group(key, cx);
+                }
+            }
+            ("gestures", 2) => {
+                let key = group_key(None);
+                if !self.expanded_groups.contains(&key) {
+                    self.toggle_group(key, cx);
+                }
+            }
+            ("gestures", 3) => {
+                if let Some(scene) = self.draft.config.scenes.iter().find(|scene| scene.enabled).cloned() {
+                    self.set_scene_filter(SceneFilter::Scene(scene.id), window, cx);
+                }
+            }
+            ("gestures", 4) => self.clear_gesture_filters(window, cx),
+            ("gestures", 5) => self.select_raw(1.min(last), window, cx),
+            ("scene", 0) => self.toggle_scene_manager(window, cx),
+            ("scene", 1) => {
+                let count = self.draft.config.scenes.len();
+                if count > 0 {
+                    self.select_scene((self.scene_selected + 1) % count, window, cx);
+                }
+            }
+            ("scene", 2) => {
+                let count = self.draft.config.scenes.len();
+                if count > 0 {
+                    self.select_scene((self.scene_selected + 1) % count, window, cx);
+                }
+            }
+            ("scene", 3) => {
+                if !self.draft.config.scenes.is_empty() {
+                    self.select_scene(0, window, cx);
+                }
+            }
+            ("scene", 4) => self.toggle_scene_manager(window, cx),
+            ("options", 0) => {
+                let value = self.draft.config.general.auto_start;
+                self.set_switch_field(SwitchField::AutoStart, !value, cx);
+            }
+            ("options", 1) => {
+                let value = self.draft.config.general.auto_start_elevated;
+                self.set_switch_field(SwitchField::AutoStartElevated, !value, cx);
+            }
+            ("options", 2) => {
+                let value = self.draft.config.general.auto_start_elevated;
+                self.set_switch_field(SwitchField::AutoStartElevated, !value, cx);
+            }
+            ("options", 3) => {
+                let value = self.draft.config.general.auto_start;
+                self.set_switch_field(SwitchField::AutoStart, !value, cx);
+            }
+            ("record", 0) => self.demo_record_preview(true, vec![Direction::S, Direction::E, Direction::N], cx),
+            ("record", 1) => self.demo_record_preview(true, vec![Direction::NW, Direction::N], cx),
+            ("record", 2) => self.demo_record_preview(true, vec![Direction::E], cx),
+            ("record", 3) => self.demo_record_preview(false, Vec::new(), cx),
+            ("nav", 0) => self.select_page(Page::Options, cx),
+            ("nav", 1) => self.select_page(Page::Record, cx),
+            ("nav", 2) => self.select_page(Page::ScreenEdges, cx),
+            ("nav", 3) => self.select_page(Page::Gestures, cx),
+            ("empty", 0) => {
+                self.search.update(cx, |state, cx| state.set_value("没有这条手势", window, cx));
+                self.on_search_change(window, cx);
+            }
+            ("empty", 1) => {
+                self.search.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.on_search_change(window, cx);
+            }
+            ("dialogs", 0) => {
+                self.confirm_restore = true;
+                cx.notify();
+            }
+            ("dialogs", 1) => {
+                self.confirm_restore = false;
+                cx.notify();
+            }
+            ("dialogs", 2) => {
+                self.confirm_recover_default = true;
+                cx.notify();
+            }
+            ("dialogs", 3) => {
+                self.confirm_recover_default = false;
+                self.external_conflict = Some("磁盘上的配置在草稿编辑后被其他程序修改；覆盖保存会先备份到 config.toml.bak。".to_string());
+                self.confirm_overwrite_external = true;
+                cx.notify();
+            }
+            ("dialogs", 4) => {
+                self.confirm_overwrite_external = false;
+                self.external_conflict = None;
+                self.pending_close = true;
+                self.close_followup = CloseFollowup::HideOrDestroy;
+                cx.notify();
+            }
+            ("dialogs", 5) => {
+                self.pending_close = false;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn demo_record_preview(&mut self, active: bool, stroke: Vec<Direction>, cx: &mut Context<Self>) {
+        self.record_starting = false;
+        self.record_recording = active;
+        self.record_target = Some(0);
+        self.record_note = if active { None } else { Some("演示态：未启动真实录制".to_string()) };
+        self.record_last = active.then(|| Recorded {
+            trigger: TriggerKey::Right,
+            stroke,
+            keyboard: Vec::new(),
+            mouse: None,
+            modifiers: Vec::new(),
+            frozen: false,
+            mouse_cleared: false,
+            ignored_after_freeze: false,
+        });
+        self.record_preview_revision = self.record_preview_revision.wrapping_add(1);
+        self.set_status(if active { "预览：演示状态，未启动真实录制" } else { "演示态：清除预览" }, StatusKind::Info);
+        cx.notify();
+    }
+
+    fn dialog_layer(&self, dialog: Div, id: &'static str, cx: &App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+            dialog
+                .with_animation(id, anim_normal(cx), |el, delta| el.opacity(0.25 + 0.75 * delta))
+                .into_any_element()
+        } else {
+            dialog.into_any_element()
+        }
+    }
+
     fn bottom_bar(&self, view: &Entity<Self>, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme();
+        let dark = theme.is_dark();
         let dirty = self.is_dirty();
         let enabled = self.draft.config.gestures.iter().filter(|rule| rule.enabled).count();
         let color = status_color(self.status_kind, cx);
         let locked = self.record_locked();
         let view_discard = view.clone();
         let view_save = view.clone();
+        let dot = div().flex_none().size(px(6.)).rounded_full().bg(color);
+        let saved_chip = div()
+            .flex_none()
+            .h(px(22.))
+            .px(px(8.))
+            .rounded(px(11.))
+            .bg(if dirty { theme.warning.opacity(0.14) } else { theme.success.opacity(0.13) })
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(11.))
+            .text_color(if dirty { theme.warning } else { theme.success })
+            .child(div().flex_none().size(px(5.)).rounded_full().bg(if dirty { theme.warning } else { theme.success }))
+            .child(if dirty { "有未保存的改动" } else { "已保存" });
         let bar = div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_3()
             .px_4()
-            .h(px(40.))
-            .text_size(px(12.))
+            .h(px(44.))
+            .text_size(px(11.5))
             .text_color(theme.muted_foreground)
-            .bg(theme.muted)
+            .bg(crate::theme::surface_alt(dark))
             .border_t_1()
             .border_color(theme.border)
-            .child(format!("v{VERSION}"))
-            .child(format!("手势 {} 条（启用 {enabled}）", self.draft.config.gestures.len()))
-            .when(!self.is_narrow(), |this| this.child(format!("场景 {} 个", self.draft.config.scenes.len())))
-            .child(if dirty { "有未保存的改动" } else { "已保存" })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .child(format!("v{VERSION}"))
+                    .child(div().size(px(3.)).rounded_full().bg(theme.muted_foreground.opacity(0.5)))
+                    .child(format!("手势 {} 条（启用 {enabled}）", self.draft.config.gestures.len()))
+                    .when(!self.is_narrow(), |this| {
+                        this.child(div().size(px(3.)).rounded_full().bg(theme.muted_foreground.opacity(0.5)))
+                            .child(format!("场景 {} 个", self.draft.config.scenes.len()))
+                    }),
+            )
+            .child(saved_chip)
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .text_right()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(color)
-                    .child(self.status.clone()),
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(dot)
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(color)
+                            .child(self.status.clone()),
+                    ),
             )
             .child(
                 Button::new("discard")
                     .small()
+                    .ghost()
                     .label("放弃修改")
                     .disabled(!dirty || locked)
                     .on_click(move |_, window, cx| {
@@ -7569,8 +8816,8 @@ impl AppShell {
             let duration = theme.motion.duration_normal;
             if !duration.is_zero() {
                 return bar
-                    .with_animation(("status", self.status_revision), Animation::new(duration), |el, delta| {
-                        el.opacity(0.55 + 0.45 * delta)
+                    .with_animation(("status", self.status_revision), anim_normal(cx), |el, delta| {
+                        el.opacity(0.5 + 0.5 * delta)
                     })
                     .into_any_element();
             }
@@ -7635,14 +8882,14 @@ impl Render for AppShell {
             Page::Transfer => self.transfer_page(&view, cx).into_any_element(),
             Page::Record => self.record_page(&view, cx).into_any_element(),
         };
-        // 动效：页面切换 180ms enter 淡入 + 4px 位移；自检与减少动态效果时跳过，避免不稳定
+        // 动效：换页 180ms 淡入 + 6px 上移，ease-out-quint；自检与减少动态效果时跳过
         if self.animations_enabled && !self.self_test {
             let duration = theme.motion.duration_normal;
             if !duration.is_zero() {
                 let wrapper = div().flex_1().min_h(px(0.)).h_full().overflow_hidden().child(content);
                 content = wrapper
-                    .with_animation(("page", self.page.index()), Animation::new(duration), |el, delta| {
-                        el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 4.0))
+                    .with_animation(("page", self.page.index()), Animation::new(duration).with_easing(ease_out_quint()), |el, delta| {
+                        el.opacity(0.12 + 0.88 * delta).relative().top(px((1.0 - delta) * 8.0))
                     })
                     .into_any_element();
             }
@@ -7717,9 +8964,9 @@ impl Render for AppShell {
                 div()
                     .px_4()
                     .py_2()
-                    .bg(theme.muted)
+                    .bg(theme.danger.opacity(0.10))
                     .border_t_1()
-                    .border_color(theme.danger)
+                    .border_color(theme.danger.opacity(0.45))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -7742,9 +8989,9 @@ impl Render for AppShell {
                     .py_2()
                     .text_sm()
                     .text_color(theme.danger)
-                    .bg(theme.muted)
+                    .bg(theme.danger.opacity(0.10))
                     .border_t_1()
-                    .border_color(theme.danger)
+                    .border_color(theme.danger.opacity(0.45))
                     .child(format!("配置热重载失败：{error}（已保留上一份生效配置；修复并保存后自动恢复）")),
             );
         }
@@ -7755,9 +9002,9 @@ impl Render for AppShell {
                 div()
                     .px_4()
                     .py_2()
-                    .bg(theme.muted)
+                    .bg(theme.warning.opacity(0.10))
                     .border_t_1()
-                    .border_color(theme.warning)
+                    .border_color(theme.warning.opacity(0.45))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -7787,15 +9034,15 @@ impl Render for AppShell {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(page_column);
         if self.confirm_recover_default {
-            root.child(self.recover_default_dialog(&view, cx))
+            root.child(self.dialog_layer(self.recover_default_dialog(&view, cx), "dialog-recover", cx))
         } else if self.confirm_restore {
-            root.child(self.restore_default_dialog(&view, cx))
+            root.child(self.dialog_layer(self.restore_default_dialog(&view, cx), "dialog-restore", cx))
         } else if self.confirm_screen_restore {
-            root.child(self.screen_restore_dialog(&view, cx))
+            root.child(self.dialog_layer(self.screen_restore_dialog(&view, cx), "dialog-screen-restore", cx))
         } else if self.confirm_overwrite_external {
-            root.child(self.overwrite_external_dialog(&view, cx))
+            root.child(self.dialog_layer(self.overwrite_external_dialog(&view, cx), "dialog-overwrite", cx))
         } else if self.pending_close {
-            root.child(self.close_dialog(&view, cx))
+            root.child(self.dialog_layer(self.close_dialog(&view, cx), "dialog-close", cx))
         } else {
             root
         }
@@ -7805,12 +9052,10 @@ impl Render for AppShell {
 impl AppShell {
     fn sidebar(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
-        let logo: &'static [u8] = if cx.theme().is_dark() {
-            include_bytes!("../../icons/strokeflow-inverse.svg")
-        } else {
-            include_bytes!("../../icons/strokeflow-small.svg")
-        };
+        let dark = theme.is_dark();
+        let logo: &'static [u8] = include_bytes!("../../icons/strokeflow-small.svg");
         let compact = self.is_narrow();
+        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
         let mut brand = div()
             .flex()
             .items_center()
@@ -7818,55 +9063,79 @@ impl AppShell {
             .gap_2()
             .px(if compact { px(0.) } else { px(3.) })
             .py_2()
-            .child(svg().data(logo).size(px(if compact { 22. } else { 20. })).text_color(theme.sidebar_foreground));
+            .child(svg().data(logo).size(px(if compact { 24. } else { 22. })).text_color(theme.primary));
         if !compact {
-            brand = brand.child(div().text_base().font_semibold().text_color(theme.sidebar_foreground).child("strokeflow"));
+            brand = brand.child(div().text_size(px(14.5)).font_semibold().text_color(theme.foreground).child("strokeflow"));
         }
         let mut column = div()
-            .w(px(if compact { 56. } else { 176. }))
+            .w(px(if compact { 56. } else { 180. }))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .gap_1()
-            .p(if compact { px(6.) } else { px(12.) })
+            .p(if compact { px(6.) } else { px(10.) })
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(brand)
-            .child(div().h(px(6.)));
+            .child(div().h(px(8.)));
+        let hover_bg = crate::theme::hover(dark);
         for page in Page::ALL {
             let active = self.page == page;
             let view = view.clone();
+            let active_bg: gpui::AnyElement = if active {
+                let bg = div().absolute().top_0().left_0().size_full().rounded(px(8.)).bg(theme.sidebar_primary);
+                if anim {
+                    bg.with_animation(format!("nav-active-{}", page.index()), anim_normal(cx), |el, delta| el.opacity(delta))
+                        .into_any_element()
+                } else {
+                    bg.into_any_element()
+                }
+            } else {
+                div().into_any_element()
+            };
+            let rail: gpui::AnyElement = if active {
+                let bar = div().w(px(3.)).h(px(18.)).rounded_full().bg(theme.primary);
+                if anim {
+                    bar.with_animation(format!("nav-rail-{}", page.index()), anim_normal(cx), |el, delta| {
+                        el.opacity(delta).h(px(18. * delta))
+                    })
+                    .into_any_element()
+                } else {
+                    bar.into_any_element()
+                }
+            } else {
+                div().w(px(3.)).into_any_element()
+            };
             let item = div()
                 .id(format!("nav-{}", page.id()))
+                .role(Role::Button)
+                .aria_label(page.label())
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1()
-                .px(if compact { px(0.) } else { px(12.) })
-                .py_2()
-                .rounded(theme.radius)
+                .gap_2()
+                .px(if compact { px(0.) } else { px(10.) })
+                .h(px(36.))
+                .rounded(px(8.))
                 .cursor_pointer()
-                .aria_label(page.label())
-                .bg(if active { theme.sidebar_primary } else { gpui::transparent_black() })
-                .text_sm()
+                .text_size(px(13.))
                 .text_color(if active { theme.sidebar_primary_foreground } else { theme.sidebar_foreground })
+                .hover(move |style| style.bg(hover_bg))
+                .child(active_bg)
+                .child(rail)
                 .child(
-                    div()
-                        .flex_none()
-                        .w(px(3.))
-                        .h(px(14.))
-                        .rounded(px(2.))
-                        .bg(if active { theme.primary } else { gpui::transparent_black() }),
+                    div().relative().flex_none().child(
+                        svg()
+                            .data(page_icon(page))
+                            .size(px(16.))
+                            .text_color(if active { theme.primary } else { theme.sidebar_foreground }),
+                    ),
                 )
-                .child(
-                    svg()
-                        .data(page_icon(page))
-                        .size(px(16.))
-                        .text_color(if active { theme.sidebar_primary_foreground } else { theme.sidebar_foreground }),
-                )
-                .when(!compact, |this| this.child(page.label()))
+                .when(!compact, |this| this.child(div().relative().truncate().child(page.label())))
+                .when(!active, |this| this.opacity(0.86))
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| {
                     this.select_page(page, cx);
                     let focus = this.focus_handle.clone();
@@ -7879,14 +9148,25 @@ impl AppShell {
 
     fn header(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
+        let subtitle = match self.page {
+            Page::Gestures => "按场景分组管理鼠标手势",
+            Page::ScreenEdges => "屏幕四角与边缘摩擦动作",
+            Page::Options => "通用、识别参数与轨迹显示",
+            Page::Record => "录一笔写入选中的规则",
+            Page::Test => "模拟一笔手势查看命中",
+            Page::Transfer => "配置文件导入与导出",
+            Page::About => "版本、更新与常驻进程",
+            Page::QuickStart => "三分钟上手",
+        };
         div()
             .px_5()
             .pt_4()
-            .pb_2()
+            .pb_3()
             .flex()
-            .items_center()
-            .gap_3()
-            .child(div().text_lg().font_semibold().text_color(theme.foreground).child(self.page.label()))
+            .items_baseline()
+            .gap_2()
+            .child(div().text_size(px(18.)).font_semibold().text_color(theme.foreground).child(self.page.label()))
+            .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(subtitle))
     }
 }
 
@@ -8002,6 +9282,10 @@ pub fn mount(
         recent: Vec::new(),
         dirty_rules: BTreeSet::new(),
         draft_revision: 0,
+        previous_page: start_page,
+        filter_revision: 0,
+        group_versions: BTreeMap::new(),
+        record_preview_revision: 0,
         action_input: action_input.clone(),
         scope_path: scope_path.clone(),
         scope_process: scope_process.clone(),
@@ -8052,6 +9336,8 @@ pub fn mount(
         window_width: 1200.0,
         narrow_detail: false,
         status_revision: 0,
+        option_pulse_field: None,
+        option_revision: 0,
         focus_handle: cx.focus_handle(),
         started,
         first_frame_ms: None,

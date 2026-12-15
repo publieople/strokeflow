@@ -37,6 +37,7 @@ const USAGE: &str = r#"用法：strokeflow-gpui [选项]
   --open-detail          窄窗截图时直接进入选中规则的编辑页（自测/截图用）
   --hold-ms N            N 毫秒后自动退出（截图用）
   --self-test            跑一遍导航渲染与手势列表回归自检后退出（必须配 --config）
+  --demo 名称            隔离截图演示：gestures|scene|options|record|nav（必须配 --config）
   --help                 显示这段说明"#;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +53,7 @@ struct Options {
     width: Option<f32>,
     height: Option<f32>,
     open_detail: bool,
+    demo: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -67,6 +69,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         width: None,
         height: None,
         open_detail: false,
+        demo: None,
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -97,6 +100,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--scene-manager" => options.scene_manager = true,
             "--open-detail" => options.open_detail = true,
+            "--demo" => {
+                let value = iter.next().ok_or("--demo 后面要跟一个演示名")?;
+                options.demo = Some(value.clone());
+            }
             "--width" => {
                 let value = iter.next().ok_or("--width 后面要跟像素值")?;
                 options.width = Some(value.parse().map_err(|_| format!("--width 不是数字：{value}"))?);
@@ -139,6 +146,10 @@ fn main() -> ExitCode {
     };
     if options.self_test && options.config.is_none() {
         eprintln!("--self-test 必须配 --config（用配置副本，避免动真实配置）");
+        return ExitCode::from(2);
+    }
+    if options.demo.is_some() && options.config.is_none() {
+        eprintln!("--demo 必须配 --config（用配置副本，避免动真实配置）");
         return ExitCode::from(2);
     }
 
@@ -215,6 +226,7 @@ fn main() -> ExitCode {
     let window_height = options.height.unwrap_or(780.0).max(600.0);
     let hold_ms = options.hold_ms;
     let self_test = options.self_test;
+    let demo_mode = options.demo.clone();
     let config_override = options.config.clone();
     eprintln!(
         "gpui_ready_ms={:.1} resident={resident} prewarm={prewarm}",
@@ -234,6 +246,14 @@ fn main() -> ExitCode {
     let application = if resident { application.with_quit_mode(QuitMode::Explicit) } else { application };
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        if demo_mode.is_some() {
+            // 仅隔离演示连拍：4× 慢放，便于外部截图抓到起/中/终态；同一套时长比例与缓动曲线
+            gpui_component::Theme::update(cx, |theme| {
+                theme.motion.duration_fast *= 4;
+                theme.motion.duration_normal *= 4;
+                theme.motion.duration_slow *= 4;
+            });
+        }
         let bounds = Bounds::centered(None, size(px(window_width), px(window_height)), cx);
         let opened = cx.open_window(
             WindowOptions {
@@ -293,6 +313,26 @@ fn main() -> ExitCode {
                             started.elapsed().as_secs_f64() * 1000.0,
                             strokeflow_settings_core::own_window_hwnd_value()
                         );
+                    }
+                    if let Some(demo) = demo_mode.clone() {
+                        let shell = slot_for_update.borrow().clone();
+                        if let Some(shell) = shell {
+                            eprintln!("demo_mode={demo}");
+                            async_cx.background_executor().timer(Duration::from_millis(1200)).await;
+                            for step in 0..app::demo_steps(&demo) {
+                                let demo_step = demo.clone();
+                                async_cx.update(|cx| {
+                                    if let Some(handle) = cx.windows().first().copied() {
+                                        let _ = handle.update(cx, |_, window, cx| {
+                                            shell.update(cx, |this, cx| this.run_demo_step(&demo_step, step, window, cx));
+                                        });
+                                    }
+                                    eprintln!("demo_step={step}");
+                                });
+                                async_cx.background_executor().timer(Duration::from_millis(1200)).await;
+                            }
+                            eprintln!("demo_done");
+                        }
                     }
                     if !self_test {
                         let shell = slot_for_update.borrow().clone();
@@ -493,6 +533,8 @@ mod tests {
         assert_eq!(parse(&["--config=a.toml"]).unwrap().config, Some(PathBuf::from("a.toml")));
         assert_eq!(parse(&["--hold-ms", "1500", "--no-focus", "--self-test"]).unwrap().hold_ms, Some(1500));
         assert!(parse(&["--self-test"]).unwrap().self_test);
+        assert_eq!(parse(&["--config", "a.toml", "--demo", "gestures"]).unwrap().demo.as_deref(), Some("gestures"));
+        assert!(parse(&["--demo"]).is_err());
     }
 
     #[test]
