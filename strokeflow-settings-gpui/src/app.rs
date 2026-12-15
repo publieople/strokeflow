@@ -60,12 +60,10 @@ stroke_icon!(ICON_SEARCH, r##"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4
 stroke_icon!(ICON_CHEVRON, r##"<path d="m7 10 5 5 5-5"/>"##);
 stroke_icon!(ICON_COPY, r##"<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"##);
 stroke_icon!(ICON_TRASH, r##"<path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13M10 11v5M14 11v5"/>"##);
-stroke_icon!(ICON_PLUS, r##"<path d="M12 5v14M5 12h14"/>"##);
-stroke_icon!(ICON_REFRESH, r##"<path d="M20 11a8 8 0 0 0-14-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14 4l2-2M20 20v-5h-5"/>"##);
-stroke_icon!(ICON_EXTERNAL, r##"<path d="M14 5h5v5M19 5l-8 8M9 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/>"##);
+stroke_icon!(ICON_WHEEL_UP, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 16.5V7.5M8.6 10.9 12 7.5l3.4 3.4"/>"##);
+stroke_icon!(ICON_WHEEL_DOWN, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9M8.6 13.1 12 16.5l3.4-3.4"/>"##);
+stroke_icon!(ICON_EVENT, r##"<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.6" fill="#000" stroke="none"/>"##);
 stroke_icon!(ICON_WARNING, r##"<path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 9v5M12 16.5h.01"/>"##);
-stroke_icon!(ICON_CHECK, r##"<path d="m5 12 4 4 10-10"/>"##);
-stroke_icon!(ICON_FOLDER, r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>"##);
 
 
 fn page_icon(page: Page) -> &'static [u8] {
@@ -159,9 +157,6 @@ fn scene_color(id: &str, cx: &App) -> Hsla {
 }
 
 fn direction_glyphs(stroke: &[Direction]) -> String {
-    if stroke.is_empty() {
-        return "仅修饰".to_string();
-    }
     stroke
         .iter()
         .map(|direction| match direction {
@@ -178,16 +173,172 @@ fn direction_glyphs(stroke: &[Direction]) -> String {
         .join(" ")
 }
 
-fn modifier_line(rule: &GestureRule, _cx: &App) -> String {
-    if rule.modifiers.is_empty() {
-        "无修饰键".to_string()
-    } else {
-        rule.modifiers
-            .iter()
-            .map(|modifier| model::modifier_text(*modifier))
-            .collect::<Vec<_>>()
-            .join(" + ")
+fn is_keyboard_modifier(modifier: Modifier) -> bool {
+    matches!(modifier, Modifier::Ctrl | Modifier::Alt | Modifier::Shift | Modifier::Meta)
+}
+
+fn rule_keyboard_mods(rule: &GestureRule) -> String {
+    rule.modifiers
+        .iter()
+        .filter(|modifier| is_keyboard_modifier(**modifier))
+        .map(|modifier| model::modifier_text(*modifier))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn rule_event_mods(rule: &GestureRule) -> String {
+    rule.modifiers
+        .iter()
+        .filter(|modifier| !is_keyboard_modifier(**modifier))
+        .map(|modifier| model::modifier_text(*modifier))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// 不带方向的真实组合：右键 + [键盘修饰] + 滚轮/按键事件。
+fn rule_event_text(rule: &GestureRule) -> String {
+    let mut parts = Vec::new();
+    let kbd = rule_keyboard_mods(rule);
+    if !kbd.is_empty() {
+        parts.push(kbd);
     }
+    let event = rule_event_mods(rule);
+    if !event.is_empty() {
+        parts.push(event);
+    }
+    if parts.is_empty() {
+        "无方向位移".to_string()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+/// 用于详情与无障碍：完整的起手键 + 修饰 + 事件组合。
+fn rule_combo_text(rule: &GestureRule) -> String {
+    let mut parts = vec![model::trigger_text(rule.trigger).to_string()];
+    let kbd = rule_keyboard_mods(rule);
+    if !kbd.is_empty() {
+        parts.push(kbd);
+    }
+    let event = rule_event_mods(rule);
+    if !event.is_empty() {
+        parts.push(event);
+    }
+    parts.join(" + ")
+}
+
+fn rule_event_icon(rule: &GestureRule) -> &'static [u8] {
+    if rule.modifiers.iter().any(|modifier| matches!(modifier, Modifier::WheelBackward)) {
+        ICON_WHEEL_DOWN
+    } else if rule.modifiers.iter().any(|modifier| matches!(modifier, Modifier::WheelForward)) {
+        ICON_WHEEL_UP
+    } else {
+        ICON_EVENT
+    }
+}
+
+fn direction_step(direction: Direction) -> (f32, f32) {
+    let (dx, dy): (f32, f32) = match direction {
+        Direction::N => (0.0, -1.0),
+        Direction::NE => (1.0, -1.0),
+        Direction::E => (1.0, 0.0),
+        Direction::SE => (1.0, 1.0),
+        Direction::S => (0.0, 1.0),
+        Direction::SW => (-1.0, 1.0),
+        Direction::W => (-1.0, 0.0),
+        Direction::NW => (-1.0, -1.0),
+    };
+    let len = (dx * dx + dy * dy).sqrt();
+    (dx / len, dy / len)
+}
+
+/// 把方向序列画成连续折线：起点空心圆、中间节点小点、终点实心箭头。
+fn trajectory_svg(stroke: &[Direction], width: f32, height: f32) -> Option<Vec<u8>> {
+    if stroke.is_empty() {
+        return None;
+    }
+    let mut points = vec![(0.0f32, 0.0f32)];
+    for direction in stroke {
+        let (dx, dy) = direction_step(*direction);
+        let (x, y) = *points.last().unwrap();
+        points.push((x + dx, y + dy));
+    }
+    let min_x = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let max_x = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_y = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    let big = height >= 44.0;
+    let pad = if big { 8.0 } else { 4.5 };
+    let stroke_w = if big { 2.6 } else { 2.0 };
+    let head_len = if big { 9.0 } else { 6.4 };
+    let head_half = if big { 4.6 } else { 3.4 };
+    let start_r = if big { 3.8 } else { 2.8 };
+    let inner_r = if big { 1.4 } else { 1.0 };
+    // 预留箭头长度，避免尖端被 viewBox 裁掉
+    let avail_w = (width - 2.0 * pad - head_len).max(4.0);
+    let avail_h = (height - 2.0 * pad).max(4.0);
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let scale_x = if span_x.abs() < 1e-4 { f32::INFINITY } else { avail_w / span_x };
+    let scale_y = if span_y.abs() < 1e-4 { f32::INFINITY } else { avail_h / span_y };
+    let mut scale = scale_x.min(scale_y);
+    if !scale.is_finite() {
+        scale = 1.0;
+    }
+    let offset_x = (width - span_x * scale - head_len) / 2.0 - min_x * scale;
+    let offset_y = (height - span_y * scale) / 2.0 - min_y * scale;
+    let map = |point: (f32, f32)| -> (f32, f32) { (point.0 * scale + offset_x, point.1 * scale + offset_y) };
+    let mapped: Vec<(f32, f32)> = points.into_iter().map(map).collect();
+    let count = mapped.len();
+    let last = mapped[count - 1];
+    let prev = mapped[count - 2];
+    let vx = last.0 - prev.0;
+    let vy = last.1 - prev.1;
+    let len = (vx * vx + vy * vy).sqrt().max(1e-4);
+    let ux = vx / len;
+    let uy = vy / len;
+    let base = (last.0 - ux * head_len * 0.82, last.1 - uy * head_len * 0.82);
+    let perp = (-uy, ux);
+    let left = (base.0 + perp.0 * head_half, base.1 + perp.1 * head_half);
+    let right = (base.0 - perp.0 * head_half, base.1 - perp.1 * head_half);
+    let mut line_points = mapped[..count - 1].to_vec();
+    line_points.push(base);
+    let points_attr = line_points
+        .iter()
+        .map(|p| format!("{:.2},{:.2}", p.0, p.1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut dots = String::new();
+    for point in mapped.iter().take(count - 1).skip(1) {
+        dots.push_str(&format!(
+            r##"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="#000"/>"##,
+            point.0, point.1, inner_r
+        ));
+    }
+    let start = mapped[0];
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}"><polyline points="{points_attr}" fill="none" stroke="#000" stroke-width="{stroke_w}" stroke-linecap="round" stroke-linejoin="round"/>{dots}<circle cx="{sx:.2}" cy="{sy:.2}" r="{start_r}" fill="none" stroke="#000" stroke-width="{start_w}"/><path d="M{lx:.2} {ly:.2} L{rx:.2} {ry:.2} L{tx:.2} {ty:.2} Z" fill="#000"/></svg>"##,
+        width = width,
+        height = height,
+        points_attr = points_attr,
+        dots = dots,
+        sx = start.0,
+        sy = start.1,
+        start_r = start_r,
+        start_w = stroke_w * 0.9,
+        lx = left.0,
+        ly = left.1,
+        rx = right.0,
+        ry = right.1,
+        tx = last.0,
+        ty = last.1,
+    );
+    Some(svg.into_bytes())
+}
+
+fn trajectory_view(stroke: &[Direction], width: f32, height: f32, color: Hsla) -> Option<gpui::Svg> {
+    let bytes = trajectory_svg(stroke, width, height)?;
+    Some(svg().data(&bytes).w(px(width)).h(px(height)).text_color(color))
 }
 
 fn soft_variant(active: bool, cx: &App) -> ButtonCustomVariant {
@@ -459,15 +610,15 @@ fn option_placeholder(field: TextField) -> &'static str {
 
 fn option_description(field: TextField) -> Option<&'static str> {
     match field {
-        TextField::PauseHotkey => Some("按下后暂停或继续识别手势；不设就清空。最后一个必须是主键。"),
-        TextField::DisabledApps => Some("名单里的应用里所有手势都不触发，鼠标照常使用；只按可执行文件名匹配。多个用逗号、分号或换行分隔，名字里有空格（如 My Game.exe）也原样保留。"),
-        TextField::MinSegmentPx => Some("一段方向至少要移动的像素数；实际取它与起手屏幕宽度 2.5% 的较大者。"),
-        TextField::InitialMovePx => Some("指针离开起点超过这个距离才算起手。"),
-        TextField::InitialStayTimeoutMs => Some("按下后静止这么久再移动，就还原成普通拖拽；0 表示关闭。"),
-        TextField::StayTimeoutMs => Some("手势中途静止这么久就取消这次手势；0 表示关闭。"),
-        TextField::Fuzz => Some("允许划出来的方向与规则不同的个数；0 表示必须完全一致。"),
+        TextField::PauseHotkey => Some("按下暂停或继续识别；留空清空，最后须为主键。"),
+        TextField::DisabledApps => Some("名单内应用不触发手势，鼠标照常；按可执行文件名匹配，支持逗号、分号或换行分隔。"),
+        TextField::MinSegmentPx => Some("一段方向的最短像素；实际取它与屏幕宽度 2.5% 的较大者。"),
+        TextField::InitialMovePx => Some("离开起点超过此距离才算起手。"),
+        TextField::InitialStayTimeoutMs => Some("按下后静止超过此时长再移动按普通拖拽处理；0 关闭。"),
+        TextField::StayTimeoutMs => Some("中途静止超过此时长取消；0 关闭。"),
+        TextField::Fuzz => Some("允许方向差异的步数；0 表示必须完全一致。"),
         TextField::ColorRight | TextField::ColorMiddle | TextField::ColorX | TextField::ColorUnrecognized => {
-            Some("写成 #RRGGBB 或 #RRGGBBAA；X1 与 X2 共用一个颜色。")
+            Some("格式 #RRGGBB 或 #RRGGBBAA；X1/X2 共用颜色。")
         }
     }
 }
@@ -725,6 +876,12 @@ pub fn demo_steps(name: &str) -> usize {
         "nav" => 4,
         "empty" => 2,
         "dialogs" => 6,
+        "lastscene" => 3,
+        "reel-select" => 4,
+        "reel-group" => 4,
+        "reel-filter" => 5,
+        "reel-nav" => 3,
+        "reel-record" => 4,
         _ => 0,
     }
 }
@@ -831,6 +988,8 @@ pub struct AppShell {
     expanded_groups: BTreeSet<String>,
     animations_enabled: bool,
     scene_manager_open: bool,
+    scene_menu_open: bool,
+    detail_scene_menu_open: bool,
     scene_selected: usize,
     scene_match_selected: usize,
     scene_inputs: Vec<(ScopeField, Entity<InputState>)>,
@@ -1024,7 +1183,7 @@ impl AppShell {
     }
 
     fn detail_width(&self) -> f32 {
-        if self.is_medium() { 320.0 } else { 360.0 }
+        if self.is_medium() { 340.0 } else { 380.0 }
     }
 
     /// 草稿内容变了：递增修订号并让所有未完成的二次确认（导入/覆盖）失效。
@@ -1132,6 +1291,7 @@ impl AppShell {
         let text = rule.name.clone().unwrap_or_default();
         let label = if text.trim().is_empty() { "未命名".to_string() } else { text.clone() };
         self.draft.select(Some(raw));
+        self.detail_scene_menu_open = false;
         self.name.update(cx, |state, cx| state.set_value(text, window, cx));
         self.sync_rule_editor_inputs(window, cx);
         if let Some(position) = self.display_position(raw) {
@@ -1171,15 +1331,33 @@ impl AppShell {
         }
     }
 
+    fn toggle_scene_menu(&mut self, cx: &mut Context<Self>) {
+        self.scene_menu_open = !self.scene_menu_open;
+        cx.notify();
+    }
+
     fn set_scene_filter(&mut self, filter: SceneFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.scene_menu_open = false;
         if self.scene_filter == filter {
+            cx.notify();
             return;
         }
         self.scene_filter = filter;
         self.clear_selection_if_hidden(window, cx);
         self.filter_revision = self.filter_revision.wrapping_add(1);
         let count = self.visible().len();
-        self.set_status(format!("场景筛选：{}（{count} 条）", self.scene_filter.label()), StatusKind::Info);
+        let label = match &self.scene_filter {
+            SceneFilter::Scene(id) => self
+                .draft
+                .config
+                .scenes
+                .iter()
+                .find(|scene| &scene.id == id)
+                .map(|scene| if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() })
+                .unwrap_or_else(|| id.clone()),
+            other => other.label(),
+        };
+        self.set_status(format!("场景筛选：{label}（{count} 条）"), StatusKind::Info);
         cx.notify();
     }
 
@@ -5010,8 +5188,8 @@ impl AppShell {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_size(px(15.)).font_semibold().text_color(theme.foreground).child(title.to_string()))
-            .child(div().w_full().min_w(px(0.)).whitespace_normal().text_size(px(11.5)).text_color(theme.muted_foreground).child(description.to_string()))
+            .child(div().text_size(px(15.5)).font_semibold().text_color(theme.foreground).child(title.to_string()))
+            .child(div().w_full().min_w(px(0.)).whitespace_normal().text_size(px(12.5)).text_color(theme.muted_foreground).child(description.to_string()))
     }
 
     fn section_heading(&self, title: &str, cx: &App) -> Div {
@@ -5020,8 +5198,8 @@ impl AppShell {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().w(px(3.)).h(px(12.)).rounded(px(2.)).bg(theme.primary))
-            .child(div().text_size(px(12.)).font_semibold().text_color(theme.foreground).child(title.to_string()))
+            .child(div().w(px(3.)).h(px(13.)).rounded(px(2.)).bg(theme.primary))
+            .child(div().text_size(px(13.)).font_semibold().text_color(theme.foreground).child(title.to_string()))
     }
 
     fn notice_box(&self, text: impl Into<String>, color: Hsla, cx: &App) -> Div {
@@ -5037,7 +5215,7 @@ impl AppShell {
             .bg(color.opacity(alpha))
             .px_3()
             .py_2()
-            .text_size(px(12.))
+            .text_size(px(12.5))
             .text_color(color)
             .child(text.into())
     }
@@ -5047,7 +5225,7 @@ impl AppShell {
             .w_full()
             .min_w(px(0.))
             .whitespace_normal()
-            .text_size(px(11.5))
+            .text_size(px(12.5))
             .text_color(cx.theme().muted_foreground)
             .child(text.to_string())
     }
@@ -5068,7 +5246,7 @@ impl AppShell {
                     .w_full()
                     .min_w(px(0.))
                     .whitespace_normal()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .text_color(theme.muted_foreground)
                     .child(description.to_string()),
             );
@@ -5082,7 +5260,7 @@ impl AppShell {
             .items_start()
             .gap_3()
             .py_1()
-            .child(div().w(px(176.)).flex_none().pt(px(6.)).text_size(px(12.5)).text_color(theme.foreground.opacity(0.92)).child(label.to_string()))
+            .child(div().w(px(176.)).flex_none().pt(px(6.)).text_size(px(13.)).text_color(theme.foreground).child(label.to_string()))
             .child(right)
     }
 
@@ -5172,25 +5350,83 @@ impl AppShell {
         row
     }
 
-    // ── 渲染：手势页 ────────────────────────────────────────────
-
-    fn scene_chip(
+    fn scene_menu_item(
         &self,
         view: &Entity<Self>,
         id: String,
         label: &str,
         count: usize,
+        selected: bool,
+        dot: Hsla,
+        disabled: bool,
         filter: SceneFilter,
         cx: &App,
     ) -> impl IntoElement {
-        let active = self.scene_filter == filter;
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let hover_bg = crate::theme::hover(dark);
         let view = view.clone();
         let click_filter = filter;
-        let button = soft_button(id, format!("{label}  {count}"), active, cx);
-        button.on_click(move |_, window, cx| {
-            let filter = click_filter.clone();
-            view.update(cx, |this, cx| this.set_scene_filter(filter, window, cx));
-        })
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(format!("{label}，{count} 条{}", if selected { "，当前筛选" } else { "" }))
+            .relative()
+            .w(px(204.))
+            .h(px(34.))
+            .px_2()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(if selected { theme.list_active } else { gpui::transparent_black() })
+            .border_1()
+            .border_color(if selected { theme.primary.opacity(0.55) } else { gpui::transparent_black() })
+            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
+            .when(selected, |this| {
+                this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
+            })
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(if disabled { theme.muted_foreground } else { dot }))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_semibold()
+                    .text_color(if selected {
+                        theme.accent_foreground
+                    } else if disabled {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .child(label.to_string()),
+            )
+            .when(disabled, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(theme.muted_foreground)
+                        .child("停用"),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(if selected { theme.accent_foreground } else { theme.muted_foreground })
+                    .child(format!("{count}")),
+            )
+            .on_click(move |_, window, cx| {
+                let filter = click_filter.clone();
+                view.update(cx, |this, cx| {
+                    this.scene_menu_open = false;
+                    this.set_scene_filter(filter, window, cx);
+                });
+            })
     }
 
     fn gestures_toolbar(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
@@ -5200,21 +5436,22 @@ impl AppShell {
         let total = self.draft.config.gestures.len();
         let has_selection = self.visible_selected().is_some();
         let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
+        let global_count = self.draft.config.gestures.iter().filter(|rule| rule.scene.is_none()).count();
 
         let view_add = view.clone();
         let view_copy = view.clone();
         let view_delete = view.clone();
         let count_badge = div()
-            .h(px(26.))
-            .px_2()
-            .rounded(px(13.))
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(14.))
             .border_1()
             .border_color(theme.border)
             .bg(crate::theme::surface_alt(dark))
             .flex()
             .items_center()
-            .text_size(px(11.5))
-            .text_color(theme.muted_foreground)
+            .text_size(px(12.))
+            .text_color(theme.secondary_foreground)
             .child(format!("{} / {} 条", visible.len(), total));
         let count_badge: gpui::AnyElement = if anim && self.filter_revision > 0 {
             count_badge
@@ -5225,31 +5462,100 @@ impl AppShell {
         } else {
             count_badge.into_any_element()
         };
-        let row = div()
+
+        let view_scene = view.clone();
+        let scene_manager_button = Button::new("scene-manager-toggle")
+            .small()
+            .ghost()
+            .label(if self.scene_manager_open { "关闭场景" } else { "场景管理" })
+            .on_click(move |_, window, cx| {
+                view_scene.update(cx, |this, cx| this.toggle_scene_manager(window, cx));
+            });
+        let view_restore = view.clone();
+        let restore_button = Button::new("restore-default")
+            .small()
+            .ghost()
+            .label("恢复默认")
+            .on_click(move |_, _window, cx| {
+                view_restore.update(cx, |this, cx| {
+                    this.confirm_restore = true;
+                    this.set_status("确认恢复默认手势？确认后只写草稿，仍可放弃修改", StatusKind::Warn);
+                    cx.notify();
+                });
+            });
+        let row1 = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.search).cleanable(true).w_full()))
+            .child(div().flex_1().min_w(px(170.)).child(Input::new(&self.search).cleanable(true).w_full()))
             .child(count_badge)
-            .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
-            .child(Button::new("rule-add").small().primary().label("＋ 新增").on_click(move |_, window, cx| {
-                view_add.update(cx, |this, cx| this.start_new_rule_recording(window, cx));
-            }))
             .child(
-                soft_button("rule-copy", "复制", false, cx)
-                    .disabled(!has_selection)
+                Button::new("rule-add")
+                    .small()
+                    .primary()
+                    .label("＋ 新增")
                     .on_click(move |_, window, cx| {
-                        view_copy.update(cx, |this, cx| this.copy_rule(window, cx));
+                        view_add.update(cx, |this, cx| this.start_new_rule_recording(window, cx));
                     }),
             )
-            .child(
-                soft_button("rule-delete", "删除", false, cx)
-                    .disabled(!has_selection)
-                    .on_click(move |_, window, cx| {
-                        view_delete.update(cx, |this, cx| this.delete_rule(window, cx));
-                    }),
-            )
-            .child(div().w(px(1.)).h(px(20.)).bg(theme.border));
+            .child(scene_manager_button)
+            .child(restore_button);
+
+        let (filter_label, filter_count, filter_dot) = match &self.scene_filter {
+            SceneFilter::All => ("全部".to_string(), total, theme.primary),
+            SceneFilter::Global => ("全局".to_string(), global_count, theme.muted_foreground),
+            SceneFilter::Scene(id) => {
+                let count = self.draft.config.gestures.iter().filter(|rule| rule.scene.as_deref() == Some(id.as_str())).count();
+                let (label, disabled) = match self.draft.config.scenes.iter().find(|scene| &scene.id == id) {
+                    Some(scene) => (
+                        if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() },
+                        !scene.enabled,
+                    ),
+                    None => (format!("{id}（不存在）"), true),
+                };
+                (label, count, if disabled { theme.muted_foreground } else { scene_color(id, cx) })
+            }
+        };
+        let filter_active = self.scene_filter != SceneFilter::All;
+        let chevron = icon(ICON_CHEVRON, 14., theme.muted_foreground);
+        let chevron: gpui::AnyElement = if anim {
+            let open = self.scene_menu_open;
+            let start = if open { 0.0 } else { std::f32::consts::PI };
+            let end = if open { std::f32::consts::PI } else { 0.0 };
+            chevron
+                .with_animation(format!("scene-menu-chevron-{}", open as u8), anim_fast(cx), move |el, delta| {
+                    el.with_transformation(Transformation::rotate(radians(start + (end - start) * delta)))
+                })
+                .into_any_element()
+        } else {
+            chevron
+                .with_transformation(Transformation::rotate(radians(if self.scene_menu_open { std::f32::consts::PI } else { 0.0 })))
+                .into_any_element()
+        };
+        let view_menu = view.clone();
+        let scene_filter_button = div()
+            .id("scene-filter-button")
+            .role(Role::Button)
+            .aria_label(format!("按场景筛选，当前 {filter_label}，{filter_count} 条"))
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if filter_active || self.scene_menu_open { theme.primary.opacity(0.65) } else { theme.border })
+            .bg(if filter_active || self.scene_menu_open { theme.list_active } else { crate::theme::surface_alt(dark) })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .hover(move |style| style.bg(crate::theme::hover(dark)))
+            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("场景"))
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(filter_dot))
+            .child(div().text_size(px(12.5)).font_semibold().text_color(theme.foreground).child(filter_label))
+            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(format!("{filter_count}")))
+            .child(chevron)
+            .on_click(move |_, _window, cx| {
+                view_menu.update(cx, |this, cx| this.toggle_scene_menu(cx));
+            });
 
         let mut sort_group = div()
             .flex()
@@ -5262,7 +5568,7 @@ impl AppShell {
             .border_1()
             .border_color(theme.border)
             .bg(crate::theme::inset(dark))
-            .child(div().px_2().text_size(px(11.)).text_color(theme.muted_foreground).child("排序"));
+            .child(div().px_2().text_size(px(11.5)).text_color(theme.muted_foreground).child("排序"));
         for (index, mode) in SortMode::ALL.iter().enumerate() {
             let mode = *mode;
             let active = self.sort_mode == mode;
@@ -5273,60 +5579,119 @@ impl AppShell {
                 view_sort.update(cx, |this, cx| this.set_sort(mode, cx));
             }));
         }
-
-        let mut chips = div()
-            .id("scene-chips-scroll")
+        let row2 = div()
             .flex()
-            .flex_1()
-            .min_w(px(0.))
             .items_center()
-            .gap_1()
-            .h(px(32.))
-            .overflow_x_scroll()
-            .whitespace_nowrap();
-        let global_count = self.draft.config.gestures.iter().filter(|rule| rule.scene.is_none()).count();
-        chips = chips
-            .child(div().flex_none().child(self.scene_chip(view, "scene-all".into(), "全部", total, SceneFilter::All, cx)))
-            .child(div().flex_none().child(self.scene_chip(
+            .gap_2()
+            .child(scene_filter_button)
+            .child(sort_group)
+            .child(div().flex_1())
+            .child(
+                Button::new("rule-copy")
+                    .small()
+                    .ghost()
+                    .label("复制")
+                    .disabled(!has_selection)
+                    .on_click(move |_, window, cx| {
+                        view_copy.update(cx, |this, cx| this.copy_rule(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("rule-delete")
+                    .small()
+                    .ghost()
+                    .label("删除")
+                    .disabled(!has_selection)
+                    .on_click(move |_, window, cx| {
+                        view_delete.update(cx, |this, cx| this.delete_rule(window, cx));
+                    }),
+            );
+
+        let mut menu_items = div().flex().flex_wrap().gap_1().w_full();
+        menu_items = menu_items
+            .child(self.scene_menu_item(
+                view,
+                "scene-all".into(),
+                "全部",
+                total,
+                self.scene_filter == SceneFilter::All,
+                theme.primary,
+                false,
+                SceneFilter::All,
+                cx,
+            ))
+            .child(self.scene_menu_item(
                 view,
                 "scene-global".into(),
                 "全局",
                 global_count,
+                self.scene_filter == SceneFilter::Global,
+                theme.muted_foreground,
+                false,
                 SceneFilter::Global,
                 cx,
-            )));
+            ));
         for (index, scene) in self.draft.config.scenes.iter().enumerate() {
             let count = self.draft.config.gestures.iter().filter(|rule| rule.scene.as_deref() == Some(scene.id.as_str())).count();
             let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
-            let label = if scene.enabled { name } else { format!("{name}停用") };
-            chips = chips.child(div().flex_none().child(self.scene_chip(
+            let selected = matches!(&self.scene_filter, SceneFilter::Scene(id) if id == &scene.id);
+            menu_items = menu_items.child(self.scene_menu_item(
                 view,
                 format!("scene-{index}"),
-                &label,
+                &name,
                 count,
+                selected,
+                scene_color(&scene.id, cx),
+                !scene.enabled,
                 SceneFilter::Scene(scene.id.clone()),
                 cx,
-            )));
+            ));
         }
-
-        let view_scene = view.clone();
-        let scene_button = soft_button(
-            "scene-manager-toggle",
-            if self.scene_manager_open { "关闭场景" } else { "场景管理" },
-            self.scene_manager_open,
-            cx,
-        )
-        .on_click(move |_, window, cx| {
-            view_scene.update(cx, |this, cx| this.toggle_scene_manager(window, cx));
-        });
-        let view_restore = view.clone();
-        let restore_button = soft_button("restore-default", "恢复默认", false, cx).on_click(move |_, _window, cx| {
-            view_restore.update(cx, |this, cx| {
-                this.confirm_restore = true;
-                this.set_status("确认恢复默认手势？确认后只写草稿，仍可放弃修改", StatusKind::Warn);
-                cx.notify();
-            });
-        });
+        let scene_menu: gpui::AnyElement = if self.scene_menu_open {
+            let panel = div()
+                .w_full()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(crate::theme::border_strong(dark))
+                .bg(theme.muted)
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(12.)).font_semibold().text_color(theme.foreground).child("按场景筛选"))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{} 个场景 · 点一项切换", self.draft.config.scenes.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("scene-menu-scroll")
+                        .w_full()
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .child(menu_items),
+                );
+            let panel: gpui::AnyElement = if anim && !theme.motion.duration_normal.is_zero() {
+                panel
+                    .with_animation(format!("scene-menu-panel-{}", self.scene_menu_open as u8), anim_normal(cx), |el, delta| {
+                        el.opacity(0.4 + 0.6 * delta).relative().top(px((1.0 - delta) * 6.0))
+                    })
+                    .into_any_element()
+            } else {
+                panel.into_any_element()
+            };
+            panel
+        } else {
+            div().into_any_element()
+        };
 
         div()
             .px_5()
@@ -5338,15 +5703,9 @@ impl AppShell {
             .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
-            .child(row.child(scene_button).child(restore_button))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(sort_group)
-                    .child(chips),
-            )
+            .child(row1)
+            .child(row2)
+            .child(scene_menu)
     }
 
     fn gestures_list(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -5361,9 +5720,9 @@ impl AppShell {
         let name_counts = std::rc::Rc::new(name_counts);
         let medium = self.is_medium();
         let narrow = self.is_narrow();
-        let row_height = if medium { 52. } else { 56. };
-        let gesture_w = if narrow { 112. } else if medium { 124. } else { 146. };
-        let scope_w = if narrow { 104. } else if medium { 116. } else { 148. };
+        let row_height = if narrow { 60. } else if medium { 62. } else { 64. };
+        let gesture_w = if narrow { 150. } else if medium { 172. } else { 196. };
+        let scope_w = if narrow { 96. } else if medium { 108. } else { 132. };
         let actions_w = if medium { 0. } else { 66. };
         let empty = count == 0;
         let filter_active = !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All;
@@ -5470,11 +5829,13 @@ impl AppShell {
                                             .h(px(row_height))
                                             .w_full()
                                             .px(px(10.))
-                                            .py(px(6.))
+                                            .flex()
+                                            .items_center()
                                             .child(
                                                 div()
                                                     .id(format!("gesture-group-inner-{key}"))
-                                                    .size_full()
+                                                    .w_full()
+                                                    .h(px(42.))
                                                     .flex()
                                                     .items_center()
                                                     .gap_2()
@@ -5540,10 +5901,10 @@ impl AppShell {
                                     let rename_input = this.rename_input.clone();
                                     let rule_name = rule.name.clone().unwrap_or_default();
                                     let display_name = if rule_name.trim().is_empty() { "未命名".to_string() } else { rule_name.clone() };
-                                    let glyph = direction_glyphs(&rule.stroke);
-                                    let sign = signature(rule);
                                     let scope = compact_scope(rule, &this.draft.config);
                                     let action = model::action_text(&rule.action);
+                                    let action_value = model::action_value(&rule.action);
+                                    let combo_label = rule_combo_text(rule);
                                     let enabled = rule.enabled;
                                     let trigger_ink = trigger_color(rule.trigger, cx);
                                     let kind = action_kind_of(&rule.action);
@@ -5567,7 +5928,7 @@ impl AppShell {
                                         },
                                         None => ("全局".to_string(), theme.muted_foreground, false),
                                     };
-                                    let aria = format!("{display_name}；{sign}；{scope}；{action}");
+                                    let aria = format!("{display_name}；{combo_label}；{scope}；{action}");
                                     let hover_bg = crate::theme::hover(dark);
                                     let mut row_el = div()
                                         .id(format!("gesture-row-{raw}"))
@@ -5658,70 +6019,105 @@ impl AppShell {
                                             row_el = row_el.child(bg);
                                         }
                                     }
-                                    let mut content_row = div()
-                                        .w(px(gesture_w))
+                                    let has_stroke = !rule.stroke.is_empty();
+                                    let trigger_pill = div()
                                         .flex_none()
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(trigger_ink.opacity(if dark { if enabled { 0.20 } else { 0.12 } } else { 0.12 }))
                                         .flex()
-                                        .flex_col()
-                                        .gap_1()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(if enabled { trigger_ink } else { theme.muted_foreground }))
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .h(px(20.))
-                                                        .px(px(7.))
-                                                        .rounded(px(5.))
-                                                        .bg(trigger_ink.opacity(if dark { 0.18 } else { 0.12 }))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(trigger_ink))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .font_semibold()
-                                                                .text_color(trigger_ink)
-                                                                .child(model::trigger_text(rule.trigger)),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .min_w(px(0.))
-                                                        .truncate()
-                                                        .text_size(px(17.))
-                                                        .font_semibold()
-                                                        .text_color(if enabled && !rule.stroke.is_empty() {
-                                                            theme.foreground
-                                                        } else {
-                                                            theme.muted_foreground
-                                                        })
-                                                        .child(glyph),
-                                                ),
-                                        )
-                                        .when(!rule.modifiers.is_empty(), |this| {
-                                            this.child(
+                                                .text_size(px(11.5))
+                                                .font_semibold()
+                                                .text_color(if enabled { trigger_ink } else { theme.muted_foreground })
+                                                .child(model::trigger_text(rule.trigger)),
+                                        );
+                                    let content_row = if has_stroke {
+                                        let mods = [rule_keyboard_mods(rule), rule_event_mods(rule)]
+                                            .into_iter()
+                                            .filter(|text| !text.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join(" + ");
+                                        let traj_color = if active {
+                                            theme.accent_foreground
+                                        } else if enabled {
+                                            theme.foreground.opacity(0.94)
+                                        } else {
+                                            theme.muted_foreground
+                                        };
+                                        let mut top = div().flex().items_center().gap(px(6.)).child(trigger_pill);
+                                        if !mods.is_empty() {
+                                            top = top.child(
                                                 div()
                                                     .min_w(px(0.))
                                                     .truncate()
-                                                    .text_size(px(10.5))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(modifier_line(rule, cx)),
+                                                    .text_size(px(12.))
+                                                    .text_color(if enabled { theme.secondary_foreground } else { theme.muted_foreground })
+                                                    .child(mods),
+                                            );
+                                        }
+                                        let mut bottom = div().flex().items_center().gap(px(6.));
+                                        if let Some(traj) = trajectory_view(&rule.stroke, 52., 24., traj_color) {
+                                            bottom = bottom.child(div().flex_none().child(traj));
+                                        }
+                                        bottom = bottom.child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_semibold()
+                                                .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
+                                                .child(direction_glyphs(&rule.stroke)),
+                                        );
+                                        div()
+                                            .w(px(gesture_w))
+                                            .flex_none()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.))
+                                            .child(top)
+                                            .child(bottom)
+                                    } else {
+                                        let event_label = rule_event_text(rule);
+                                        div()
+                                            .w(px(gesture_w))
+                                            .flex_none()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.))
+                                            .child(div().flex().items_center().gap_1().child(trigger_pill))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(icon(
+                                                        rule_event_icon(rule),
+                                                        15.,
+                                                        if enabled { theme.info } else { theme.muted_foreground },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w(px(0.))
+                                                            .truncate()
+                                                            .text_size(px(12.5))
+                                                            .font_semibold()
+                                                            .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
+                                                            .child(event_label),
+                                                    ),
                                             )
-                                        });
-                                    if !enabled {
-                                        content_row = content_row.opacity(0.62);
-                                    }
+                                    };
                                     let main_col = div()
                                         .flex_1()
                                         .min_w(px(96.))
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
-                                        .when(!enabled, |this| this.opacity(0.62))
+                                        .gap(px(5.))
                                         .child(
                                             div()
                                                 .min_w(px(0.))
@@ -5738,8 +6134,9 @@ impl AppShell {
                                                     div()
                                                         .min_w(px(0.))
                                                         .truncate()
-                                                        .text_size(px(13.5))
+                                                        .text_size(px(14.))
                                                         .font_semibold()
+                                                        .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
                                                         .child(display_name)
                                                         .into_any_element()
                                                 })
@@ -5775,13 +6172,13 @@ impl AppShell {
                                                 .child(
                                                     div()
                                                         .flex_none()
-                                                        .h(px(18.))
+                                                        .h(px(19.))
                                                         .px(px(6.))
-                                                        .rounded(px(4.))
-                                                        .bg(kind_ink.opacity(if dark { 0.16 } else { 0.10 }))
+                                                        .rounded(px(5.))
+                                                        .bg(kind_ink.opacity(if dark { 0.18 } else { 0.12 }))
                                                         .flex()
                                                         .items_center()
-                                                        .text_size(px(10.5))
+                                                        .text_size(px(11.))
                                                         .font_semibold()
                                                         .text_color(kind_ink)
                                                         .child(action_label_short(kind)),
@@ -5790,9 +6187,9 @@ impl AppShell {
                                                     div()
                                                         .min_w(px(0.))
                                                         .truncate()
-                                                        .text_size(px(11.5))
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(action),
+                                                        .text_size(px(12.5))
+                                                        .text_color(if enabled { theme.secondary_foreground } else { theme.muted_foreground })
+                                                        .child(action_value),
                                                 ),
                                         );
                                     let scope_chip = div()
@@ -5803,9 +6200,9 @@ impl AppShell {
                                         .child(
                                             div()
                                                 .max_w(px(scope_w))
-                                                .h(px(22.))
+                                                .h(px(24.))
                                                 .px(px(8.))
-                                                .rounded(px(11.))
+                                                .rounded(px(12.))
                                                 .when(rule.scene.is_some(), |this| {
                                                     this.bg(scene_ink.opacity(if dark { 0.14 } else { 0.10 }))
                                                         .border_1()
@@ -5825,7 +6222,7 @@ impl AppShell {
                                                     div()
                                                         .min_w(px(0.))
                                                         .truncate()
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(12.))
                                                         .text_color(if scene_disabled {
                                                             theme.muted_foreground
                                                         } else if rule.scene.is_some() {
@@ -5945,15 +6342,16 @@ impl AppShell {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(32.))
+            .h(px(34.))
             .px(px(12.))
             .pr(px(10.))
             .bg(crate::theme::inset(dark))
             .border_b_1()
             .border_color(theme.border)
-            .text_size(px(11.))
+            .text_size(px(11.5))
+            .font_semibold()
             .text_color(theme.muted_foreground)
-            .child(div().w(px(gesture_w)).flex_none().child("触发 / 方向"))
+            .child(div().w(px(gesture_w)).flex_none().child("手势 / 轨迹"))
             .child(div().flex_1().min_w(px(96.)).child("名称 / 动作"))
             .child(div().w(px(scope_w)).flex_none().child("作用范围"))
             .when(actions_w > 0., |this| this.child(div().w(px(actions_w)).flex_none()))
@@ -6028,12 +6426,15 @@ impl AppShell {
             },
             None => ("全局".to_string(), theme.muted_foreground, false),
         };
-        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
 
+        let has_stroke = !rule.stroke.is_empty();
+        let action_value = model::action_value(&rule.action);
+        let action_kind = action_kind_of(&rule.action);
+        let action_ink = action_color(action_kind, cx);
         let mut header = div()
             .px_5()
             .pt_4()
-            .pb_3()
+            .pb_4()
             .flex()
             .flex_col()
             .gap_3()
@@ -6075,45 +6476,45 @@ impl AppShell {
                             .gap_2()
                             .child(
                                 div()
-                                    .h(px(22.))
+                                    .h(px(24.))
                                     .px_2()
                                     .rounded(px(6.))
                                     .bg(crate::theme::inset(dark))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.muted_foreground)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.secondary_foreground)
                                     .child(format!("第 {} 条", raw + 1)),
                             )
                             .child(
                                 div()
-                                    .h(px(22.))
+                                    .h(px(24.))
                                     .px_2()
                                     .rounded(px(6.))
                                     .bg(if rule.scene.is_some() {
-                                        scene_ink.opacity(if dark { 0.14 } else { 0.10 })
+                                        scene_ink.opacity(if dark { 0.16 } else { 0.10 })
                                     } else {
                                         crate::theme::inset(dark)
                                     })
                                     .border_1()
                                     .border_color(if rule.scene.is_some() {
-                                        scene_ink.opacity(0.3)
+                                        scene_ink.opacity(0.32)
                                     } else {
                                         theme.border
                                     })
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(div().size(px(5.)).rounded_full().bg(if scene_disabled { theme.muted_foreground } else { scene_ink }))
+                                    .child(div().size(px(6.)).rounded_full().bg(if scene_disabled { theme.muted_foreground } else { scene_ink }))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .text_color(if scene_disabled {
                                                 theme.muted_foreground
                                             } else if rule.scene.is_some() {
                                                 scene_ink
                                             } else {
-                                                theme.muted_foreground
+                                                theme.secondary_foreground
                                             })
                                             .child(scene_label.clone()),
                                     ),
@@ -6124,9 +6525,9 @@ impl AppShell {
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .text_color(theme.warning)
-                                        .child(div().size(px(5.)).rounded_full().bg(theme.warning))
+                                        .child(div().size(px(6.)).rounded_full().bg(theme.warning))
                                         .child("未保存"),
                                 )
                             }),
@@ -6136,7 +6537,7 @@ impl AppShell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("启用"))
+                            .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("启用"))
                             .child(
                                 Switch::new("detail-enabled").checked(rule.enabled).on_change(move |checked, _window, cx| {
                                     let checked = *checked;
@@ -6150,75 +6551,145 @@ impl AppShell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("手势名"))
+                    .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("手势名"))
                     .child(Input::new(&self.name).cleanable(true).w_full()),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_3()
-                    .p(px(12.))
-                    .rounded(px(10.))
+                    .p(px(14.))
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(crate::theme::border_strong(dark))
                     .bg(crate::theme::inset(dark))
                     .child(
                         div()
-                            .h(px(30.))
-                            .px_2()
-                            .rounded(px(8.))
-                            .bg(trigger_ink.opacity(if dark { 0.18 } else { 0.12 }))
                             .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().size(px(7.)).rounded_full().bg(trigger_ink))
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .font_semibold()
-                                    .text_color(trigger_ink)
-                                    .child(model::trigger_text(rule.trigger)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(20.))
-                                    .font_semibold()
-                                    .text_color(if rule.stroke.is_empty() { theme.muted_foreground } else { theme.foreground })
-                                    .child(if rule.stroke.is_empty() { "仅修饰键".to_string() } else { direction_glyphs(&rule.stroke) }),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .h(px(32.))
+                                                    .px(px(10.))
+                                                    .rounded(px(8.))
+                                                    .bg(trigger_ink.opacity(if dark { 0.20 } else { 0.12 }))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(div().size(px(7.)).rounded_full().bg(trigger_ink))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_semibold()
+                                                            .text_color(trigger_ink)
+                                                            .child(model::trigger_text(rule.trigger)),
+                                                    ),
+                                            )
+                                            .child({
+                                                let kbd = rule_keyboard_mods(&rule);
+                                                let event = rule_event_mods(&rule);
+                                                let mut parts: Vec<String> = Vec::new();
+                                                if !kbd.is_empty() {
+                                                    parts.push(kbd);
+                                                }
+                                                if !event.is_empty() {
+                                                    parts.push(event);
+                                                }
+                                                let suffix = parts.join(" + ");
+                                                if suffix.is_empty() {
+                                                    div().into_any_element()
+                                                } else {
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_semibold()
+                                                        .text_color(if has_stroke { theme.foreground } else { theme.info })
+                                                        .whitespace_normal()
+                                                        .child(suffix)
+                                                        .into_any_element()
+                                                }
+                                            }),
+                                    )
+                                    .child(if has_stroke {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                trajectory_view(&rule.stroke, 144., 62., if rule.enabled { theme.primary } else { theme.muted_foreground })
+                                                    .map(|trajectory| div().flex_none().child(trajectory).into_any_element())
+                                                    .unwrap_or_else(|| div().into_any_element()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(div().text_size(px(11.5)).text_color(theme.secondary_foreground).child("方向序列（起 → 终）"))
+                                                    .child(
+                                                        div()
+                                                            .min_w(px(0.))
+                                                            .whitespace_normal()
+                                                            .text_size(px(15.5))
+                                                            .font_semibold()
+                                                            .text_color(theme.foreground)
+                                                            .child(direction_glyphs(&rule.stroke)),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(icon(
+                                                rule_event_icon(&rule),
+                                                22.,
+                                                if rule.enabled { theme.info } else { theme.muted_foreground },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .whitespace_normal()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.secondary_foreground)
+                                                    .child("无方向位移 · 滚轮/按键事件组合触发"),
+                                            )
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child(modifier_line(&rule, cx)),
+                                Button::new("detail-rerecord")
+                                    .small()
+                                    .custom(soft_variant(false, cx))
+                                    .label("重录这条")
+                                    .disabled(self.record_locked())
+                                    .on_click(move |_, window, cx| {
+                                        view_record.update(cx, |this, cx| this.start_record_session(raw, false, window, cx));
+                                    }),
                             ),
-                    )
-                    .child(
-                        Button::new("detail-rerecord")
-                            .small()
-                            .custom(soft_variant(false, cx))
-                            .label("重录这条")
-                            .disabled(self.record_locked())
-                            .on_click(move |_, window, cx| {
-                                view_record.update(cx, |this, cx| this.start_record_session(raw, false, window, cx));
-                            }),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_3()
                     .p(px(12.))
                     .rounded(px(10.))
@@ -6227,16 +6698,17 @@ impl AppShell {
                     .bg(crate::theme::surface_alt(dark))
                     .child(
                         div()
+                            .flex_none()
                             .h(px(24.))
                             .px_2()
                             .rounded(px(6.))
-                            .bg(action_color(action_kind_of(&rule.action), cx).opacity(if dark { 0.16 } else { 0.10 }))
+                            .bg(action_ink.opacity(if dark { 0.18 } else { 0.12 }))
                             .flex()
                             .items_center()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .font_semibold()
-                            .text_color(action_color(action_kind_of(&rule.action), cx))
-                            .child(action_label_short(action_kind_of(&rule.action))),
+                            .text_color(action_ink)
+                            .child(action_label_short(action_kind)),
                     )
                     .child(
                         div()
@@ -6246,9 +6718,10 @@ impl AppShell {
                             .flex_1()
                             .min_w(px(0.))
                             .whitespace_normal()
-                            .text_size(px(12.))
-                            .text_color(theme.foreground.opacity(0.88))
-                            .child(action.clone()),
+                            .text_size(px(13.))
+                            .font_family("Consolas")
+                            .text_color(theme.foreground)
+                            .child(action_value.clone()),
                     )
                     .child(
                         div()
@@ -6270,6 +6743,7 @@ impl AppShell {
                     ),
             );
 
+
         let mut content = div().px_5().py_4().flex().flex_col().gap_4().w_full().min_w(px(0.));
         if hidden {
             content = content.child(self.notice_box(
@@ -6289,7 +6763,7 @@ impl AppShell {
                 .flex_col()
                 .gap_2()
                 .child(self.section_heading("触发方式", cx))
-                .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("起手键"))
+                .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("起手键"))
                 .child(self.choice_row(
                     view,
                     &model::ALL_TRIGGERS,
@@ -6299,7 +6773,7 @@ impl AppShell {
                     |this, trigger, cx| this.select_trigger(trigger, cx),
                     cx,
                 ))
-                .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("修饰键"))
+                .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("修饰键"))
                 .child({
                     let mut modifier_chips = div().flex().flex_wrap().items_center().gap_1();
                     for (index, modifier) in model::ALL_MODIFIERS.iter().enumerate() {
@@ -6328,8 +6802,8 @@ impl AppShell {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(div().text_size(px(12.5)).text_color(theme.foreground).child("修饰键一到就执行"))
-                                .child(self.hint_line("关闭时松手才执行；打开时第一个鼠标修饰键到达即执行。", cx)),
+                                .child(div().text_size(px(13.)).text_color(theme.foreground).child("修饰键一到就执行"))
+                                .child(self.hint_line("关闭＝松手执行；打开＝第一个鼠标修饰键到达即执行。", cx)),
                         )
                         .child(
                             Switch::new("detail-execute-on-modifier")
@@ -6372,27 +6846,147 @@ impl AppShell {
                     model::ScopeDraft::Scene { id } => Some(id.clone()),
                     _ => None,
                 });
-                let mut scenes_row = div().flex().flex_wrap().items_center().gap_1();
-                for (index, scene) in self.draft.config.scenes.iter().enumerate() {
-                    let view_scene = view.clone();
-                    let id = scene.id.clone();
-                    let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
-                    let active = current_scene.as_deref() == Some(scene.id.as_str());
-                    let button = soft_button(format!("detail-scope-scene-{index}"), name, active, cx);
-                    scenes_row = scenes_row.child(button.on_click(move |_, _window, cx| {
-                        let id = id.clone();
-                        view_scene.update(cx, |this, cx| this.set_rule_scope_scene(id, cx));
-                    }));
+                let current_meta = current_scene.as_ref().and_then(|id| {
+                    self.draft.config.scenes.iter().find(|scene| &scene.id == id).map(|scene| {
+                        (
+                            if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() },
+                            !scene.enabled,
+                        )
+                    })
+                });
+                let (current_label, current_disabled) = match current_scene.as_ref() {
+                    Some(id) => current_meta.unwrap_or_else(|| (format!("{id}（不存在）"), true)),
+                    None => ("未选择场景".to_string(), true),
+                };
+                let current_ink = current_scene
+                    .as_ref()
+                    .map(|id| scene_color(id, cx))
+                    .unwrap_or(theme.muted_foreground);
+                let view_picker = view.clone();
+                let picker_open = self.detail_scene_menu_open;
+                let picker = div()
+                    .id("detail-scene-picker")
+                    .role(Role::Button)
+                    .aria_label(format!("选择场景，当前 {current_label}"))
+                    .h(px(34.))
+                    .w_full()
+                    .px_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if picker_open { theme.primary.opacity(0.6) } else { theme.border })
+                    .bg(crate::theme::surface_alt(dark))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .hover(move |style| style.bg(crate::theme::hover(dark)))
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(if current_disabled { theme.muted_foreground } else { current_ink }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(if current_disabled { theme.muted_foreground } else { theme.foreground })
+                            .child(current_label),
+                    )
+                    .when(current_disabled, |this| {
+                        this.child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("停用"))
+                    })
+                    .child(icon(ICON_CHEVRON, 14., theme.muted_foreground))
+                    .on_click(move |_, _window, cx| {
+                        view_picker.update(cx, |this, cx| {
+                            this.detail_scene_menu_open = !this.detail_scene_menu_open;
+                            cx.notify();
+                        });
+                    });
+                let mut scene_group = div().flex().flex_col().gap_2().child(picker);
+                if picker_open {
+                    let mut options = div()
+                        .id("detail-scene-options")
+                        .max_h(px(224.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1();
+                    for (index, scene) in self.draft.config.scenes.iter().enumerate() {
+                        let view_scene = view.clone();
+                        let id = scene.id.clone();
+                        let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
+                        let active = current_scene.as_deref() == Some(scene.id.as_str());
+                        let ink = scene_color(&scene.id, cx);
+                        let hover_bg = crate::theme::hover(dark);
+                        options = options.child(
+                            div()
+                                .id(format!("detail-scope-scene-{index}"))
+                                .role(Role::Button)
+                                .aria_label(format!("场景 {name}{}", if scene.enabled { "" } else { "（停用）" }))
+                                .relative()
+                                .w_full()
+                                .h(px(32.))
+                                .px_2()
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(if active { theme.list_active } else { gpui::transparent_black() })
+                                .hover(move |style| style.bg(if active { theme.list_active } else { hover_bg }))
+                                .when(active, |this| {
+                                    this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
+                                })
+                                .child(div().flex_none().size(px(7.)).rounded_full().bg(if scene.enabled { ink } else { theme.muted_foreground }))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_semibold()
+                                        .text_color(if active {
+                                            theme.accent_foreground
+                                        } else if scene.enabled {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(name),
+                                )
+                                .when(!scene.enabled, |this| {
+                                    this.child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("停用"))
+                                })
+                                .on_click(move |_, window, cx| {
+                                    let id = id.clone();
+                                    view_scene.update(cx, |this, cx| {
+                                        this.detail_scene_menu_open = false;
+                                        this.set_rule_scope_scene(id, cx);
+                                        cx.notify();
+                                    });
+                                    let _ = window;
+                                }),
+                        );
+                    }
+                    scene_group = scene_group.child(
+                        div()
+                            .w_full()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(crate::theme::border_strong(dark))
+                            .bg(theme.muted)
+                            .p(px(6.))
+                            .child(options),
+                    );
                 }
-                scope_section = scope_section.child(scenes_row).child(self.hint_line("只在所选场景命中时生效；场景可在工具栏「场景管理」编辑。", cx));
+                scope_section = scope_section.child(scene_group).child(self.hint_line("只在所选场景命中时生效；场景可在工具栏「场景管理」里编辑。", cx));
             }
             ScopeKind::App => {
                 scope_section = scope_section
-                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("可执行文件完整路径"))
+                    .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("可执行文件完整路径"))
                     .child(Input::new(&self.scope_path).cleanable(true).w_full())
-                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("进程名"))
+                    .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("进程名"))
                     .child(Input::new(&self.scope_process).cleanable(true).w_full())
-                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("窗口标题"))
+                    .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("窗口标题"))
                     .child(Input::new(&self.scope_title).cleanable(true).w_full());
                 let view_pick = view.clone();
                 let view_browse = view.clone();
@@ -6462,7 +7056,7 @@ impl AppShell {
                     _ => "内容",
                 };
                 action_section = action_section
-                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(label))
+                    .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child(label))
                     .child(Input::new(&self.action_input).cleanable(true).w_full());
                 let hint = match current_kind {
                     ActionKind::Keys => "单段用 + 连接（如 ctrl+c），多段用 → 或逗号隔开。",
@@ -7302,10 +7896,7 @@ impl AppShell {
                     .child(div().flex_none().child(refresh_button)),
             )
             .child(div().flex().items_center().gap_2().child(elevate_button))
-            .child(self.hint_line(
-                "点击后常驻进程弹 UAC：选「是」会以管理员身份重启（权限状态变为管理员）；选「否」则保持当前权限。开机自启提权是另一项，与这里无关。",
-                cx,
-            ));
+            .child(self.hint_line("点击后常驻进程弹 UAC：选「是」重启为管理员，选「否」保持当前权限。", cx));
         let mut permission_row = permission_row;
         if let Some(feedback) = &self.elevation_feedback {
             permission_row = permission_row.child(self.notice_box(feedback.text(), feedback.color(cx), cx));
@@ -7313,19 +7904,23 @@ impl AppShell {
 
         let mut general_card = self
             .page_card(cx)
-            .child(self.card_heading("通用", "开机启动、提权、暂停快捷键与禁用名单。", cx))
+            .child(self.card_heading("通用", "开机启动、提权、快捷键与禁用名单。", cx))
             .child(self.setting_row("开机自动运行", auto_start_control, None, None, cx))
             .child(self.setting_row(
                 "开机自启时以管理员身份运行",
                 elevated_control,
-                Some("独立一项，默认关；仅在「开机自动运行」开启时可改。走计划任务登录时提权不弹 UAC，保存时需管理员授权。"),
-                (!auto_start).then_some("先打开上面的「开机自动运行」才能改这一项。".to_string()),
+                Some(if auto_start {
+                    "计划任务登录时提权不弹 UAC；保存时需管理员授权。"
+                } else {
+                    "先打开上面的「开机自动运行」才能改这一项；计划任务登录时提权不弹 UAC。"
+                }),
+                None,
                 cx,
             ))
             .child(self.setting_row(
                 "当前权限与一次性提权",
                 permission_row,
-                Some("权限指与设置界面同目录的常驻进程；需要管理员权限的程序里手势才生效。"),
+                Some("权限指同目录常驻进程；需要管理员的程序里手势才生效。"),
                 None,
                 cx,
             ));
@@ -7344,7 +7939,7 @@ impl AppShell {
         content = content.child(general_card);
 
         // 参数
-        let mut params_card = self.page_card(cx).child(self.card_heading("参数", "什么算一次手势、什么时候放弃。", cx));
+        let mut params_card = self.page_card(cx).child(self.card_heading("参数", "手势识别阈值与开关。", cx));
         for field in [
             TextField::InitialMovePx,
             TextField::InitialStayTimeoutMs,
@@ -7381,7 +7976,7 @@ impl AppShell {
         content = content.child(params_card);
 
         // 显示
-        let mut display_card = self.page_card(cx).child(self.card_heading("显示", "轨迹与手势名称怎么画。", cx));
+        let mut display_card = self.page_card(cx).child(self.card_heading("显示", "轨迹颜色与名称显示。", cx));
         for (field, label) in [
             (SwitchField::ShowPathRight, "右键轨迹"),
             (SwitchField::ShowPathMiddle, "中键轨迹"),
@@ -7431,7 +8026,7 @@ impl AppShell {
         display_card = display_card.child(self.setting_row(
             "手势名称透明度（%）",
             opacity_control,
-            Some("填 0 到 100；100% 为完全不透明。"),
+            Some("0–100；100 为完全不透明。"),
             opacity_error,
             cx,
         ));
@@ -7446,7 +8041,7 @@ impl AppShell {
         display_card = display_card.child(self.setting_row(
             "执行后淡出",
             fade_switch,
-            Some("命中后轨迹与名称淡出，而不是立刻消失。"),
+            Some("命中后轨迹与名称淡出。"),
             None,
             cx,
         ));
@@ -7972,33 +8567,135 @@ impl AppShell {
                 card = card.child(self.notice_box("正在准备录制：装鼠标钩子并让常驻进程暂停识别…", theme.warning, cx));
             }
             if let Some(recorded) = &self.record_last {
+                let trigger_ink = trigger_color(recorded.trigger, cx);
+                let kbd = recorded
+                    .modifiers
+                    .iter()
+                    .filter(|m| is_keyboard_modifier(**m))
+                    .map(|m| model::modifier_text(*m))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                let event = recorded
+                    .modifiers
+                    .iter()
+                    .filter(|m| !is_keyboard_modifier(**m))
+                    .map(|m| model::modifier_text(*m))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                let mut suffix_parts = Vec::new();
+                if !kbd.is_empty() {
+                    suffix_parts.push(kbd);
+                }
+                if !event.is_empty() {
+                    suffix_parts.push(event);
+                }
+                let suffix = suffix_parts.join(" + ");
                 let trigger = model::trigger_text(recorded.trigger);
-                let mods = if recorded.modifiers.is_empty() {
-                    "无修饰键".to_string()
+                let has_stroke = !recorded.stroke.is_empty();
+                let event_icon = if recorded.modifiers.iter().any(|m| matches!(m, Modifier::WheelBackward)) {
+                    ICON_WHEEL_DOWN
+                } else if recorded.modifiers.iter().any(|m| matches!(m, Modifier::WheelForward)) {
+                    ICON_WHEEL_UP
                 } else {
-                    recorded.modifiers.iter().map(|m| model::modifier_text(*m)).collect::<Vec<_>>().join("+")
+                    ICON_EVENT
                 };
-                let arrows = if recorded.stroke.is_empty() { "（空方向，只按修饰键）".to_string() } else { model::stroke_text(&recorded.stroke) };
                 let preview = div()
                     .w_full()
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(theme.primary.opacity(0.45))
-                    .bg(theme.primary.opacity(0.07))
+                    .border_color(theme.primary.opacity(0.5))
+                    .bg(theme.primary.opacity(0.08))
                     .p_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_none().h(px(4.)).w(px(16.)).rounded_full().bg(theme.primary))
-                            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("最后一笔预览（尚未写入草稿）")),
+                            .child(div().flex_none().h(px(4.)).w(px(18.)).rounded_full().bg(theme.primary))
+                            .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("最后一笔预览（尚未写入草稿）")),
                     )
-                    .child(div().text_size(px(34.)).font_semibold().text_color(theme.primary).child(arrows))
-                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(format!("{trigger} · {mods}")));
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(trigger_ink.opacity(0.20))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().size(px(7.)).rounded_full().bg(trigger_ink))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(trigger_ink)
+                                            .child(trigger),
+                                    ),
+                            )
+                            .when(!suffix.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_semibold()
+                                        .text_color(if has_stroke { theme.foreground } else { theme.info })
+                                        .whitespace_normal()
+                                        .child(suffix.clone()),
+                                )
+                            }),
+                    )
+                    .child(if has_stroke {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                trajectory_view(&recorded.stroke, 150., 66., theme.primary)
+                                    .map(|trajectory| div().flex_none().child(trajectory).into_any_element())
+                                    .unwrap_or_else(|| div().into_any_element()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_size(px(12.)).text_color(theme.secondary_foreground).child("方向序列（起 → 终）"))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .whitespace_normal()
+                                            .text_size(px(17.))
+                                            .font_semibold()
+                                            .text_color(theme.primary)
+                                            .child(direction_glyphs(&recorded.stroke)),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(event_icon, 22., theme.info))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(theme.secondary_foreground)
+                                    .whitespace_normal()
+                                    .child("无方向位移 · 滚轮/按键事件组合触发"),
+                            )
+                            .into_any_element()
+                    });
                 let preview: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
                     preview
                         .with_animation(format!("record-preview-{}", self.record_preview_revision), anim_normal(cx), |el, delta| {
@@ -8108,7 +8805,9 @@ impl AppShell {
                         let trigger_ink = trigger_color(rule.trigger, cx);
                         let hover_bg = crate::theme::hover(dark);
                         let enabled = rule.enabled;
-                        let stroke = if rule.stroke.is_empty() { "仅修饰".to_string() } else { model::stroke_text(&rule.stroke) };
+                        let has_stroke = !rule.stroke.is_empty();
+                        let kbd_mods = rule_keyboard_mods(rule);
+                        let event_mods = rule_event_mods(rule);
                         Some(
                             div()
                                 .id(format!("record-rule-{raw}"))
@@ -8159,18 +8858,50 @@ impl AppShell {
                                         .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
                                         .child(name.clone()),
                                 )
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(theme.muted_foreground).truncate().child(modifier_line(rule, cx)))
-                                .child(
-                                    div()
-                                        .w(px(110.))
-                                        .flex_none()
-                                        .text_right()
-                                        .truncate()
-                                        .text_size(px(16.))
-                                        .font_semibold()
-                                        .text_color(if enabled && !rule.stroke.is_empty() { theme.foreground } else { theme.muted_foreground })
-                                        .child(stroke),
-                                ),
+                                .child({
+                                    let mut combo = div().flex_1().min_w(px(0.)).flex().items_center().gap_2();
+                                    let mods = [kbd_mods, event_mods]
+                                        .into_iter()
+                                        .filter(|text| !text.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(" + ");
+                                    if has_stroke {
+                                        if !mods.is_empty() {
+                                            combo = combo.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(12.))
+                                                    .text_color(theme.secondary_foreground)
+                                                    .child(mods),
+                                            );
+                                        }
+                                        if let Some(traj) = trajectory_view(&rule.stroke, 52., 24., if enabled { theme.foreground } else { theme.muted_foreground }) {
+                                            combo = combo.child(div().flex_none().child(traj));
+                                        }
+                                        combo = combo.child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_semibold()
+                                                .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
+                                                .child(direction_glyphs(&rule.stroke)),
+                                        );
+                                    } else {
+                                        combo = combo
+                                            .child(icon(rule_event_icon(rule), 16., if enabled { theme.info } else { theme.muted_foreground }))
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .text_size(px(13.))
+                                                    .font_semibold()
+                                                    .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
+                                                    .child(rule_event_text(rule)),
+                                            );
+                                    }
+                                    combo
+                                }),
                         )
                     })
                     .collect()
@@ -8646,7 +9377,22 @@ impl AppShell {
                 let value = self.draft.config.general.auto_start;
                 self.set_switch_field(SwitchField::AutoStart, !value, cx);
             }
-            ("record", 0) => self.demo_record_preview(true, vec![Direction::S, Direction::E, Direction::N], cx),
+            ("record", 0) => self.demo_record_preview(
+                true,
+                vec![
+                    Direction::S,
+                    Direction::E,
+                    Direction::S,
+                    Direction::W,
+                    Direction::N,
+                    Direction::E,
+                    Direction::N,
+                    Direction::W,
+                    Direction::S,
+                    Direction::E,
+                ],
+                cx,
+            ),
             ("record", 1) => self.demo_record_preview(true, vec![Direction::NW, Direction::N], cx),
             ("record", 2) => self.demo_record_preview(true, vec![Direction::E], cx),
             ("record", 3) => self.demo_record_preview(false, Vec::new(), cx),
@@ -8691,6 +9437,94 @@ impl AppShell {
                 self.pending_close = false;
                 cx.notify();
             }
+            ("lastscene", 0) => {
+                self.scene_menu_open = true;
+                cx.notify();
+            }
+            ("lastscene", 1) => {
+                if let Some(scene) = self.draft.config.scenes.last().cloned() {
+                    self.set_scene_filter(SceneFilter::Scene(scene.id), window, cx);
+                }
+            }
+            ("lastscene", 2) => {
+                self.scene_menu_open = true;
+                cx.notify();
+            }
+            ("reel-select", 0) => self.select_raw(2.min(last), window, cx),
+            ("reel-select", 1) => self.select_raw(8.min(last), window, cx),
+            ("reel-select", 2) => self.select_raw(16.min(last), window, cx),
+            ("reel-select", 3) => self.select_raw(4.min(last), window, cx),
+            ("reel-group", 0) => {
+                let key = group_key(None);
+                if self.expanded_groups.contains(&key) {
+                    self.toggle_group(key, cx);
+                }
+            }
+            ("reel-group", 1) => {
+                let key = group_key(None);
+                if !self.expanded_groups.contains(&key) {
+                    self.toggle_group(key, cx);
+                }
+            }
+            ("reel-group", 2) => {
+                if let Some(scene) = self.draft.config.scenes.first().cloned() {
+                    let key = group_key(Some(&scene.id));
+                    if !self.expanded_groups.contains(&key) {
+                        self.toggle_group(key, cx);
+                    }
+                }
+            }
+            ("reel-group", 3) => {
+                if let Some(scene) = self.draft.config.scenes.first().cloned() {
+                    let key = group_key(Some(&scene.id));
+                    if self.expanded_groups.contains(&key) {
+                        self.toggle_group(key, cx);
+                    }
+                }
+            }
+            ("reel-filter", 0) => {
+                self.scene_menu_open = true;
+                cx.notify();
+            }
+            ("reel-filter", 1) => {
+                if let Some(scene) = self.draft.config.scenes.last().cloned() {
+                    self.set_scene_filter(SceneFilter::Scene(scene.id), window, cx);
+                }
+            }
+            ("reel-filter", 2) => {
+                self.scene_menu_open = true;
+                cx.notify();
+            }
+            ("reel-filter", 3) => {
+                let count = self.draft.config.scenes.len();
+                if count >= 2 {
+                    let scene = self.draft.config.scenes[count - 2].clone();
+                    self.set_scene_filter(SceneFilter::Scene(scene.id), window, cx);
+                }
+            }
+            ("reel-filter", 4) => self.set_scene_filter(SceneFilter::All, window, cx),
+            ("reel-nav", 0) => self.select_page(Page::Options, cx),
+            ("reel-nav", 1) => self.select_page(Page::Record, cx),
+            ("reel-nav", 2) => self.select_page(Page::Gestures, cx),
+            ("reel-record", 0) => self.demo_record_preview(true, vec![Direction::S, Direction::E, Direction::N], cx),
+            ("reel-record", 1) => self.demo_record_preview(
+                true,
+                vec![
+                    Direction::S,
+                    Direction::E,
+                    Direction::S,
+                    Direction::W,
+                    Direction::N,
+                    Direction::E,
+                    Direction::N,
+                    Direction::W,
+                    Direction::S,
+                    Direction::E,
+                ],
+                cx,
+            ),
+            ("reel-record", 2) => self.demo_record_preview(true, vec![Direction::NW, Direction::N], cx),
+            ("reel-record", 3) => self.demo_record_preview(false, Vec::new(), cx),
             _ => {}
         }
     }
@@ -9296,8 +10130,10 @@ pub fn mount(
         rename_input: rename_input.clone(),
         hovered_row: None,
         expanded_groups: BTreeSet::from(["g:".to_string()]),
-        animations_enabled: settings::system_animations_enabled(),
+        animations_enabled: crate::theme::motion_enabled(),
         scene_manager_open: false,
+        scene_menu_open: false,
+        detail_scene_menu_open: false,
         scene_selected: 0,
         scene_match_selected: 0,
         scene_inputs: scene_inputs.clone(),
@@ -9498,6 +10334,38 @@ mod tests {
         assert_eq!(Page::from_id(" GESTURES "), Some(Page::Gestures));
         assert_eq!(Page::from_id("screen-edges"), Some(Page::ScreenEdges));
         assert_eq!(Page::from_id("nope"), None);
+    }
+
+    #[test]
+    fn trajectory_svg_draws_continuous_polyline_with_start_and_end() {
+        let svg = String::from_utf8(trajectory_svg(&[Direction::E, Direction::NE, Direction::N], 88., 40.).unwrap()).unwrap();
+        assert!(svg.contains("<polyline"));
+        assert!(svg.contains("<circle"));
+        assert!(svg.contains("Z\" fill=\"#000\""));
+        assert!(trajectory_svg(&[], 88., 40.).is_none());
+        let long = trajectory_svg(&[Direction::S; 10], 52., 24.).unwrap();
+        assert!(String::from_utf8(long).unwrap().contains("<polyline"));
+    }
+
+    #[test]
+    fn action_value_and_combo_avoid_repeated_type_prefix() {
+        let rule = GestureRule {
+            stroke: Vec::new(),
+            modifiers: vec![Modifier::Ctrl, Modifier::WheelForward],
+            trigger: TriggerKey::Right,
+            execute_on_modifier: false,
+            enabled: true,
+            name: Some("wheel".into()),
+            app: None,
+            scene: None,
+            action: Action::Keys {
+                sequence: gesture_core::action::KeySequence::Chord(vec!["ctrl".into(), "tab".into()]),
+            },
+        };
+        assert_eq!(rule_combo_text(&rule), "右键 + Ctrl + 滚轮前");
+        assert_eq!(rule_event_text(&rule), "Ctrl + 滚轮前");
+        assert_eq!(model::action_value(&rule.action), "ctrl+tab");
+        assert!(model::action_text(&rule.action).starts_with("按键："));
     }
 
     #[test]

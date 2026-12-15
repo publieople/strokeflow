@@ -142,6 +142,20 @@ pub fn action_text(action: &Action) -> String {
     }
 }
 
+/// 动作本身的值（不含类型前缀），界面把类型做成色标后只显示这一段，避免「按键 按键：…」重复。
+pub fn action_value(action: &Action) -> String {
+    match action {
+        Action::Keys { sequence } => keys_text(sequence),
+        Action::SendText { text } => text.clone(),
+        Action::Shell { command, .. } => command.clone(),
+        Action::Window { op } => window_op_text(*op).to_string(),
+        Action::Launch { command } => command.clone(),
+        Action::WebSearch { template } => template.clone(),
+        Action::Volume { delta } => format!("±{delta}"),
+        Action::TaskSwitcher => "在打开的任务间切换".to_string(),
+    }
+}
+
 fn keys_text(sequence: &KeySequence) -> String {
     sequence.chords().iter().map(|chord| chord.join("+")).collect::<Vec<_>>().join(" → ")
 }

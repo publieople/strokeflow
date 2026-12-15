@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::{App, Hsla, Window, rgb};
 use gpui_base::Spring;
-use gpui_component::Theme;
+use gpui_component::{Theme, ThemeMode};
 
 use strokeflow_settings_core as settings;
 
@@ -41,18 +41,18 @@ fn palette(dark: bool) -> Palette {
             surface: rgb(0x161E2B).into(),
             surface_alt: rgb(0x1B2636).into(),
             inset: rgb(0x0B1119).into(),
-            border: rgb(0x263447).into(),
-            border_strong: rgb(0x3A4D67).into(),
-            text: rgb(0xE9EFF8).into(),
-            text_secondary: rgb(0xA7B5CA).into(),
-            text_muted: rgb(0x79899F).into(),
+            border: rgb(0x2A3A50).into(),
+            border_strong: rgb(0x455C7A).into(),
+            text: rgb(0xEDF2FA).into(),
+            text_secondary: rgb(0xBECADD).into(),
+            text_muted: rgb(0x96A6BC).into(),
             accent: rgb(0x4C8DFF).into(),
             accent_hover: rgb(0x6BA3FF).into(),
             accent_active: rgb(0x3575E0).into(),
             accent_soft: rgb(0x182D4B).into(),
             accent_soft_fg: rgb(0xD7E7FF).into(),
-            selection: rgb(0x182D4A).into(),
-            hover: rgb(0x172231).into(),
+            selection: rgb(0x1B3558).into(),
+            hover: rgb(0x192636).into(),
             success: rgb(0x4CC38A).into(),
             warning: rgb(0xF0B45C).into(),
             danger: rgb(0xFF6B6B).into(),
@@ -66,11 +66,11 @@ fn palette(dark: bool) -> Palette {
             surface: rgb(0xFFFFFF).into(),
             surface_alt: rgb(0xF7F9FC).into(),
             inset: rgb(0xEDF2F9).into(),
-            border: rgb(0xDCE4EF).into(),
-            border_strong: rgb(0xC2CFE0).into(),
+            border: rgb(0xD8E2EE).into(),
+            border_strong: rgb(0xB8C7DA).into(),
             text: rgb(0x172033).into(),
-            text_secondary: rgb(0x5C6B81).into(),
-            text_muted: rgb(0x8493A8).into(),
+            text_secondary: rgb(0x4E5E75).into(),
+            text_muted: rgb(0x68788E).into(),
             accent: rgb(0x1E6FD9).into(),
             accent_hover: rgb(0x165DB8).into(),
             accent_active: rgb(0x114A94).into(),
@@ -113,9 +113,37 @@ pub fn scrim(dark: bool) -> Hsla {
     palette(dark).scrim
 }
 
-/// 先按系统外观选明/暗，再覆盖整套表面、强调、文字与交互状态色。
+fn isolated_test_env() -> bool {
+    std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some()
+}
+
+/// 减少动态效果：正常只跟随系统；隔离测试可用 STROKEFLOW_TEST_REDUCE_MOTION 模拟，不改系统设置。
+pub fn motion_enabled() -> bool {
+    if isolated_test_env() && std::env::var_os("STROKEFLOW_TEST_REDUCE_MOTION").is_some() {
+        return false;
+    }
+    settings::system_animations_enabled()
+}
+
+/// 隔离测试可强制浅/深外观做可读性截图；正常只跟随系统。
+fn forced_theme() -> Option<bool> {
+    if !isolated_test_env() {
+        return None;
+    }
+    match std::env::var("STROKEFLOW_TEST_THEME").ok()?.as_str() {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
+/// 先按系统外观（或隔离测试强制值）选明/暗，再覆盖整套表面、强调、文字与交互状态色。
 pub fn apply(cx: &mut App, window: Option<&mut Window>) {
-    Theme::sync_system_appearance(window, cx);
+    match forced_theme() {
+        Some(true) => Theme::change(ThemeMode::Dark, window, cx),
+        Some(false) => Theme::change(ThemeMode::Light, window, cx),
+        None => Theme::sync_system_appearance(window, cx),
+    }
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();
         let p = palette(dark);
@@ -196,7 +224,7 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) {
         theme.radius = gpui::px(6.);
         theme.radius_lg = gpui::px(12.);
         // 减少动态效果只跟随系统设置，不写配置项
-        if !settings::system_animations_enabled() {
+        if !motion_enabled() {
             theme.motion.duration_fast = Duration::ZERO;
             theme.motion.duration_normal = Duration::ZERO;
             theme.motion.duration_slow = Duration::ZERO;

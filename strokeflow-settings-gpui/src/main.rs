@@ -246,7 +246,8 @@ fn main() -> ExitCode {
     let application = if resident { application.with_quit_mode(QuitMode::Explicit) } else { application };
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        if demo_mode.is_some() {
+        let reel_mode = demo_mode.as_deref().is_some_and(|demo| demo.starts_with("reel"));
+        if demo_mode.is_some() && !reel_mode {
             // 仅隔离演示连拍：4× 慢放，便于外部截图抓到起/中/终态；同一套时长比例与缓动曲线
             gpui_component::Theme::update(cx, |theme| {
                 theme.motion.duration_fast *= 4;
@@ -317,8 +318,12 @@ fn main() -> ExitCode {
                     if let Some(demo) = demo_mode.clone() {
                         let shell = slot_for_update.borrow().clone();
                         if let Some(shell) = shell {
+                            let reel = demo.starts_with("reel");
                             eprintln!("demo_mode={demo}");
-                            async_cx.background_executor().timer(Duration::from_millis(1200)).await;
+                            async_cx
+                                .background_executor()
+                                .timer(Duration::from_millis(if reel { 750 } else { 1200 }))
+                                .await;
                             for step in 0..app::demo_steps(&demo) {
                                 let demo_step = demo.clone();
                                 async_cx.update(|cx| {
@@ -329,7 +334,10 @@ fn main() -> ExitCode {
                                     }
                                     eprintln!("demo_step={step}");
                                 });
-                                async_cx.background_executor().timer(Duration::from_millis(1200)).await;
+                                async_cx
+                                    .background_executor()
+                                    .timer(Duration::from_millis(if reel { 620 } else { 1200 }))
+                                    .await;
                             }
                             eprintln!("demo_done");
                         }
