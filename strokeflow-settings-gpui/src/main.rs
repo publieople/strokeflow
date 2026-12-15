@@ -11,6 +11,7 @@ mod app;
 mod gestures;
 #[allow(dead_code)]
 mod model;
+mod screen_map;
 mod test_panel;
 mod theme;
 mod transfer;
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, QuitMode, px, size};
 use gpui_platform::application;
 
 const USAGE: &str = r#"用法：strokeflow-gpui [选项]
@@ -287,15 +288,19 @@ fn main() -> ExitCode {
             });
         }
         let bounds = Bounds::centered(None, size(px(window_width), px(window_height)), cx);
+        // 单独记录设置窗口句柄：引导窗口是第二扇窗口，轮询/唤醒只能更新设置窗口这一扇。
+        let settings_window: Rc<RefCell<Option<gpui::WindowHandle<gpui_component::Root>>>> = Rc::new(RefCell::new(None));
+        let settings_window_opened = settings_window.clone();
+        let settings_window_demo = settings_window.clone();
+        let settings_window_reload = settings_window.clone();
+        let settings_window_wake = settings_window.clone();
         let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(840.), px(600.))),
-                titlebar: Some(TitlebarOptions { title: Some("strokeflow 设置".into()), ..Default::default() }),
-                focus: !no_focus && (!prewarm || show_on_load_error || onboarding_auto),
-                show: !prewarm || show_on_load_error || onboarding_auto,
-                ..Default::default()
-            },
+            app::settings_window_options(
+                bounds,
+                size(px(840.), px(600.)),
+                !no_focus && (!prewarm || show_on_load_error || onboarding_auto),
+                !prewarm || show_on_load_error || onboarding_auto,
+            ),
             move |window, cx| {
                 let mounted = app::mount(
                     config,
@@ -314,10 +319,6 @@ fn main() -> ExitCode {
                     window,
                     cx,
                 );
-                if onboarding_auto {
-                    eprintln!("onboarding_auto_show=1");
-                    mounted.shell.update(cx, |this, cx| this.start_onboarding(cx));
-                }
                 if ui_test {
                     mounted.shell.update(cx, |this, cx| this.start_ui_test(window, cx));
                 } else if self_test {
@@ -344,7 +345,19 @@ fn main() -> ExitCode {
                         cx.quit();
                     });
                 }
-                Ok(_) => {
+                Ok(handle) => {
+                    *settings_window_opened.borrow_mut() = Some(handle);
+                    if onboarding_auto {
+                        eprintln!("onboarding_auto_show=1");
+                        let shell = slot_for_update.borrow().clone();
+                        async_cx.update(|cx| {
+                            if let (Some(shell), Some(handle)) = (shell, *settings_window_opened.borrow()) {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    shell.update(cx, |this, cx| this.start_onboarding(window, cx));
+                                });
+                            }
+                        });
+                    }
                     if prewarm {
                         eprintln!(
                             "resident_prewarm_ready_ms={:.1} hwnd={}",
@@ -364,7 +377,7 @@ fn main() -> ExitCode {
                             for step in 0..app::demo_steps(&demo) {
                                 let demo_step = demo.clone();
                                 async_cx.update(|cx| {
-                                    if let Some(handle) = cx.windows().first().copied() {
+                                    if let Some(handle) = *settings_window_demo.borrow() {
                                         let _ = handle.update(cx, |_, window, cx| {
                                             shell.update(cx, |this, cx| this.run_demo_step(&demo_step, step, window, cx));
                                         });
@@ -427,7 +440,7 @@ fn main() -> ExitCode {
                 let shell = slot_for_reload.borrow().clone();
                 if let Some(shell) = shell {
                     let _ = async_cx.update(|cx| {
-                        if let Some(handle) = cx.windows().first().copied() {
+                        if let Some(handle) = *settings_window_reload.borrow() {
                             let _ = handle.update(cx, |_, window, cx| {
                                 shell.update(cx, |this, cx| {
                                     this.refresh_reload_error(cx);
@@ -470,7 +483,7 @@ fn main() -> ExitCode {
                                 // 有未保存草稿：显示窗口和确认框；通知引擎暂缓退出，等用户保存/放弃/取消
                                 let revealed = strokeflow_settings_core::reveal_own_window(activate_on_wake);
                                 async_cx.update(|cx| {
-                                    if let Some(handle) = cx.windows().first().copied() {
+                                    if let Some(handle) = *settings_window_wake.borrow() {
                                         let _ = handle.update(cx, |_, window, _cx| {
                                             if activate_on_wake {
                                                 window.activate_window();
@@ -492,7 +505,7 @@ fn main() -> ExitCode {
                                         shell.update(cx, |this, cx| this.on_takeover_ready(cx));
                                     }
                                     let revealed = strokeflow_settings_core::reveal_own_window(activate);
-                                    if let Some(handle) = cx.windows().first().copied() {
+                                    if let Some(handle) = *settings_window_wake.borrow() {
                                         let _ = handle.update(cx, |_, window, _cx| {
                                             if activate {
                                                 window.activate_window();
@@ -518,7 +531,7 @@ fn main() -> ExitCode {
                                         shell.update(cx, |this, cx| this.select_page(page, cx));
                                     }
                                     let revealed = strokeflow_settings_core::reveal_own_window(activate);
-                                    if let Some(handle) = cx.windows().first().copied() {
+                                    if let Some(handle) = *settings_window_wake.borrow() {
                                         let _ = handle.update(cx, |_, window, cx| {
                                             if let Some(shell) = shell_disk {
                                                 shell.update(cx, |this, cx| this.refresh_disk_state(window, cx));

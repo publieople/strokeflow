@@ -16,7 +16,8 @@ use gesture_core::direction::Direction;
 use gpui::{
     Animation, AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, canvas, point, ScrollHandle,
     IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy, SharedString, Styled as _, Subscription,
-    Transformation, UniformListScrollHandle, Window, div, ease_out_quint, prelude::*, px, radians, rgb, rgba, svg, uniform_list,
+    Size, TitlebarOptions, Transformation, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div,
+    ease_out_quint, prelude::*, px, radians, rgb, rgba, size, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Root, Sizable, StyledExt as _,
@@ -24,6 +25,7 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
     switch::Switch,
+    TitleBar,
 };
 
 use strokeflow_settings_core as settings;
@@ -35,6 +37,7 @@ use crate::gestures::{self, SceneFilter};
 use crate::model::{
     self, ActionDraft, ActionField, ActionFlag, ActionKind, Draft, ScopeField, ScopeKind, SwitchField, TextField,
 };
+use crate::screen_map;
 use crate::test_panel::{self, TestPanel};
 use crate::transfer::{self, Gate, TransferState};
 
@@ -117,6 +120,36 @@ fn brand_logo(image: Option<&Arc<gpui::RenderImage>>, fallback_color: Hsla, size
         .size(px(size))
         .text_color(fallback_color)
         .into_any_element()
+}
+
+/// 无边框窗口的自定义标题栏：品牌图标 + 标题在左，最小化/最大化(还原)/关闭由 TitleBar 画在右。
+/// Windows 上拖动、双击最大化/还原、边缘缩放和按钮命中都走原生命中测试与窗口消息。
+fn window_title_bar(
+    logo: Option<&Arc<gpui::RenderImage>>,
+    title: &'static str,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    TitleBar::new()
+        .bg(theme.sidebar)
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w(px(0.))
+                .child(brand_logo(logo, theme.primary, 17.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(title),
+                ),
+        )
 }
 
 fn tone(dark: bool, dark_color: u32, light_color: u32) -> Hsla {
@@ -289,7 +322,8 @@ fn direction_step(direction: Direction) -> (f32, f32) {
 }
 
 /// 把方向序列画成连续折线：起点空心圆、中间节点小点、终点实心箭头。
-fn trajectory_svg(stroke: &[Direction], width: f32, height: f32) -> Option<Vec<u8>> {
+/// `halo` 为 true 时只生成加宽的白色圆头底边（比彩线宽约 4px 的比例），着色由界面层完成。
+fn trajectory_svg(stroke: &[Direction], width: f32, height: f32, halo: bool) -> Option<Vec<u8>> {
     if stroke.is_empty() {
         return None;
     }
@@ -344,16 +378,27 @@ fn trajectory_svg(stroke: &[Direction], width: f32, height: f32) -> Option<Vec<u
         .map(|p| format!("{:.2},{:.2}", p.0, p.1))
         .collect::<Vec<_>>()
         .join(" ");
+    // 与 WGestures 轨迹同观感：白边总宽约为彩线的 3 倍（两侧各多约一个彩线宽），
+    // 圆头圆角；GPUI 的 svg() 只按蒙版上色，所以拆成白底层与彩色层两张同尺寸 SVG 叠放。
+    let extra = if halo { stroke_w * 2.0 } else { 0.0 };
+    let line_w = stroke_w + extra;
+    let dot_r = inner_r + extra / 2.0;
+    let start_stroke = stroke_w * 0.9 + extra;
     let mut dots = String::new();
     for point in mapped.iter().take(count - 1).skip(1) {
         dots.push_str(&format!(
             r##"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="#000"/>"##,
-            point.0, point.1, inner_r
+            point.0, point.1, dot_r
         ));
     }
     let start = mapped[0];
+    let arrow_stroke = if halo {
+        format!(r##" stroke="#000" stroke-width="{extra:.2}" stroke-linejoin="round""##)
+    } else {
+        String::new()
+    };
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}"><polyline points="{points_attr}" fill="none" stroke="#000" stroke-width="{stroke_w}" stroke-linecap="round" stroke-linejoin="round"/>{dots}<circle cx="{sx:.2}" cy="{sy:.2}" r="{start_r}" fill="none" stroke="#000" stroke-width="{start_w}"/><path d="M{lx:.2} {ly:.2} L{rx:.2} {ry:.2} L{tx:.2} {ty:.2} Z" fill="#000"/></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}"><polyline points="{points_attr}" fill="none" stroke="#000" stroke-width="{line_w:.2}" stroke-linecap="round" stroke-linejoin="round"/>{dots}<circle cx="{sx:.2}" cy="{sy:.2}" r="{start_r}" fill="none" stroke="#000" stroke-width="{start_stroke:.2}"/><path d="M{lx:.2} {ly:.2} L{rx:.2} {ry:.2} L{tx:.2} {ty:.2} Z" fill="#000"{arrow_stroke}/></svg>"##,
         width = width,
         height = height,
         points_attr = points_attr,
@@ -361,20 +406,39 @@ fn trajectory_svg(stroke: &[Direction], width: f32, height: f32) -> Option<Vec<u
         sx = start.0,
         sy = start.1,
         start_r = start_r,
-        start_w = stroke_w * 0.9,
+        start_stroke = start_stroke,
         lx = left.0,
         ly = left.1,
         rx = right.0,
         ry = right.1,
         tx = last.0,
         ty = last.1,
+        arrow_stroke = arrow_stroke,
     );
     Some(svg.into_bytes())
 }
 
-fn trajectory_view(stroke: &[Direction], width: f32, height: f32, color: Hsla) -> Option<gpui::Svg> {
-    let bytes = trajectory_svg(stroke, width, height)?;
-    Some(svg().data(&bytes).w(px(width)).h(px(height)).text_color(color))
+fn trajectory_view(stroke: &[Direction], width: f32, height: f32, color: Hsla) -> Option<Div> {
+    let halo = trajectory_svg(stroke, width, height, true)?;
+    let core = trajectory_svg(stroke, width, height, false)?;
+    let layer = |bytes: &Vec<u8>, ink: Hsla| {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .w(px(width))
+            .h(px(height))
+            .child(svg().data(bytes).w(px(width)).h(px(height)).text_color(ink))
+    };
+    Some(
+        div()
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .child(layer(&halo, rgb(0xFFFFFF).into()))
+            .child(layer(&core, color)),
+    )
 }
 
 fn soft_variant(active: bool, cx: &App) -> ButtonCustomVariant {
@@ -410,9 +474,8 @@ const ELEVATE_TIMEOUT: Duration = Duration::from_secs(60);
 static TEST_RECORD_LOCK: Mutex<()> = Mutex::new(());
 static TEST_RECORD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-const OPTION_FIELDS: [TextField; 11] = [
+const OPTION_FIELDS: [TextField; 10] = [
     TextField::PauseHotkey,
-    TextField::DisabledApps,
     TextField::MinSegmentPx,
     TextField::InitialMovePx,
     TextField::InitialStayTimeoutMs,
@@ -436,16 +499,83 @@ pub enum Page {
     QuickStart,
 }
 
+pub(crate) const SETTINGS_WINDOW_TITLE: &str = "strokeflow 设置";
+pub(crate) const ONBOARDING_WINDOW_TITLE: &str = "strokeflow 新手引导";
+
+/// 设置/引导共用的无边框窗口配置：透明标题栏交给窗口内自绘 TitleBar，
+/// Windows 平台据此保留 WS_THICKFRAME 并走原生拖动、双击最大化、边缘缩放与按钮命中测试。
+fn borderless_window_options(
+    bounds: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    title: &'static str,
+    focus: bool,
+    show: bool,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(min_size),
+        titlebar: Some(TitlebarOptions { title: Some(title.into()), appears_transparent: true, ..Default::default() }),
+        app_owns_titlebar_drag: true,
+        focus,
+        show,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn settings_window_options(
+    bounds: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    focus: bool,
+    show: bool,
+) -> WindowOptions {
+    borderless_window_options(bounds, min_size, SETTINGS_WINDOW_TITLE, focus, show)
+}
+
+pub(crate) fn onboarding_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    borderless_window_options(bounds, size(px(700.), px(520.)), ONBOARDING_WINDOW_TITLE, true, true)
+}
+
+/// 左侧栏按功能分三组：常用操作、全局设置、帮助；组间用轻量分隔线隔开。
+pub const SIDEBAR_GROUPS: [&[Page]; 3] = [
+    &[Page::Gestures, Page::Scenes, Page::ScreenEdges, Page::Test],
+    &[Page::Options, Page::Transfer],
+    &[Page::QuickStart, Page::About],
+];
+
+const NAV_ITEM_HEIGHT: f32 = 34.0;
+const NAV_ITEM_GAP: f32 = 2.0;
+const NAV_DIVIDER_HEIGHT: f32 = 9.0;
+
+/// 导航项在侧栏里的纵向起点（含组间分隔线占位），选中指示条与真实布局共用。
+fn sidebar_item_top(page: Page) -> f32 {
+    let mut y = 0.0;
+    for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
+        if group_index > 0 {
+            y += NAV_ITEM_GAP + NAV_DIVIDER_HEIGHT + NAV_ITEM_GAP;
+        }
+        for (item_index, item) in group.iter().enumerate() {
+            if item_index > 0 {
+                y += NAV_ITEM_GAP;
+            }
+            if *item == page {
+                return y;
+            }
+            y += NAV_ITEM_HEIGHT;
+        }
+    }
+    y
+}
+
 impl Page {
     pub const ALL: [Page; 8] = [
         Page::Gestures,
         Page::Scenes,
         Page::ScreenEdges,
-        Page::Options,
         Page::Test,
+        Page::Options,
         Page::Transfer,
-        Page::About,
         Page::QuickStart,
+        Page::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -679,7 +809,6 @@ fn compact_scope(rule: &GestureRule, config: &Config) -> String {
 fn option_placeholder(field: TextField) -> &'static str {
     match field {
         TextField::PauseHotkey => "ctrl+shift+alt+w",
-        TextField::DisabledApps => "game.exe, browser.exe",
         TextField::MinSegmentPx => "24",
         TextField::InitialMovePx => "4",
         TextField::InitialStayTimeoutMs => "0",
@@ -1041,7 +1170,6 @@ enum SelectMenu {
 /// 按键录入的目标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
-    Onboarding,
     Record,
     Recover,
     Restore,
@@ -1053,8 +1181,6 @@ enum ModalKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalAction {
-    OnboardingComplete,
-    OnboardingSkip,
     RecoverConfirm,
     RecoverCancel,
     RestoreConfirm,
@@ -1165,8 +1291,10 @@ pub struct AppShell {
     detail_scene_menu_open: bool,
     scene_selected: usize,
     scene_match_selected: usize,
+    scene_blacklist_selected: bool,
     scene_name_input: Entity<InputState>,
     scene_inputs: Vec<(ScopeField, Entity<InputState>)>,
+    blacklist_input: Entity<InputState>,
     test: TestPanel,
     test_process: Entity<InputState>,
     test_path: Entity<InputState>,
@@ -1183,9 +1311,7 @@ pub struct AppShell {
     confirm_restore: bool,
     confirm_screen_restore: bool,
     confirm_scene_delete: bool,
-    onboarding_open: bool,
-    onboarding_step: usize,
-    onboarding_prev_step: usize,
+    onboarding_opening: Rc<RefCell<bool>>,
     load_error: Option<String>,
     recovery_backup: Option<Config>,
     confirm_recover_default: bool,
@@ -1237,6 +1363,58 @@ pub struct AppShell {
     _subscriptions: Vec<Subscription>,
     /// 隔离 UI 命中测试：渲染时记录可点击元素的实际布局边界（仅 STROKEFLOW_UI_TEST 开启）
     ui_probe: Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>>,
+}
+
+fn screen_slot_short_for(
+    config: &Config,
+    pending: &BTreeMap<ScreenSlot, (ActionDraft, String)>,
+    slot: ScreenSlot,
+) -> String {
+    if pending.contains_key(&slot) {
+        return "动作有误".to_string();
+    }
+    match config.screen_action(slot) {
+        Some(binding) => match binding.name.as_deref().filter(|name| !name.trim().is_empty()) {
+            Some(name) => name.to_string(),
+            None => model::action_value(&binding.action),
+        },
+        None => "未设置".to_string(),
+    }
+}
+
+fn screen_slot_full_for(
+    config: &Config,
+    pending: &BTreeMap<ScreenSlot, (ActionDraft, String)>,
+    slot: ScreenSlot,
+) -> String {
+    if pending.contains_key(&slot) {
+        return "动作草稿有错误".to_string();
+    }
+    match config.screen_action(slot) {
+        Some(binding) => model::action_text(&binding.action),
+        None => "什么也不做".to_string(),
+    }
+}
+
+fn probe_overlay_for(
+    probe: &Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>>,
+    key: impl Into<String>,
+) -> gpui::AnyElement {
+    let Some(probe) = probe.clone() else {
+        return div().absolute().top_0().left_0().size_full().into_any_element();
+    };
+    let key = key.into();
+    canvas(
+        move |bounds, _window, _cx| {
+            probe.borrow_mut().insert(key.clone(), bounds);
+        },
+        |_bounds, _state, _window, _cx| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
 }
 
 impl AppShell {
@@ -2370,6 +2548,9 @@ impl AppShell {
     fn sync_scene_state_after_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_scene_delete = false;
         let scene_count = self.draft.config.scenes.len();
+        if scene_count == 0 {
+            self.scene_blacklist_selected = true;
+        }
         self.scene_selected = if scene_count == 0 { 0 } else { self.scene_selected.min(scene_count - 1) };
         let match_count = self
             .draft
@@ -2515,8 +2696,43 @@ impl AppShell {
         }
         self.scene_selected = index;
         self.scene_match_selected = 0;
+        self.scene_blacklist_selected = false;
         self.sync_scene_inputs(window, cx);
         cx.notify();
+    }
+
+    fn select_blacklist_scene(&mut self, cx: &mut Context<Self>) {
+        self.scene_blacklist_selected = true;
+        cx.notify();
+    }
+
+    fn add_blacklist_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.blacklist_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.set_status("先输入要禁用的进程名", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let added = self.draft.add_disabled_apps(&text);
+        if added == 0 {
+            self.set_status("名单里已经有这个程序", StatusKind::Warn);
+        } else {
+            self.note_draft_changed();
+            self.blacklist_input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.set_status(
+                format!("黑名单场景已加入 {added} 个程序（底栏「保存」后生效）"),
+                StatusKind::Info,
+            );
+            cx.notify();
+        }
+    }
+
+    fn remove_blacklist_action(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.draft.remove_disabled_app(index) {
+            self.note_draft_changed();
+            self.set_status("已从黑名单场景移除（可点「放弃修改」还原）", StatusKind::Info);
+            cx.notify();
+        }
     }
 
     fn select_scene_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2589,6 +2805,7 @@ impl AppShell {
         if let Some(index) = self.draft.copy_scene(self.scene_selected) {
             self.scene_selected = index;
             self.scene_match_selected = 0;
+            self.scene_blacklist_selected = false;
             self.flash_scene_row(index);
             self.note_draft_changed();
             self.sync_scene_inputs(window, cx);
@@ -2662,12 +2879,6 @@ impl AppShell {
 
     fn apply_modal_action(&mut self, action: ModalAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            ModalAction::OnboardingComplete => {
-                self.finish_onboarding(settings::onboarding::Outcome::Completed, cx);
-            }
-            ModalAction::OnboardingSkip => {
-                self.finish_onboarding(settings::onboarding::Outcome::Skipped, cx);
-            }
             ModalAction::RecoverConfirm => self.recover_defaults_action(window, cx),
             ModalAction::RecoverCancel => {
                 self.confirm_recover_default = false;
@@ -2696,7 +2907,8 @@ impl AppShell {
         }
     }
 
-    pub fn start_onboarding(&mut self, cx: &mut Context<Self>) {
+    /// 打开独立的新手引导窗口；已经开着就置前，不再叠第二扇，也不挡住/锁住设置窗口。
+    pub fn start_onboarding(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.record_locked() {
             self.set_status("录制中不能打开新手引导：先点「保存录制」或「取消录制」", StatusKind::Warn);
             cx.notify();
@@ -2707,61 +2919,78 @@ impl AppShell {
         self.open_select = None;
         self.scene_menu_open = false;
         self.detail_scene_menu_open = false;
-        self.onboarding_open = true;
-        self.onboarding_step = 0;
-        self.onboarding_prev_step = 0;
-        self.set_status(format!("新手引导：1 / {ONBOARDING_STEPS}"), StatusKind::Info);
-        cx.notify();
-    }
-
-    fn onboarding_step_to(&mut self, step: usize, cx: &mut Context<Self>) {
-        let next = step.min(ONBOARDING_STEPS - 1);
-        if next != self.onboarding_step {
-            self.onboarding_prev_step = self.onboarding_step;
-            self.onboarding_step = next;
-            self.set_status(format!("新手引导：{} / {ONBOARDING_STEPS}", next + 1), StatusKind::Info);
+        let onboarding_type = std::any::type_name::<OnboardingWindow>();
+        if let Some(handle) = cx
+            .windows()
+            .into_iter()
+            .find(|handle| handle.root_entity_type_name() == onboarding_type)
+        {
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+                window.refresh();
+            });
             cx.notify();
+            return;
         }
-    }
-
-    fn onboarding_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.onboarding_step + 1 >= ONBOARDING_STEPS {
-            self.start_modal_close(ModalKind::Onboarding, ModalAction::OnboardingComplete, window, cx);
-        } else {
-            self.onboarding_step_to(self.onboarding_step + 1, cx);
+        if *self.onboarding_opening.borrow() {
+            return;
         }
-    }
-
-    fn onboarding_prev(&mut self, cx: &mut Context<Self>) {
-        if self.onboarding_step > 0 {
-            self.onboarding_step_to(self.onboarding_step - 1, cx);
-        }
-    }
-
-    fn skip_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_modal_close(ModalKind::Onboarding, ModalAction::OnboardingSkip, window, cx);
-    }
-
-    fn finish_onboarding(&mut self, outcome: settings::onboarding::Outcome, cx: &mut Context<Self>) {
-        self.onboarding_open = false;
-        let label = match outcome {
-            settings::onboarding::Outcome::Completed => "引导完成",
-            settings::onboarding::Outcome::Skipped => "已跳过引导",
-        };
-        let result = self
-            .onboarding_config_file()
-            .map(|path| settings::onboarding::mark_done(&path, outcome));
-        match result {
-            Some(Ok(_)) => self.set_status(format!("{label}；以后可在「快速入门」或「选项」里重新查看"), StatusKind::Info),
-            Some(Err(error)) => self.set_status(format!("{label}，但保存引导状态失败：{error}"), StatusKind::Warn),
-            None => self.set_status(label, StatusKind::Info),
-        }
+        *self.onboarding_opening.borrow_mut() = true;
+        let config = self.draft.config.clone();
+        let config_path = self.onboarding_config_file();
+        let logo = self.brand_logo_small.clone();
+        let animations = self.animations_enabled && !self.self_test;
+        let desired = size(px(720.), px(560.));
+        let parent = window.bounds();
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|display| {
+                let bounds = display.visible_bounds();
+                parent.center().x >= bounds.left()
+                    && parent.center().x <= bounds.right()
+                    && parent.center().y >= bounds.top()
+                    && parent.center().y <= bounds.bottom()
+            })
+            .or_else(|| cx.primary_display())
+            .map(|display| display.visible_bounds())
+            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
+        let bounds = place_secondary_bounds(parent, display, desired);
+        let opening = self.onboarding_opening.clone();
+        let options = onboarding_window_options(bounds);
+        let task = App::open_window(cx, options, move |window, cx| {
+            let view = cx.new(|cx| OnboardingWindow::new(config, config_path, logo, animations, cx));
+            let bounds_subscription = view.update(cx, |_, cx| cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+            view.update(cx, |this, cx| {
+                this._bounds_subscription = Some(bounds_subscription);
+                cx.notify();
+            });
+            let weak = view.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| this.closed_by_user(cx));
+                }
+                true
+            });
+            let focus = view.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            view
+        });
+        App::spawn(cx, async move |async_cx| {
+            let result = task.await;
+            *opening.borrow_mut() = false;
+            if let Err(error) = result {
+                eprintln!("打开新手引导窗口失败：{error}");
+            }
+            let _ = async_cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+        self.set_status("已在新窗口中打开新手引导", StatusKind::Info);
         cx.notify();
     }
 
     fn context_menu_blocked(&self) -> bool {
         self.record_locked()
-            || self.onboarding_open
             || self.confirm_recover_default
             || self.confirm_restore
             || self.confirm_screen_restore
@@ -2839,6 +3068,7 @@ impl AppShell {
         self.select_page(Page::Scenes, cx);
         self.scene_selected = index;
         self.scene_match_selected = match_index;
+        self.scene_blacklist_selected = false;
         self.sync_scene_inputs(window, cx);
         self.scene_list_scroll.scroll_to_item(index);
         self.set_status(
@@ -3517,6 +3747,7 @@ impl AppShell {
         let index = self.draft.add_scene();
         self.scene_selected = index;
         self.scene_match_selected = 0;
+        self.scene_blacklist_selected = false;
         self.flash_scene_row(index);
         self.note_draft_changed();
         self.sync_scene_inputs(window, cx);
@@ -3755,9 +3986,6 @@ impl AppShell {
     // ── 关窗保护与键盘 ──────────────────────────────────────────
 
     fn close_requested(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.onboarding_open {
-            self.finish_onboarding(settings::onboarding::Outcome::Skipped, cx);
-        }
         if self.key_capture.is_some() {
             self.clear_key_capture();
         }
@@ -3797,9 +4025,6 @@ impl AppShell {
     /// 引擎要求退出/重启时调用：没有未保存草稿直接允许退出；有草稿则显示窗口并弹出保存/放弃/取消，
     /// 同时通知引擎“退出被暂缓”，用户取消时由 cancel_close 通知引擎继续运行。
     pub fn request_engine_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.onboarding_open {
-            self.finish_onboarding(settings::onboarding::Outcome::Skipped, cx);
-        }
         if self.key_capture.is_some() {
             self.clear_key_capture();
         }
@@ -4031,16 +4256,6 @@ impl AppShell {
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        if self.onboarding_open {
-            if key.eq_ignore_ascii_case("escape") {
-                self.skip_onboarding(window, cx);
-            } else if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("right") {
-                self.onboarding_next(window, cx);
-            } else if key.eq_ignore_ascii_case("left") {
-                self.onboarding_prev(cx);
-            }
-            return;
-        }
         if key.eq_ignore_ascii_case("escape") && self.context_menu.is_some() {
             self.close_context_menu(cx);
             return;
@@ -8521,6 +8736,149 @@ impl AppShell {
             )
     }
 
+    fn blacklist_scene_row(&self, view: &Entity<Self>, cx: &App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let selected = self.scene_blacklist_selected || self.draft.config.scenes.is_empty();
+        let count = self.draft.blacklist().len();
+        let view_click = view.clone();
+        let hover_bg = crate::theme::hover(dark);
+        div()
+            .id("scene-blacklist")
+            .role(Role::Button)
+            .aria_label(format!("黑名单场景（内置），{count} 个进程"))
+            .relative()
+            .w_full()
+            .min_h(px(40.))
+            .px_3()
+            .py(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if selected { theme.primary.opacity(0.45) } else { theme.border.opacity(0.75) })
+            .bg(if selected { theme.list_active } else { crate::theme::inset(dark) })
+            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(selected, |this| {
+                this.child(div().absolute().left(px(2.)).top(px(10.)).bottom(px(10.)).w(px(2.5)).rounded_full().bg(theme.primary))
+            })
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(theme.danger))
+            .child(div().flex_none().text_size(px(12.5)).font_semibold().text_color(theme.foreground).child("黑名单场景"))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(theme.muted)
+                    .text_size(px(9.5))
+                    .text_color(theme.muted_foreground)
+                    .child("内置"),
+            )
+            .child(div().flex_1().min_w(px(0.)))
+            .child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child(format!("{count} 个进程")))
+            .child(self.probe_overlay("scene-blacklist"))
+            .on_click(move |_, _window, cx| {
+                view_click.update(cx, |this, cx| this.select_blacklist_scene(cx));
+            })
+            .into_any_element()
+    }
+
+    fn blacklist_scene_detail(&self, view: &Entity<Self>, cx: &App) -> Div {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let names: Vec<String> = self.draft.blacklist().to_vec();
+        let mut detail = div().w_full().min_w(px(0.)).px_6().pt_5().pb_6().flex().flex_col().gap_4();
+        detail = detail.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w(px(0.))
+                .child(div().flex_none().size(px(8.)).rounded_full().bg(theme.danger))
+                .child(div().flex_none().text_size(px(16.)).font_semibold().text_color(theme.foreground).child("黑名单场景"))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(crate::theme::inset(dark))
+                        .text_size(px(10.5))
+                        .text_color(theme.muted_foreground)
+                        .child("内置"),
+                )
+                .child(div().flex_1())
+                .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child(format!("{} 个进程", names.len()))),
+        );
+        detail = detail.child(self.hint_line("名单里的程序整体禁用手势，不受场景开关影响。", cx));
+        detail = detail.child(self.section_heading("进程名", cx));
+        let mut chips = div().w_full().flex().flex_wrap().gap_2();
+        if names.is_empty() {
+            chips = chips.child(self.hint_line("还没有禁用的程序。", cx));
+        }
+        for (index, name) in names.iter().enumerate() {
+            let view_remove = view.clone();
+            let remove = div()
+                .id(format!("scene-blacklist-remove-{index}"))
+                .role(Role::Button)
+                .aria_label(format!("移除 {name}"))
+                .relative()
+                .size(px(20.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.danger.opacity(0.18)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(theme.muted_foreground)
+                .child("×")
+                .child(self.probe_overlay(format!("scene-blacklist-remove-{index}")))
+                .on_click(move |_, _window, cx| {
+                    view_remove.update(cx, |this, cx| this.remove_blacklist_action(index, cx));
+                });
+            chips = chips.child(
+                div()
+                    .id(format!("scene-blacklist-chip-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(28.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border.opacity(0.85))
+                    .bg(crate::theme::inset(dark))
+                    .child(div().text_size(px(12.)).text_color(theme.foreground).child(name.clone()))
+                    .child(remove),
+            );
+        }
+        detail = detail.child(chips);
+        let view_add = view.clone();
+        let add_button = Button::new("scene-blacklist-add").small().primary().label("添加").on_click(move |_, window, cx| {
+            view_add.update(cx, |this, cx| this.add_blacklist_action(window, cx));
+        });
+        detail = detail.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(self.probed("scene-blacklist-input", Input::new(&self.blacklist_input).cleanable(true).w_full())),
+                )
+                .child(self.probed("scene-blacklist-add", add_button)),
+        );
+        detail
+    }
+
     fn scenes_page(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
         let dark = theme.is_dark();
@@ -8559,12 +8917,12 @@ impl AppShell {
         if let Some(problem) = &self.draft.problems.general {
             left = left.child(div().px_4().pb_2().child(self.notice_box(format!("配置校验：{problem}"), theme.danger, cx)));
         }
-        if self.draft.config.scenes.is_empty() {
-            left = left.child(div().px_4().py_3().child(self.hint_line("还没有场景。", cx)));
-            return div().flex().flex_1().min_h(px(0.)).w_full().child(left).child(div().flex_1());
-        }
-
-        let selected = self.scene_selected.min(scene_count - 1);
+        left = left.child(div().px_3().pt_2().child(self.blacklist_scene_row(view, cx)));
+        left = left.child(
+            div().px_4().pt_3().pb_1().text_size(px(11.)).text_color(theme.muted_foreground).child("自定义场景"),
+        );
+        let selected = if scene_count == 0 { 0 } else { self.scene_selected.min(scene_count - 1) };
+        let blacklist_selected = self.scene_blacklist_selected || scene_count == 0;
         let mut scene_list = div()
             .id("scene-list")
             .track_scroll(&self.scene_list_scroll)
@@ -8576,6 +8934,9 @@ impl AppShell {
             .gap(px(2.))
             .px_3()
             .pb_3();
+        if scene_count == 0 {
+            scene_list = scene_list.child(div().py_2().child(self.hint_line("还没有自定义场景。", cx)));
+        }
         for (index, scene) in self.draft.config.scenes.iter().enumerate() {
             let view_select = view.clone();
             let name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
@@ -8592,7 +8953,7 @@ impl AppShell {
                 if scene.enabled { "" } else { "（停用）" },
                 scene.matches.len()
             );
-            let is_selected = index == selected;
+            let is_selected = !blacklist_selected && index == selected;
             let ink = scene_color(&scene.id, cx);
             let view_context = view.clone();
             let row = div()
@@ -8661,7 +9022,9 @@ impl AppShell {
         );
 
         let mut detail = div().w_full().min_w(px(0.)).px_6().pt_5().pb_6().flex().flex_col().gap_4();
-        if let Some(scene) = self.draft.config.scenes.get(selected).cloned() {
+        if blacklist_selected {
+            detail = self.blacklist_scene_detail(view, cx);
+        } else if let Some(scene) = self.draft.config.scenes.get(selected).cloned() {
             let ink = scene_color(&scene.id, cx);
             let scene_name = if scene.name.trim().is_empty() { scene.id.clone() } else { scene.name.clone() };
             let view_enable = view.clone();
@@ -8855,9 +9218,10 @@ impl AppShell {
                 }
             }
         }
+        let detail_key = if blacklist_selected { "blacklist".to_string() } else { selected.to_string() };
         let detail_el: gpui::AnyElement = if anim {
             detail
-                .with_animation(format!("scene-detail-{selected}"), anim_normal(cx), |el, delta| {
+                .with_animation(format!("scene-detail-{detail_key}"), anim_normal(cx), |el, delta| {
                     el.opacity(0.2 + 0.8 * delta).relative().top(px((1.0 - delta) * 6.0))
                 })
                 .into_any_element()
@@ -8975,38 +9339,15 @@ impl AppShell {
             );
         content = content.child(self.page_card(cx).child(switches));
 
-        let mut list = div()
-            .relative()
-            .w(px(if self.is_narrow() { 196. } else { 232. }))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .pr_3()
-            .border_r_1()
-            .border_color(theme.border.opacity(0.8));
-        list = list.child(self.screen_group_heading("触发角", !hot_on, cx));
-        for slot in [
-            ScreenSlot::Corner(ScreenCorner::LeftTop),
-            ScreenSlot::Corner(ScreenCorner::RightTop),
-            ScreenSlot::Corner(ScreenCorner::LeftBottom),
-            ScreenSlot::Corner(ScreenCorner::RightBottom),
-        ] {
-            list = list.child(self.screen_slot_row(view, slot, cx));
-        }
-        list = list.child(div().h(px(6.)));
-        list = list.child(self.screen_group_heading("摩擦边", !rub_on, cx));
-        for slot in [
-            ScreenSlot::Edge(ScreenEdge::Top),
-            ScreenSlot::Edge(ScreenEdge::Bottom),
-            ScreenSlot::Edge(ScreenEdge::Left),
-            ScreenSlot::Edge(ScreenEdge::Right),
-        ] {
-            list = list.child(self.screen_slot_row(view, slot, cx));
-        }
-        list = list.child(self.probe_overlay("screen-slot-list"));
-
-        let mut editor = div().flex_1().min_w(px(0.)).flex().flex_col().gap_3().pl_4();
+        let mut panel = self.page_card(cx).child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(self.screen_outline(Some(view), 1.0, true, cx)),
+        );
         if let Some(slot) = self.screen_slot {
             let group_label = match slot {
                 ScreenSlot::Corner(_) => "触发角",
@@ -9016,6 +9357,7 @@ impl AppShell {
                 ScreenSlot::Corner(_) => hot_on,
                 ScreenSlot::Edge(_) => rub_on,
             };
+            let mut editor = div().w_full().max_w(px(600.)).flex().flex_col().gap_3();
             editor = editor
                 .child(
                     div()
@@ -9041,11 +9383,11 @@ impl AppShell {
                 editor = editor.child(self.hint_line("所属总开关已关闭，保存后暂不触发。", cx));
             }
             editor = editor.child(self.probe_overlay(format!("screen-editor-{}", slot.key())));
+            panel = panel.child(div().w_full().flex().justify_center().child(editor));
+        } else {
+            panel = panel.child(self.hint_line("点击屏幕轮廓外的边线或角落修改动作。", cx));
         }
-        let panel = self
-            .page_card(cx)
-            .child(div().relative().w_full().flex().items_start().child(list).child(editor))
-            .child(self.probe_overlay("screen-edge-panel"));
+        panel = panel.child(self.probe_overlay("screen-edge-panel"));
         content = content.child(panel);
 
         let view_restore = view.clone();
@@ -9097,96 +9439,301 @@ impl AppShell {
             .child(self.probe_overlay("screen-edges-viewport"))
     }
 
-    fn screen_group_heading(&self, title: &str, disabled: bool, cx: &App) -> Div {
-        let theme = cx.theme();
-        div()
-            .w_full()
-            .px_2()
-            .pt_1()
-            .pb_1()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().text_size(px(11.)).font_semibold().text_color(theme.muted_foreground).child(title.to_string()))
-            .when(disabled, |this| {
-                this.child(div().text_size(px(10.)).text_color(theme.warning).child("已关闭"))
-            })
+    fn screen_outline(
+        &self,
+        view: Option<&Entity<Self>>,
+        scale: f32,
+        show_labels: bool,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        Self::screen_outline_view(
+            &self.draft.config,
+            &self.screen_pending,
+            self.screen_slot,
+            view,
+            &self.ui_probe,
+            scale,
+            show_labels,
+            cx,
+        )
     }
 
-    fn screen_slot_row(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> gpui::AnyElement {
+    /// 触发角与摩擦边的屏幕轮廓示意图：圆角矩形代表屏幕，外侧四段直线是摩擦边，
+    /// 外侧四段圆弧是触发角。点击任一段即选中并进入下方动作编辑；向导复用同一套视觉。
+    fn screen_outline_view(
+        config: &Config,
+        pending: &BTreeMap<ScreenSlot, (ActionDraft, String)>,
+        selected: Option<ScreenSlot>,
+        view: Option<&Entity<Self>>,
+        probe: &Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>>,
+        scale: f32,
+        show_labels: bool,
+        cx: &App,
+    ) -> gpui::AnyElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
-        let selected = self.screen_slot == Some(slot);
-        let pending = self.screen_pending.get(&slot).map(|(_, message)| message.clone());
-        let binding = self.draft.config.screen_action(slot);
-        let summary = if pending.is_some() {
-            "动作有误".to_string()
-        } else if let Some(binding) = binding {
-            match binding.name.as_deref().filter(|name| !name.trim().is_empty()) {
-                Some(name) => name.to_string(),
-                None => model::action_value(&binding.action),
-            }
-        } else {
-            "什么也不做".to_string()
-        };
-        let full = if pending.is_some() {
-            "动作草稿有错误".to_string()
-        } else if let Some(binding) = binding {
-            model::action_text(&binding.action)
-        } else {
-            "什么也不做".to_string()
-        };
-        let dot = if pending.is_some() {
-            theme.danger
-        } else if let Some(binding) = binding {
-            action_color(action_kind_of(&binding.action), cx)
-        } else {
-            theme.muted_foreground
-        };
-        let view_click = view.clone();
-        let hover_bg = crate::theme::hover(dark);
-        div()
-            .id(format!("screen-slot-{}", slot.key()))
-            .role(Role::Button)
-            .aria_label(format!("{}：{}", slot.label(), full))
-            .relative()
-            .w_full()
-            .h(px(38.))
-            .px_3()
-            .rounded(px(7.))
-            .cursor_pointer()
-            .bg(if selected { theme.list_active } else { gpui::transparent_black() })
-            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(selected, |this| {
-                this.child(div().absolute().left(px(1.)).top(px(9.)).bottom(px(9.)).w(px(2.5)).rounded_full().bg(theme.primary))
-            })
-            .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .when(selected, |this| this.font_semibold())
-                    .text_color(if selected { theme.foreground } else { theme.secondary_foreground })
-                    .child(slot.label()),
-            )
-            .child(div().flex_1().min_w(px(0.)))
-            .child(
+        let screen = screen_map::screen_rect();
+
+        let mut body = div()
+            .absolute()
+            .left(px(screen.left * scale))
+            .top(px(screen.top * scale))
+            .w(px(screen.width * scale))
+            .h(px(screen.height * scale))
+            .rounded(px(screen_map::SCREEN_RADIUS * scale))
+            .border_1()
+            .border_color(crate::theme::border_strong(dark))
+            .bg(crate::theme::surface_alt(dark))
+            .overflow_hidden();
+        if show_labels {
+            let side = 92.0 * scale;
+            let label = |slot: ScreenSlot| -> Div {
+                let short = screen_slot_short_for(config, pending, slot);
+                let is_pending = pending.contains_key(&slot);
+                let bound = config.screen_action(slot).is_some();
+                let is_selected = selected == Some(slot);
                 div()
                     .min_w(px(0.))
-                    .max_w(px(108.))
                     .truncate()
-                    .text_size(px(11.))
-                    .text_color(if pending.is_some() { theme.danger } else { theme.muted_foreground })
-                    .child(summary),
-            )
-            .child(self.probe_overlay(format!("screen-slot-{}", slot.key())))
-            .on_click(move |_, window, cx| {
-                view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
-            })
-            .into_any_element()
+                    .text_size(px(9.5 * scale))
+                    .when(is_selected, |this| this.font_semibold())
+                    .text_color(if is_pending {
+                        theme.danger
+                    } else if is_selected {
+                        theme.foreground
+                    } else if bound {
+                        theme.secondary_foreground
+                    } else {
+                        theme.muted_foreground.opacity(0.72)
+                    })
+                    .child(short)
+            };
+            let center = if let Some(slot) = selected {
+                let is_pending = pending.contains_key(&slot);
+                div()
+                    .min_w(px(0.))
+                    .max_w(px(140. * scale))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(1.))
+                    .child(div().text_size(px(11.5 * scale)).font_semibold().text_color(theme.foreground).child(slot.label()))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(9.5 * scale))
+                            .text_color(if is_pending { theme.danger } else { theme.muted_foreground })
+                            .child(screen_slot_full_for(config, pending, slot)),
+                    )
+            } else {
+                div()
+                    .text_size(px(10. * scale))
+                    .text_color(theme.muted_foreground)
+                    .child("点击边线或角落")
+            };
+            let top = div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(2.))
+                .child(div().w(px(side)).min_w(px(0.)).flex().child(label(ScreenSlot::Corner(ScreenCorner::LeftTop))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .justify_center()
+                        .child(label(ScreenSlot::Edge(ScreenEdge::Top))),
+                )
+                .child(
+                    div()
+                        .w(px(side))
+                        .min_w(px(0.))
+                        .flex()
+                        .justify_end()
+                        .child(label(ScreenSlot::Corner(ScreenCorner::RightTop))),
+                );
+            let middle = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(div().w(px(side)).min_w(px(0.)).flex().child(label(ScreenSlot::Edge(ScreenEdge::Left))))
+                .child(div().flex_1().min_w(px(0.)).flex().justify_center().child(center))
+                .child(
+                    div()
+                        .w(px(side))
+                        .min_w(px(0.))
+                        .flex()
+                        .justify_end()
+                        .child(label(ScreenSlot::Edge(ScreenEdge::Right))),
+                );
+            let bottom = div()
+                .w_full()
+                .flex()
+                .items_end()
+                .gap(px(2.))
+                .child(div().w(px(side)).min_w(px(0.)).flex().child(label(ScreenSlot::Corner(ScreenCorner::LeftBottom))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .justify_center()
+                        .child(label(ScreenSlot::Edge(ScreenEdge::Bottom))),
+                )
+                .child(
+                    div()
+                        .w(px(side))
+                        .min_w(px(0.))
+                        .flex()
+                        .justify_end()
+                        .child(label(ScreenSlot::Corner(ScreenCorner::RightBottom))),
+                );
+            body = body
+                .p(px(10. * scale))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(top)
+                .child(middle)
+                .child(bottom);
+        }
+
+        let mut root = div()
+            .relative()
+            .flex_none()
+            .w(px(screen_map::DESIGN_WIDTH * scale))
+            .h(px(screen_map::DESIGN_HEIGHT * scale))
+            .child(body);
+
+        for corner in [
+            ScreenCorner::LeftTop,
+            ScreenCorner::RightTop,
+            ScreenCorner::RightBottom,
+            ScreenCorner::LeftBottom,
+        ] {
+            let slot = ScreenSlot::Corner(corner);
+            let rect = screen_map::corner_box(corner);
+            let is_selected = selected == Some(slot);
+            let is_pending = pending.contains_key(&slot);
+            let binding = config.screen_action(slot);
+            let color = if is_pending {
+                theme.danger
+            } else if let Some(binding) = binding {
+                action_color(action_kind_of(&binding.action), cx)
+            } else if is_selected {
+                theme.muted_foreground.opacity(0.9)
+            } else {
+                theme.muted_foreground.opacity(0.38)
+            };
+            let stroke = if is_selected { 6.2 } else { 4.4 };
+            let bytes = screen_map::corner_arc_svg(corner, stroke);
+            let size = rect.width * scale;
+            let visual = svg().data(&bytes).w(px(size)).h(px(size)).text_color(color);
+            let hover_bg = if is_selected { theme.primary.opacity(0.16) } else { theme.primary.opacity(0.08) };
+            let inner = div()
+                .relative()
+                .size_full()
+                .rounded(px(12.))
+                .bg(if is_selected { theme.primary.opacity(0.12) } else { gpui::transparent_black() })
+                .when(is_selected, |this| this.border_1().border_color(theme.primary.opacity(0.45)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(visual);
+            let inner: gpui::AnyElement = if let Some(view) = view {
+                let view_click = view.clone();
+                let full = screen_slot_full_for(config, pending, slot);
+                inner
+                    .id(format!("screen-slot-{}", slot.key()))
+                    .role(Role::Button)
+                    .aria_label(format!("{}：{}", slot.label(), full))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .child(probe_overlay_for(probe, format!("screen-slot-{}", slot.key())))
+                    .on_click(move |_, window, cx| {
+                        view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
+                    })
+                    .into_any_element()
+            } else {
+                inner.into_any_element()
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(rect.left * scale))
+                    .top(px(rect.top * scale))
+                    .w(px(rect.width * scale))
+                    .h(px(rect.height * scale))
+                    .child(inner),
+            );
+        }
+
+        for edge in [ScreenEdge::Top, ScreenEdge::Bottom, ScreenEdge::Left, ScreenEdge::Right] {
+            let slot = ScreenSlot::Edge(edge);
+            let rect = screen_map::slot_hit_rect(slot);
+            let is_selected = selected == Some(slot);
+            let is_pending = pending.contains_key(&slot);
+            let binding = config.screen_action(slot);
+            let color = if is_pending {
+                theme.danger
+            } else if let Some(binding) = binding {
+                action_color(action_kind_of(&binding.action), cx)
+            } else if is_selected {
+                theme.muted_foreground.opacity(0.9)
+            } else {
+                theme.muted_foreground.opacity(0.38)
+            };
+            let horizontal = matches!(edge, ScreenEdge::Top | ScreenEdge::Bottom);
+            let thickness = (if is_selected { 6.0 } else { 4.5 }) * scale;
+            let bar = div()
+                .rounded_full()
+                .bg(color)
+                .when(horizontal, |this| this.w_full().h(px(thickness)))
+                .when(!horizontal, |this| this.h_full().w(px(thickness)));
+            let hover_bg = if is_selected { theme.primary.opacity(0.16) } else { theme.primary.opacity(0.08) };
+            let inner = div()
+                .relative()
+                .size_full()
+                .rounded(px(10.))
+                .bg(if is_selected { theme.primary.opacity(0.12) } else { gpui::transparent_black() })
+                .when(is_selected, |this| this.border_1().border_color(theme.primary.opacity(0.45)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(bar);
+            let inner: gpui::AnyElement = if let Some(view) = view {
+                let view_click = view.clone();
+                let full = screen_slot_full_for(config, pending, slot);
+                inner
+                    .id(format!("screen-slot-{}", slot.key()))
+                    .role(Role::Button)
+                    .aria_label(format!("{}：{}", slot.label(), full))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .child(probe_overlay_for(probe, format!("screen-slot-{}", slot.key())))
+                    .on_click(move |_, window, cx| {
+                        view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
+                    })
+                    .into_any_element()
+            } else {
+                inner.into_any_element()
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(rect.left * scale))
+                    .top(px(rect.top * scale))
+                    .w(px(rect.width * scale))
+                    .h(px(rect.height * scale))
+                    .child(inner),
+            );
+        }
+
+        root.into_any_element()
     }
 
     fn screen_slot_editor(&self, view: &Entity<Self>, slot: ScreenSlot, cx: &App) -> Div {
@@ -9506,8 +10053,8 @@ impl AppShell {
                 Button::new("opt-onboarding")
                     .small()
                     .label("重新查看引导")
-                    .on_click(move |_, _window, cx| {
-                        view_onboarding.update(cx, |this, cx| this.start_onboarding(cx));
+                    .on_click(move |_, window, cx| {
+                        view_onboarding.update(cx, |this, cx| this.start_onboarding(window, cx));
                     }),
             )),
             None,
@@ -9515,7 +10062,7 @@ impl AppShell {
             cx,
         ));
 
-        for field in [TextField::PauseHotkey, TextField::DisabledApps] {
+        for field in [TextField::PauseHotkey] {
             let input = self.option_input(field).clone();
             let control = self.text_input_control(&input);
             general_card = general_card.child(self.setting_row(
@@ -9883,8 +10430,8 @@ impl AppShell {
                     .small()
                     .primary()
                     .label("打开新手引导")
-                    .on_click(move |_, _window, cx| {
-                        view_onboarding.update(cx, |this, cx| this.start_onboarding(cx));
+                    .on_click(move |_, window, cx| {
+                        view_onboarding.update(cx, |this, cx| this.start_onboarding(window, cx));
                     }),
             ));
         div().flex_1().min_h(px(0.)).flex().flex_col().child(
@@ -10065,191 +10612,19 @@ impl AppShell {
             .child(self.probe_overlay("test-viewport"))
     }
 
-    // ── 渲染：新手引导向导 ──────────────────────────────────────
-
-    fn onboarding_dialog(&self, view: &Entity<Self>, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let step = self.onboarding_step.min(ONBOARDING_STEPS - 1);
-        let (title, body) = onboarding_meta(step);
-        let last = step + 1 >= ONBOARDING_STEPS;
-        let view_prev = view.clone();
-        let view_next = view.clone();
-        let view_skip = view.clone();
-
-        let prev = self.onboarding_prev_step.min(ONBOARDING_STEPS - 1);
-        let start_f = (prev + 1) as f32 / ONBOARDING_STEPS as f32;
-        let end_f = (step + 1) as f32 / ONBOARDING_STEPS as f32;
-        let animate_progress = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
-        let fill_base = div()
-            .absolute()
-            .left_0()
-            .top_0()
-            .h_full()
-            .rounded_full()
-            .bg(theme.primary)
-            .w(px(120.0 * if animate_progress { start_f } else { end_f }));
-        let fill: gpui::AnyElement = if animate_progress && (start_f - end_f).abs() > 0.001 {
-            fill_base
-                .with_animation(format!("onboarding-progress-{prev}-{step}"), anim_normal(cx), move |el, delta| {
-                    el.w(px(120.0 * (start_f + (end_f - start_f) * delta)))
-                })
-                .into_any_element()
-        } else {
-            fill_base.into_any_element()
-        };
-        let progress = div()
-            .relative()
-            .w(px(120.))
-            .h(px(3.))
-            .rounded_full()
-            .bg(crate::theme::border_strong(dark).opacity(0.5))
-            .overflow_hidden()
-            .child(fill);
-
-        let direction = if step >= self.onboarding_prev_step { 1.0f32 } else { -1.0f32 };
-        let step_body = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.onboarding_visual(step, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_size(px(18.)).font_semibold().text_color(theme.foreground).child(title))
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(px(12.5))
-                            .text_color(theme.secondary_foreground)
-                            .child(body),
-                    ),
-            );
-        let step_el: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
-            step_body
-                .with_animation(
-                    format!("onboarding-step-{step}-{}", (direction * 10.0) as i32),
-                    anim_normal(cx),
-                    move |el, delta| {
-                        el.opacity(0.15 + 0.85 * delta)
-                            .relative()
-                            .left(px(direction * (1.0 - delta) * 14.0))
-                    },
-                )
-                .into_any_element()
-        } else {
-            step_body.into_any_element()
-        };
-
-        let card = div()
-            .w(px(640.))
-            .max_w(px(680.))
-            .p(px(24.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(crate::theme::border_strong(dark))
-            .bg(crate::theme::surface_alt(dark))
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(brand_logo(self.brand_logo_small.as_ref(), theme.primary, 20.))
-                    .child(div().text_size(px(14.)).font_semibold().text_color(theme.foreground).child("快速上手 strokeflow"))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{} / {ONBOARDING_STEPS}", step + 1)),
-                    )
-                    .child(progress),
-            )
-            .child(div().w_full().min_h(px(250.)).child(step_el))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.probed(
-                        "onboarding-skip",
-                        Button::new("onboarding-skip")
-                            .small()
-                            .ghost()
-                            .label("跳过引导")
-                            .on_click(move |_, window, cx| {
-                                view_skip.update(cx, |this, cx| this.skip_onboarding(window, cx));
-                            }),
-                    ))
-                    .child(div().flex_1())
-                    .child(self.probed(
-                        "onboarding-prev",
-                        Button::new("onboarding-prev")
-                            .small()
-                            .ghost()
-                            .label("上一步")
-                            .disabled(step == 0)
-                            .on_click(move |_, _window, cx| {
-                                view_prev.update(cx, |this, cx| this.onboarding_prev(cx));
-                            }),
-                    ))
-                    .child(self.probed(
-                        "onboarding-next",
-                        Button::new("onboarding-next")
-                            .small()
-                            .primary()
-                            .label(if last { "完成" } else { "下一步" })
-                            .on_click(move |_, window, cx| {
-                                view_next.update(cx, |this, cx| this.onboarding_next(window, cx));
-                            }),
-                    )),
-            );
-
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(crate::theme::scrim(dark))
-            .child(self.probed("onboarding-dialog", card))
-    }
-
-    fn onboarding_chip(&self, label: &str, height: f32, accent: bool, cx: &App) -> Div {
-        let theme = cx.theme();
-        div()
-            .h(px(height))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if accent { theme.primary.opacity(0.45) } else { theme.border.opacity(0.85) })
-            .bg(crate::theme::surface_alt(theme.is_dark()))
-            .text_size(px(10.))
-            .text_color(if accent { theme.accent_foreground } else { theme.secondary_foreground })
-            .child(label.to_string())
-    }
-
-    fn onboarding_visual(&self, step: usize, cx: &App) -> gpui::AnyElement {
+fn onboarding_visual(
+    step: usize,
+    config: &Config,
+    logo: Option<&Arc<gpui::RenderImage>>,
+    cx: &App,
+) -> gpui::AnyElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
         let primary_ink: Hsla = if dark { rgb(0x0B1018).into() } else { rgb(0xFFFFFF).into() };
         let frame = |child: gpui::AnyElement| {
             div()
                 .w_full()
-                .h(px(150.))
+                .min_h(px(150.))
                 .rounded(px(12.))
                 .border_1()
                 .border_color(theme.border.opacity(0.7))
@@ -10481,53 +10856,28 @@ impl AppShell {
                 frame(mock.into_any_element())
             }
             4 => {
-                let grid = div()
-                    .w(px(304.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(div().w(px(62.)).child(self.onboarding_chip("左上角", 24., true, cx)))
-                            .child(div().flex_1().child(self.onboarding_chip("上边", 24., false, cx)))
-                            .child(div().w(px(62.)).child(self.onboarding_chip("右上角", 24., true, cx))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(div().w(px(62.)).child(self.onboarding_chip("左边", 54., false, cx)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(54.))
-                                    .rounded(px(7.))
-                                    .border_1()
-                                    .border_color(crate::theme::border_strong(dark))
-                                    .bg(crate::theme::surface_alt(dark))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child("屏幕"),
-                            )
-                            .child(div().w(px(62.)).child(self.onboarding_chip("右边", 54., false, cx))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(div().w(px(62.)).child(self.onboarding_chip("左下角", 24., true, cx)))
-                            .child(div().flex_1().child(self.onboarding_chip("下边", 24., false, cx)))
-                            .child(div().w(px(62.)).child(self.onboarding_chip("右下角", 24., true, cx))),
-                    );
-                frame(grid.into_any_element())
+                let no_pending: BTreeMap<ScreenSlot, (ActionDraft, String)> = BTreeMap::new();
+                let no_probe: Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>> = None;
+                let outline = AppShell::screen_outline_view(
+                    config,
+                    &no_pending,
+                    None,
+                    None,
+                    &no_probe,
+                    0.58,
+                    false,
+                    cx,
+                );
+                frame(
+                    div()
+                        .w_full()
+                        .h(px(196.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(outline)
+                        .into_any_element(),
+                )
             }
             5 => {
                 let item = |label: &str, hotkey: Option<&str>| {
@@ -10575,7 +10925,7 @@ impl AppShell {
                             .flex_col()
                             .items_center()
                             .gap_2()
-                            .child(brand_logo(self.brand_logo_small.as_ref(), theme.primary, 34.))
+                            .child(brand_logo(logo, theme.primary, 34.))
                             .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("左键双击打开设置")),
                     )
                     .child(menu);
@@ -12615,7 +12965,7 @@ impl Render for AppShell {
                     ),
             )
             .child(self.bottom_bar(&view, cx));
-        let mut page_column = div().size_full().flex().flex_col();
+        let mut page_column = div().flex_1().min_h(px(0.)).w_full().flex().flex_col();
         if let Some(error) = self.load_error.clone() {
             let view_retry = view.clone();
             let view_recover = view.clone();
@@ -12729,16 +13079,10 @@ impl Render for AppShell {
             .flex_col()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .child(window_title_bar(self.brand_logo_small.as_ref(), "strokeflow 设置", cx))
             .child(page_column);
         let closing_kind = self.modal_closing.map(|(kind, _)| kind);
-        let root = if self.onboarding_open {
-            root.child(self.dialog_layer(
-                self.onboarding_dialog(&view, cx),
-                "dialog-onboarding",
-                closing_kind == Some(ModalKind::Onboarding),
-                cx,
-            ))
-        } else if self.record_locked() {
+        let root = if self.record_locked() {
             root.child(self.dialog_layer(
                 self.record_dialog(&view, cx),
                 "dialog-record",
@@ -12806,22 +13150,7 @@ impl Render for AppShell {
 impl AppShell {
     /// 透明覆盖层：prepaint 时记录父容器实际布局边界，供隔离 UI 命中测试取点击坐标（不插入 hitbox，不影响点击）。
     fn probe_overlay(&self, key: impl Into<String>) -> gpui::AnyElement {
-        let Some(probe) = self.ui_probe.clone() else {
-            // 非测试模式也保持绝对定位的空元素，避免给布局增加一个 flex 子项。
-            return div().absolute().top_0().left_0().size_full().into_any_element();
-        };
-        let key = key.into();
-        canvas(
-            move |bounds, _window, _cx| {
-                probe.borrow_mut().insert(key.clone(), bounds);
-            },
-            |_bounds, _state, _window, _cx| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .into_any_element()
+        probe_overlay_for(&self.ui_probe, key)
     }
 
     fn probed<E: IntoElement>(&self, key: impl Into<String>, child: E) -> Div {
@@ -12874,10 +13203,10 @@ impl AppShell {
         }
 
         // 选中指示条在导航项容器里滑动：同一时间只有一条指示底与竖条，避免逐个条目淡入造成跳动
-        let item_h = 34.0f32;
-        let item_gap = 2.0f32;
-        let start_top = self.previous_page.index() as f32 * (item_h + item_gap);
-        let end_top = self.page.index() as f32 * (item_h + item_gap);
+        let item_h = NAV_ITEM_HEIGHT;
+        let item_gap = NAV_ITEM_GAP;
+        let start_top = sidebar_item_top(self.previous_page);
+        let end_top = sidebar_item_top(self.page);
         let indicator_base = div()
             .absolute()
             .left_0()
@@ -12910,56 +13239,69 @@ impl AppShell {
 
         let hover_bg = crate::theme::hover(dark);
         let mut items = div().relative().w_full().flex().flex_col().gap(px(item_gap)).child(indicator);
-        for page in Page::ALL {
-            let active = self.page == page;
-            let view = view.clone();
-            let item = div()
-                .id(format!("nav-{}", page.id()))
-                .role(Role::Button)
-                .aria_label(page.label())
-                .relative()
-                .w_full()
-                .flex()
-                .items_center()
-                .when(compact, |this| this.justify_center())
-                .when(!compact, |this| this.gap(px(9.)).px(px(10.)))
-                .h(px(item_h))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .text_color(if active { theme.foreground } else { theme.sidebar_foreground })
-                .hover(move |style| style.bg(if active { gpui::transparent_black() } else { hover_bg }))
-                .active(move |style| style.bg(if active { gpui::transparent_black() } else { theme.sidebar_primary }))
-                .when(!compact, |this| this.child(div().w(px(2.)).flex_none()))
-                .child(
-                    div().relative().flex_none().w(px(17.)).flex().items_center().justify_center().child(
-                        svg()
-                            .data(page_icon(page))
-                            .size(px(15.))
-                            .text_color(if active { theme.primary } else { theme.sidebar_foreground }),
-                    ),
-                )
-                .when(!compact, |this| {
-                    this.child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_left()
-                            .when(active, |text| text.font_semibold())
-                            .child(page.label()),
+        for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
+            if group_index > 0 {
+                items = items.child(
+                    div()
+                        .h(px(NAV_DIVIDER_HEIGHT))
+                        .w_full()
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .child(div().h(px(1.)).w_full().bg(theme.border.opacity(0.55))),
+                );
+            }
+            for page in group.iter().copied() {
+                let active = self.page == page;
+                let view = view.clone();
+                let item = div()
+                    .id(format!("nav-{}", page.id()))
+                    .role(Role::Button)
+                    .aria_label(page.label())
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .when(compact, |this| this.justify_center())
+                    .when(!compact, |this| this.gap(px(9.)).px(px(10.)))
+                    .h(px(item_h))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(if active { theme.foreground } else { theme.sidebar_foreground })
+                    .hover(move |style| style.bg(if active { gpui::transparent_black() } else { hover_bg }))
+                    .active(move |style| style.bg(if active { gpui::transparent_black() } else { theme.sidebar_primary }))
+                    .when(!compact, |this| this.child(div().w(px(2.)).flex_none()))
+                    .child(
+                        div().relative().flex_none().w(px(17.)).flex().items_center().justify_center().child(
+                            svg()
+                                .data(page_icon(page))
+                                .size(px(15.))
+                                .text_color(if active { theme.primary } else { theme.sidebar_foreground }),
+                        ),
                     )
-                })
-                .child(self.probe_overlay(format!("nav-{}", page.id())))
-                .on_click(move |_, window, cx| {
-                    view.update(cx, |this, cx| {
-                        this.select_page(page, cx);
-                        let focus = this.focus_handle.clone();
-                        window.focus(&focus, cx);
+                    .when(!compact, |this| {
+                        this.child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_left()
+                                .when(active, |text| text.font_semibold())
+                                .child(page.label()),
+                        )
+                    })
+                    .child(self.probe_overlay(format!("nav-{}", page.id())))
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.select_page(page, cx);
+                            let focus = this.focus_handle.clone();
+                            window.focus(&focus, cx);
+                        });
                     });
-                });
-            items = items.child(item);
+                items = items.child(item);
+            }
         }
         column.child(items)
     }
@@ -12986,6 +13328,367 @@ impl AppShell {
             .flex()
             .items_center()
             .child(title)
+    }
+}
+
+/// 持久化引导结果；配置路径缺失时返回 None（不改任何文件）。
+fn persist_onboarding(
+    config_path: Option<&Path>,
+    outcome: settings::onboarding::Outcome,
+) -> Option<Result<PathBuf, String>> {
+    config_path.map(|path| settings::onboarding::mark_done(path, outcome))
+}
+
+/// 次窗口相对主窗口和显示器工作区的位置：优先放到主窗口右/左侧，其次上/下，
+/// 实在放不下再在主窗口内错开一点并夹在工作区内，避免两个窗口完全重叠。
+fn secondary_window_origin(
+    parent: (f32, f32, f32, f32),
+    display: (f32, f32, f32, f32),
+    desired: (f32, f32),
+    gap: f32,
+) -> (f32, f32) {
+    let (pl, pt, pw, ph) = parent;
+    let (dl, dt, dw, dh) = display;
+    let (ww, wh) = desired;
+    let (pr, pb) = (pl + pw, pt + ph);
+    let (dr, db) = (dl + dw, dt + dh);
+    let x;
+    let y;
+    if pr + gap + ww <= dr {
+        x = pr + gap;
+        y = pt;
+    } else if pl - gap - ww >= dl {
+        x = pl - gap - ww;
+        y = pt;
+    } else if pb + gap + wh <= db {
+        x = pl;
+        y = pb + gap;
+    } else if pt - gap - wh >= dt {
+        x = pl;
+        y = pt - gap - wh;
+    } else {
+        // 四周都放不下：贴到剩余空间最大的一侧屏幕边，尽量减少遮挡。
+        let free_right = dr - pr;
+        let free_left = pl - dl;
+        let free_below = db - pb;
+        let free_above = pt - dt;
+        let mut side = 0;
+        let mut best = free_right;
+        for (index, free) in [(1, free_left), (2, free_below), (3, free_above)] {
+            if free > best {
+                best = free;
+                side = index;
+            }
+        }
+        match side {
+            0 => {
+                x = dr - ww;
+                y = pt;
+            }
+            1 => {
+                x = dl;
+                y = pt;
+            }
+            2 => {
+                x = pl;
+                y = db - wh;
+            }
+            _ => {
+                x = pl;
+                y = dt;
+            }
+        }
+    }
+    let max_x = (dr - ww).max(dl);
+    let max_y = (db - wh).max(dt);
+    (x.clamp(dl, max_x), y.clamp(dt, max_y))
+}
+
+fn place_secondary_bounds(
+    parent: Bounds<Pixels>,
+    display: Bounds<Pixels>,
+    desired: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let gap = 16.0;
+    let (x, y) = secondary_window_origin(
+        (parent.left().as_f32(), parent.top().as_f32(), parent.size.width.as_f32(), parent.size.height.as_f32()),
+        (display.left().as_f32(), display.top().as_f32(), display.size.width.as_f32(), display.size.height.as_f32()),
+        (desired.width.as_f32(), desired.height.as_f32()),
+        gap,
+    );
+    Bounds::new(point(px(x), px(y)), desired)
+}
+
+/// 独立的新手引导窗口：自己的无边框标题栏与生命周期，不遮住也不锁住设置窗口。
+pub struct OnboardingWindow {
+    step: usize,
+    prev_step: usize,
+    config: Config,
+    config_path: Option<PathBuf>,
+    brand_logo_small: Option<Arc<gpui::RenderImage>>,
+    animations_enabled: bool,
+    finished: bool,
+    focus_handle: FocusHandle,
+    _bounds_subscription: Option<Subscription>,
+}
+
+impl OnboardingWindow {
+    pub fn new(
+        config: Config,
+        config_path: Option<PathBuf>,
+        brand_logo_small: Option<Arc<gpui::RenderImage>>,
+        animations_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            step: 0,
+            prev_step: 0,
+            config,
+            config_path,
+            brand_logo_small,
+            animations_enabled,
+            finished: false,
+            focus_handle: cx.focus_handle(),
+            _bounds_subscription: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn step(&self) -> usize {
+        self.step
+    }
+
+    fn step_to(&mut self, step: usize, cx: &mut Context<Self>) {
+        let next = step.min(ONBOARDING_STEPS - 1);
+        if next != self.step {
+            self.prev_step = self.step;
+            self.step = next;
+            cx.notify();
+        }
+    }
+
+    fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step + 1 >= ONBOARDING_STEPS {
+            self.finish(settings::onboarding::Outcome::Completed, window, cx);
+        } else {
+            self.step_to(self.step + 1, cx);
+        }
+    }
+
+    fn prev(&mut self, cx: &mut Context<Self>) {
+        if self.step > 0 {
+            self.step_to(self.step - 1, cx);
+        }
+    }
+
+    fn skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish(settings::onboarding::Outcome::Skipped, window, cx);
+    }
+
+    fn finish(
+        &mut self,
+        outcome: settings::onboarding::Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let _ = persist_onboarding(self.config_path.as_deref(), outcome);
+        window.remove_window();
+        cx.notify();
+    }
+
+    /// 直接关掉引导窗口（标题栏关闭/Alt+F4）也记为跳过，避免下次启动又自动弹出。
+    fn closed_by_user(&mut self, cx: &mut Context<Self>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let _ = persist_onboarding(self.config_path.as_deref(), settings::onboarding::Outcome::Skipped);
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key.eq_ignore_ascii_case("escape") {
+            self.skip(window, cx);
+        } else if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("right") {
+            self.next(window, cx);
+        } else if key.eq_ignore_ascii_case("left") {
+            self.prev(cx);
+        }
+    }
+}
+
+impl Render for OnboardingWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let step = self.step.min(ONBOARDING_STEPS - 1);
+        let (title, body) = onboarding_meta(step);
+        let last = step + 1 >= ONBOARDING_STEPS;
+        let view = cx.entity();
+
+        let prev = self.prev_step.min(ONBOARDING_STEPS - 1);
+        let start_f = (prev + 1) as f32 / ONBOARDING_STEPS as f32;
+        let end_f = (step + 1) as f32 / ONBOARDING_STEPS as f32;
+        let animate_progress = self.animations_enabled && !theme.motion.duration_normal.is_zero();
+        let fill_base = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .h_full()
+            .rounded_full()
+            .bg(theme.primary)
+            .w(px(120.0 * if animate_progress { start_f } else { end_f }));
+        let fill: gpui::AnyElement = if animate_progress && (start_f - end_f).abs() > 0.001 {
+            fill_base
+                .with_animation(format!("onboarding-progress-{prev}-{step}"), anim_normal(cx), move |el, delta| {
+                    el.w(px(120.0 * (start_f + (end_f - start_f) * delta)))
+                })
+                .into_any_element()
+        } else {
+            fill_base.into_any_element()
+        };
+        let progress = div()
+            .relative()
+            .w(px(120.))
+            .h(px(3.))
+            .rounded_full()
+            .bg(crate::theme::border_strong(dark).opacity(0.5))
+            .overflow_hidden()
+            .child(fill);
+
+        let direction = if step >= self.prev_step { 1.0f32 } else { -1.0f32 };
+        let step_body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(AppShell::onboarding_visual(step, &self.config, self.brand_logo_small.as_ref(), cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(18.)).font_semibold().text_color(theme.foreground).child(title))
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .text_color(theme.secondary_foreground)
+                            .child(body),
+                    ),
+            );
+        let step_el: gpui::AnyElement = if self.animations_enabled && !theme.motion.duration_normal.is_zero() {
+            step_body
+                .with_animation(
+                    format!("onboarding-step-{step}-{}", (direction * 10.0) as i32),
+                    anim_normal(cx),
+                    move |el, delta| {
+                        el.opacity(0.15 + 0.85 * delta)
+                            .relative()
+                            .left(px(direction * (1.0 - delta) * 14.0))
+                    },
+                )
+                .into_any_element()
+        } else {
+            step_body.into_any_element()
+        };
+
+        let focus = self.focus_handle.clone();
+        let view_skip = view.clone();
+        let focus_skip = focus.clone();
+        let skip_button = Button::new("onboarding-skip").small().ghost().label("跳过引导").on_click(move |_, window, cx| {
+            window.focus(&focus_skip, cx);
+            view_skip.update(cx, |this, cx| this.skip(window, cx));
+        });
+        let view_prev = view.clone();
+        let focus_prev = focus.clone();
+        let prev_button = Button::new("onboarding-prev")
+            .small()
+            .ghost()
+            .label("上一步")
+            .disabled(step == 0)
+            .on_click(move |_, window, cx| {
+                window.focus(&focus_prev, cx);
+                view_prev.update(cx, |this, cx| this.prev(cx));
+            });
+        let view_next = view;
+        let focus_next = focus;
+        let next_button = Button::new("onboarding-next")
+            .small()
+            .primary()
+            .label(if last { "完成" } else { "下一步" })
+            .on_click(move |_, window, cx| {
+                window.focus(&focus_next, cx);
+                view_next.update(cx, |this, cx| this.next(window, cx));
+            });
+
+        let card = div()
+            .w_full()
+            .max_w(px(640.))
+            .p(px(24.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(crate::theme::border_strong(dark))
+            .bg(crate::theme::surface_alt(dark))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(brand_logo(self.brand_logo_small.as_ref(), theme.primary, 20.))
+                    .child(div().text_size(px(14.)).font_semibold().text_color(theme.foreground).child("快速上手 strokeflow"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} / {ONBOARDING_STEPS}", step + 1)),
+                    )
+                    .child(progress),
+            )
+            .child(div().w_full().min_h(px(250.)).child(step_el))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(skip_button)
+                    .child(div().flex_1())
+                    .child(prev_button)
+                    .child(next_button),
+            );
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(window_title_bar(self.brand_logo_small.as_ref(), "strokeflow 新手引导", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .overflow_y_scrollbar()
+                    .child(card),
+            )
     }
 }
 
@@ -13066,6 +13769,7 @@ pub fn mount(
     let scope_process = make_input(window, cx, "进程名（可选）", String::new());
     let scope_title = make_input(window, cx, "窗口标题（可选）", String::new());
     let scene_name_input = make_input(window, cx, "场景名", String::new());
+    let blacklist_input = make_input(window, cx, "进程名，如 chrome.exe；多个用逗号分隔", String::new());
     let mut scene_inputs = Vec::new();
     for (field, placeholder) in [
         (ScopeField::Path, "完整路径（可选）"),
@@ -13127,8 +13831,10 @@ pub fn mount(
         detail_scene_menu_open: false,
         scene_selected: 0,
         scene_match_selected: 0,
+        scene_blacklist_selected: false,
         scene_name_input: scene_name_input.clone(),
         scene_inputs: scene_inputs.clone(),
+        blacklist_input: blacklist_input.clone(),
         test: TestPanel::default(),
         test_process: test_process.clone(),
         test_path: test_path.clone(),
@@ -13145,9 +13851,7 @@ pub fn mount(
         confirm_restore: false,
         confirm_screen_restore: false,
         confirm_scene_delete: false,
-        onboarding_open: false,
-        onboarding_step: 0,
-        onboarding_prev_step: 0,
+        onboarding_opening: Rc::new(RefCell::new(false)),
         load_error,
         recovery_backup,
         confirm_recover_default: false,
@@ -13295,6 +13999,12 @@ pub fn mount(
                 this.on_scene_name_change(cx);
             }
         }));
+        subscriptions.push(cx.subscribe_in(&blacklist_input, window, |this, _entity, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.add_blacklist_action(window, cx);
+            }
+        }));
+        subscriptions.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if this.key_capture.is_some() && !this.global_key_hook_disabled() && !window.is_window_active() {
                 this.clear_key_capture();
@@ -13364,13 +14074,101 @@ mod tests {
 
     #[test]
     fn trajectory_svg_draws_continuous_polyline_with_start_and_end() {
-        let svg = String::from_utf8(trajectory_svg(&[Direction::E, Direction::NE, Direction::N], 88., 40.).unwrap()).unwrap();
-        assert!(svg.contains("<polyline"));
-        assert!(svg.contains("<circle"));
-        assert!(svg.contains("Z\" fill=\"#000\""));
-        assert!(trajectory_svg(&[], 88., 40.).is_none());
-        let long = trajectory_svg(&[Direction::S; 10], 52., 24.).unwrap();
+        let stroke = [Direction::E, Direction::NE, Direction::N];
+        let core = String::from_utf8(trajectory_svg(&stroke, 88., 48., false).unwrap()).unwrap();
+        assert!(core.contains("<polyline"));
+        assert!(core.contains("<circle"));
+        assert!(core.contains("Z\" fill=\"#000\""));
+        assert!(core.contains("stroke-width=\"2.60\""));
+        assert!(trajectory_svg(&[], 88., 48., false).is_none());
+
+        // 白色底边 SVG 用同一几何但圆头底边更宽（约为彩线 3 倍，两侧各多约一个彩线宽），箭头也带圆角描边
+        let halo = String::from_utf8(trajectory_svg(&stroke, 88., 48., true).unwrap()).unwrap();
+        assert!(halo.contains("<polyline"));
+        assert!(halo.contains("stroke-width=\"7.80\""));
+        assert!(halo.contains("stroke-width=\"5.20\""));
+        assert!(halo.contains("stroke-linejoin=\"round\""));
+        let long = trajectory_svg(&[Direction::S; 10], 52., 24., false).unwrap();
         assert!(String::from_utf8(long).unwrap().contains("<polyline"));
+    }
+
+
+    #[test]
+    fn sidebar_groups_follow_the_functional_order_and_offsets_include_dividers() {
+        let flatten: Vec<Page> = SIDEBAR_GROUPS.iter().flat_map(|group| group.iter().copied()).collect();
+        assert_eq!(flatten, Page::ALL);
+        assert_eq!(SIDEBAR_GROUPS[0], [Page::Gestures, Page::Scenes, Page::ScreenEdges, Page::Test]);
+        assert_eq!(SIDEBAR_GROUPS[1], [Page::Options, Page::Transfer]);
+        assert_eq!(SIDEBAR_GROUPS[2], [Page::QuickStart, Page::About]);
+        // 相邻项间距含分隔线；每个页面都有唯一的纵向起点。
+        let mut tops: Vec<f32> = Page::ALL.iter().map(|page| sidebar_item_top(*page)).collect();
+        assert_eq!(tops[0], 0.0);
+        for pair in tops.windows(2) {
+            assert!(pair[1] > pair[0], "导航顺序应从上到下递增：{tops:?}");
+        }
+        assert_eq!(tops[4] - tops[3], NAV_ITEM_GAP + NAV_DIVIDER_HEIGHT + NAV_ITEM_GAP + NAV_ITEM_HEIGHT);
+        tops.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        assert_eq!(tops.len(), Page::ALL.len());
+    }
+
+    #[test]
+    fn window_builders_are_borderless_and_keep_distinct_titles() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(780.)));
+        let settings = settings_window_options(bounds, size(px(840.), px(600.)), true, true);
+        let onboarding = onboarding_window_options(bounds);
+        for (options, expected_title) in [
+            (settings, SETTINGS_WINDOW_TITLE),
+            (onboarding, ONBOARDING_WINDOW_TITLE),
+        ] {
+            let titlebar = options.titlebar.expect("缺少标题栏配置");
+            assert!(titlebar.appears_transparent, "{expected_title} 应为无边框自绘标题栏");
+            assert_eq!(titlebar.title.as_deref(), Some(expected_title));
+            assert!(options.app_owns_titlebar_drag);
+            assert!(options.is_resizable, "无边框窗口仍应可缩放");
+            assert!(options.is_movable);
+            assert!(options.is_minimizable);
+            assert!(options.window_min_size.is_some());
+        }
+        assert!(ONBOARDING_WINDOW_TITLE.contains("新手引导"));
+        assert!(!ONBOARDING_WINDOW_TITLE.contains(SETTINGS_WINDOW_TITLE), "引导窗口标题不能和设置窗口混淆（常驻显隐按标题找设置窗口）");
+    }
+
+    #[test]
+    fn secondary_window_prefers_side_by_side_then_stacks_and_clamps() {
+        let display = (0.0, 0.0, 1920.0, 1080.0);
+        // 右侧放得下就贴右侧，垂直对齐
+        let (x, y) = secondary_window_origin((100.0, 100.0, 800.0, 600.0), display, (720.0, 560.0), 16.0);
+        assert_eq!((x, y), (916.0, 100.0));
+        // 右侧放不下、左侧放得下就贴左侧
+        let (x, y) = secondary_window_origin((900.0, 100.0, 800.0, 600.0), display, (720.0, 560.0), 16.0);
+        assert_eq!((x, y), (164.0, 100.0));
+        // 两侧都放不下，下面放得下就放下面
+        let (x, y) = secondary_window_origin((100.0, 20.0, 600.0, 300.0), (0.0, 0.0, 900.0, 1080.0), (300.0, 300.0), 16.0);
+        assert_eq!((x, y), (100.0, 336.0));
+        // 屏幕太小时错开并夹在工作区内，至少不会和主窗口完全重叠
+        let (x, y) = secondary_window_origin((100.0, 100.0, 700.0, 500.0), (0.0, 0.0, 900.0, 600.0), (500.0, 500.0), 16.0);
+        assert_eq!((x, y), (400.0, 100.0));
+        assert!(x + 500.0 <= 900.0 && y + 500.0 <= 600.0);
+        assert!(x > 100.0, "屏幕放不下时也要错开，避免完全盖住主窗口");
+    }
+
+    #[test]
+    fn option_fields_do_not_include_disabled_apps_anymore() {
+        assert!(OPTION_FIELDS.iter().all(|field| field.label() != "禁用手势的应用"), "选项页不应再单独列出禁用应用");
+        assert!(OPTION_FIELDS.iter().all(|field| !field.label().is_empty()));
+    }
+
+    #[test]
+    fn persist_onboarding_writes_marker_and_ignores_missing_config() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-onboarding-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "[general]\n").unwrap();
+        assert!(persist_onboarding(None, settings::onboarding::Outcome::Skipped).is_none());
+        let result = persist_onboarding(Some(&config), settings::onboarding::Outcome::Completed).expect("应有结果");
+        assert!(result.is_ok());
+        assert!(settings::onboarding::is_done(&config));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

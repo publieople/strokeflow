@@ -885,7 +885,6 @@ pub fn process_of(path: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextField {
     PauseHotkey,
-    DisabledApps,
     MinSegmentPx,
     InitialMovePx,
     InitialStayTimeoutMs,
@@ -901,7 +900,6 @@ impl TextField {
     pub fn label(self) -> &'static str {
         match self {
             TextField::PauseHotkey => "暂停/继续快捷键",
-            TextField::DisabledApps => "禁用手势的应用",
             TextField::MinSegmentPx => "最小分段距离",
             TextField::InitialMovePx => "起始移动距离",
             TextField::InitialStayTimeoutMs => "起手超时",
@@ -917,7 +915,6 @@ impl TextField {
     pub fn get(self, draft: &OptionsDraft) -> &str {
         match self {
             TextField::PauseHotkey => &draft.pause_resume_hotkey,
-            TextField::DisabledApps => &draft.disabled_apps,
             TextField::MinSegmentPx => &draft.min_segment_px,
             TextField::InitialMovePx => &draft.initial_move_px,
             TextField::InitialStayTimeoutMs => &draft.initial_stay_timeout_ms,
@@ -933,7 +930,6 @@ impl TextField {
     pub fn set(self, draft: &mut OptionsDraft, value: String) {
         match self {
             TextField::PauseHotkey => draft.pause_resume_hotkey = value,
-            TextField::DisabledApps => draft.disabled_apps = value,
             TextField::MinSegmentPx => draft.min_segment_px = value,
             TextField::InitialMovePx => draft.initial_move_px = value,
             TextField::InitialStayTimeoutMs => draft.initial_stay_timeout_ms = value,
@@ -1012,7 +1008,6 @@ impl SwitchField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionsDraft {
     pub pause_resume_hotkey: String,
-    pub disabled_apps: String,
     pub min_segment_px: String,
     pub initial_move_px: String,
     pub initial_stay_timeout_ms: String,
@@ -1034,7 +1029,6 @@ impl OptionsDraft {
     pub fn from_config(config: &Config) -> Self {
         OptionsDraft {
             pause_resume_hotkey: config.general.pause_resume_hotkey.join("+"),
-            disabled_apps: config.general.disabled_apps.join(", "),
             min_segment_px: number_text(config.recognizer.min_segment_px),
             initial_move_px: number_text(config.recognizer.initial_move_px),
             initial_stay_timeout_ms: config.recognizer.initial_stay_timeout_ms.to_string(),
@@ -1052,7 +1046,6 @@ impl OptionsDraft {
         let mut errors = Vec::new();
 
         config.general.pause_resume_hotkey = parse_keys(&self.pause_resume_hotkey);
-        config.general.disabled_apps = parse_process_list(&self.disabled_apps);
 
         match parse_number(TextField::MinSegmentPx, &self.min_segment_px) {
             Ok(value) => config.recognizer.min_segment_px = value,
@@ -1115,10 +1108,10 @@ pub fn parse_keys(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 禁用名单写法：逗号、分号或换行分隔，一律只取可执行文件名。
+/// 黑名单场景的进程名写法：逗号、分号或换行分隔，一律只取可执行文件名。
 ///
 /// 不再按空白拆开：Windows 可执行文件名本身可以带空格（如 `My Game.exe`），
-/// 空白拆分会在其他字段联动重写配置时把名单悄悄拆坏。
+/// 空白拆分会在编辑名单时把名字悄悄拆坏。
 pub fn parse_process_list(text: &str) -> Vec<String> {
     text.split([',', '，', '\n', '\r', ';', '；'])
         .map(str::trim)
@@ -1672,6 +1665,39 @@ impl Draft {
         self.refresh();
     }
 
+    // ── 黑名单场景（内置） ──────────────────────────────────────
+
+    /// 黑名单场景的进程名名单：整体禁用手势，独立于用户场景与场景开关。
+    pub fn blacklist(&self) -> &[String] {
+        &self.config.general.disabled_apps
+    }
+
+    /// 一次加入一个或多个进程名（逗号、分号或换行分隔）；只保留可执行文件名，
+    /// 忽略大小写去重，返回实际新增数量。
+    pub fn add_disabled_apps(&mut self, text: &str) -> usize {
+        let mut added = 0;
+        for name in parse_process_list(text) {
+            if !self.config.general.disabled_apps.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                self.config.general.disabled_apps.push(name);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.refresh();
+        }
+        added
+    }
+
+    /// 按名单下标移除一个程序；返回是否真的删掉。
+    pub fn remove_disabled_app(&mut self, index: usize) -> bool {
+        if index >= self.config.general.disabled_apps.len() {
+            return false;
+        }
+        self.config.general.disabled_apps.remove(index);
+        self.refresh();
+        true
+    }
+
     pub fn set_switch(&mut self, field: SwitchField, value: bool) {
         field.set(&mut self.config, value);
         self.refresh();
@@ -2190,24 +2216,37 @@ action = { type = "window", op = "close" }
     }
 
     #[test]
-    fn a_process_name_with_spaces_survives_other_option_edits() {
+    fn blacklist_scene_keeps_old_names_and_adds_removes_entries() {
         let mut config = config();
-        config.general.disabled_apps = vec!["My Game.exe".to_string(), "Other Tool.exe".to_string()];
+        config.general.disabled_apps = vec!["My Game.exe".to_string(), "C:\\Games\\Hades.exe".to_string()];
         let mut draft = Draft::new(config.clone());
+        assert_eq!(draft.blacklist(), &["My Game.exe".to_string(), "C:\\Games\\Hades.exe".to_string()]);
 
-        // 只改最小分段距离：名单不能被重新解析拆成 My / Game.exe
+        // 只改最小分段距离并保存选项草案：旧名单原样保留，不会被拆坏或覆盖
         draft.set_option_text(TextField::MinSegmentPx, "48".to_string());
-        assert_eq!(draft.config.general.disabled_apps, vec!["My Game.exe", "Other Tool.exe"]);
+        assert_eq!(draft.blacklist(), &["My Game.exe".to_string(), "C:\\Games\\Hades.exe".to_string()]);
         assert!(gesture_core::config::app_disabled(&draft.config.general.disabled_apps, Some("My Game.exe")));
         assert!(draft.options_errors.is_empty());
 
-        // 名单文本本身也按逗号/分号/换行分隔，含空格的名字原样保留
-        draft.set_option_text(TextField::DisabledApps, "My Game.exe; 另一个 程序.exe\nGame.exe".to_string());
+        // 多个程序一次加入，按逗号/分号/换行分隔；只取文件名并忽略大小写去重
+        assert_eq!(draft.add_disabled_apps("my game.exe; 另一个 程序.exe\nD:\\x\\chrome.exe"), 2);
         assert_eq!(
-            draft.config.general.disabled_apps,
-            vec!["My Game.exe", "另一个 程序.exe", "Game.exe"]
+            draft.blacklist(),
+            &["My Game.exe", "C:\\Games\\Hades.exe", "另一个 程序.exe", "chrome.exe"]
         );
-        assert_eq!(draft.options.disabled_apps, "My Game.exe; 另一个 程序.exe\nGame.exe");
+        assert_eq!(draft.add_disabled_apps("  "), 0);
+        assert!(draft.is_dirty());
+
+        assert!(draft.remove_disabled_app(1));
+        assert_eq!(draft.blacklist(), &["My Game.exe", "另一个 程序.exe", "chrome.exe"]);
+        assert!(!draft.remove_disabled_app(9));
+
+        // 场景启停与黑名单无关：黑名单仍是全局名单
+        draft.set_scene_enabled(0, false);
+        assert!(gesture_core::config::app_disabled(&draft.config.general.disabled_apps, Some("chrome.exe")));
+
+        draft.revert();
+        assert_eq!(draft.blacklist(), &["My Game.exe", "C:\\Games\\Hades.exe"]);
     }
 
     #[test]
@@ -2228,7 +2267,6 @@ action = { type = "window", op = "close" }
             (TextField::MinSegmentPx, "二十"),
             (TextField::Fuzz, "一"),
             (TextField::PauseHotkey, "控制+切换"),
-            (TextField::DisabledApps, "我的 游戏.exe"),
         ] {
             draft.set_option_text(field, text.to_string());
             assert_eq!(field.get(&draft.options), text);

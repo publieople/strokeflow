@@ -342,6 +342,29 @@ impl Harness {
         self.draw(2);
     }
 
+    fn onboarding_handle(&mut self) -> Option<gpui::WindowHandle<OnboardingWindow>> {
+        self.cx
+            .update(|_, cx| cx.windows().into_iter().find_map(|handle| handle.downcast::<OnboardingWindow>()))
+    }
+
+    fn pump_until_onboarding(&mut self) -> gpui::WindowHandle<OnboardingWindow> {
+        for _ in 0..12 {
+            self.draw(1);
+            if let Some(handle) = self.onboarding_handle() {
+                return handle;
+            }
+        }
+        panic!("新手引导窗口没有打开");
+    }
+
+    fn onboarding_update<R>(
+        &mut self,
+        update: impl FnOnce(&mut OnboardingWindow, &mut Window, &mut Context<OnboardingWindow>) -> R,
+    ) -> R {
+        let handle = self.onboarding_handle().expect("缺少新手引导窗口");
+        self.cx.update(|_, cx| handle.update(cx, |view, window, cx| update(view, window, cx)).expect("更新引导窗口失败"))
+    }
+
     fn right_click(&mut self, key: &str) -> Result<(), String> {
         let bounds = self.bounds(key).ok_or_else(|| format!("缺少可右键目标 {key}"))?;
         let pos = bounds.center();
@@ -460,6 +483,116 @@ async fn scene_edit_keeps_draft_and_multi_match_saves_to_isolated_copy(cx: &mut 
 }
 
 #[gpui::test]
+async fn blacklist_scene_is_fixed_migrates_old_list_and_edits_processes(cx: &mut TestAppContext) {
+    let mut fixture = scene_fixture();
+    fixture.push_str("\n[general]\ndisabled_apps = [\"hades.exe\", \"java.exe\", \"penguinhotel-win64-shipping.exe\"]\n");
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., fixture).await;
+    h.open_scene_manager();
+
+    assert!(h.bounds("scene-blacklist").is_some(), "场景页应固定显示黑名单场景");
+    h.click("scene-blacklist").expect("选中黑名单场景");
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).scene_blacklist_selected), "应切到黑名单场景");
+    assert_eq!(
+        h.cx.update(|_, cx| h.shell.read(cx).draft.blacklist().to_vec()),
+        vec!["hades.exe".to_string(), "java.exe".to_string(), "penguinhotel-win64-shipping.exe".to_string()],
+        "旧名单应原样出现在黑名单场景里"
+    );
+    for index in 0..3 {
+        assert!(h.bounds(&format!("scene-blacklist-remove-{index}")).is_some(), "旧名单缺少可移除项 {index}");
+    }
+
+    // 一次粘贴多个程序（含路径与重复项），只取文件名并忽略大小写去重。
+    h.click_detail("scene-blacklist-input").expect("点击黑名单输入框");
+    h.cx.simulate_input("firefox.exe, C:\\Games\\Hades2.exe, JAVA.EXE");
+    h.draw(2);
+    h.click_detail("scene-blacklist-add").expect("点击添加");
+    h.draw(2);
+    assert_eq!(
+        h.cx.update(|_, cx| h.shell.read(cx).draft.blacklist().to_vec()),
+        vec![
+            "hades.exe".to_string(),
+            "java.exe".to_string(),
+            "penguinhotel-win64-shipping.exe".to_string(),
+            "firefox.exe".to_string(),
+            "Hades2.exe".to_string(),
+        ]
+    );
+    assert!(h.status().0, "增删黑名单应标为未保存");
+
+    h.click_detail("scene-blacklist-remove-1").expect("移除第二项");
+    assert_eq!(
+        h.cx.update(|_, cx| h.shell.read(cx).draft.blacklist().to_vec()),
+        vec![
+            "hades.exe".to_string(),
+            "penguinhotel-win64-shipping.exe".to_string(),
+            "firefox.exe".to_string(),
+            "Hades2.exe".to_string(),
+        ]
+    );
+    assert!(gesture_core::config::app_disabled(
+        h.cx.update(|_, cx| h.shell.read(cx).draft.blacklist().to_vec()).as_slice(),
+        Some("HADES.EXE")
+    ));
+
+    // 切回用户场景仍能正常编辑，黑名单不参与普通场景。
+    h.click_scene_row(0).expect("切回用户场景");
+    assert!(!h.cx.update(|_, cx| h.shell.read(cx).scene_blacklist_selected), "应离开黑名单场景");
+    assert_eq!(h.selected_scene(), 0);
+    assert_eq!(h.process_input(), "s0a.exe");
+    h.click("scene-blacklist").expect("再选黑名单");
+    let before = std::fs::read(&h.config_path).expect("读保存前副本");
+    h.click("save").expect("保存");
+    let (dirty, kind, status) = h.status();
+    assert!(!dirty, "保存后仍为未保存：{status}");
+    assert_eq!(kind, StatusKind::Ok, "保存失败：{status}");
+    let after = std::fs::read(&h.config_path).expect("读保存后副本");
+    assert_ne!(before, after, "黑白名单改动应写入配置");
+    let reread = Config::from_toml(std::str::from_utf8(&after).unwrap()).expect("重读失败");
+    let draft = h.cx.update(|_, cx| h.shell.read(cx).draft.config.clone());
+    assert_eq!(reread, draft);
+    assert_eq!(
+        reread.general.disabled_apps,
+        vec!["hades.exe", "penguinhotel-win64-shipping.exe", "firefox.exe", "Hades2.exe"]
+    );
+    assert_eq!(reread.scenes.len(), 14, "黑名单不应被当成用户场景写入 scenes");
+
+    // 没有用户场景的新配置里黑名单场景仍固定显示。
+    let mut empty = Harness::new_with_fixture(cx, 1200., 780., "[general]\ndisabled_apps = [\"only.exe\"]\n".to_string()).await;
+    empty.click("nav-scenes").expect("切到场景页");
+    assert!(empty.bounds("scene-blacklist").is_some(), "空配置也应有黑名单场景");
+    assert!(empty.bounds("scene-blacklist-remove-0").is_some(), "旧/现有名单应可见可删");
+    assert_eq!(
+        empty.cx.update(|_, cx| empty.shell.read(cx).draft.blacklist().to_vec()),
+        vec!["only.exe".to_string()]
+    );
+}
+
+#[gpui::test]
+async fn screen_outline_every_slot_selects_its_editor(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 800.).await;
+    h.click("nav-screen-edges").expect("切到触发角与摩擦边页");
+    let slots = [
+        ("left_top", ScreenSlot::Corner(ScreenCorner::LeftTop)),
+        ("right_top", ScreenSlot::Corner(ScreenCorner::RightTop)),
+        ("left_bottom", ScreenSlot::Corner(ScreenCorner::LeftBottom)),
+        ("right_bottom", ScreenSlot::Corner(ScreenCorner::RightBottom)),
+        ("top", ScreenSlot::Edge(ScreenEdge::Top)),
+        ("bottom", ScreenSlot::Edge(ScreenEdge::Bottom)),
+        ("left", ScreenSlot::Edge(ScreenEdge::Left)),
+        ("right", ScreenSlot::Edge(ScreenEdge::Right)),
+    ];
+    for (key, slot) in slots {
+        let target = format!("screen-slot-{key}");
+        h.scroll_into_view("screen-edges-viewport", &target).expect("滚到槽位");
+        h.click(&target).expect("点击槽位");
+        assert_eq!(h.screen_slot(), Some(slot), "点击 {key} 应选中对应槽位");
+        let editor = format!("screen-editor-{key}");
+        h.scroll_into_view("screen-edges-viewport", &editor).expect("找到对应编辑器");
+        assert!(h.bounds(&editor).is_some(), "{key} 缺少编辑器");
+    }
+}
+
+#[gpui::test]
 async fn empty_scene_match_blocks_save_without_touching_file(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
     h.open_scene_manager();
@@ -486,38 +619,48 @@ async fn screen_edges_schematic_edit_capture_and_persist_in_narrow_window(cx: &m
     let viewport = h.bounds("screen-edges-viewport").expect("缺少页面视口");
     assert!(viewport.right() <= px(860.5), "窄窗下页面超出窗口：{viewport:?}");
 
-    // 八个槽位在左侧列表里统一行高纵向排布，默认选中左下角；编辑器在同一张卡片右侧。
-    let keys = ["left_top", "right_top", "left_bottom", "right_bottom", "top", "bottom", "left", "right"];
-    let list = h.bounds("screen-slot-list").expect("缺少槽位列表");
-    let mut slots = std::collections::HashMap::new();
-    for key in keys {
-        let bounds = h.bounds(&format!("screen-slot-{key}")).unwrap_or_else(|| panic!("缺少槽位 {key}"));
-        assert!(
-            (bounds.size.height - px(38.)).abs() < px(0.5),
-            "槽位行高不统一：{key} 实际 {}",
-            bounds.size.height
-        );
-        assert!(bounds.left() >= list.left() - px(0.5) && bounds.right() <= list.right() + px(0.5), "{key} 不在列表内");
-        assert!((bounds.left() - list.left()).abs() < px(16.), "{key} 未左对齐");
-        slots.insert(key, bounds);
-    }
-    for pair in keys.windows(2) {
-        assert!(slots[pair[0]].center().y < slots[pair[1]].center().y, "{} 应排在 {} 上方", pair[0], pair[1]);
-    }
+    // 轮廓示意图：四角是 56×56 的圆弧热区，四边是外侧直线热区，默认选中左下角。
     let panel = h.bounds("screen-edge-panel").expect("缺少边角面板");
     assert!(panel.left() >= viewport.left() - px(0.5) && panel.right() <= viewport.right() + px(0.5), "面板超出窄窗");
     let hot_switch = h.bounds("screen-enable-hot").expect("缺少启用触发角开关");
     assert!(hot_switch.bottom() <= panel.top() + px(0.5), "总开关应在面板上方独立成行");
     assert_eq!(h.screen_slot(), Some(ScreenSlot::Corner(ScreenCorner::LeftBottom)), "默认应选中左下角");
+    let mut slots = std::collections::HashMap::new();
+    for key in ["left_top", "right_top", "left_bottom", "right_bottom", "top", "bottom", "left", "right"] {
+        let bounds = h.bounds(&format!("screen-slot-{key}")).unwrap_or_else(|| panic!("缺少槽位 {key}"));
+        assert!(bounds.left() >= panel.left() - px(0.5) && bounds.right() <= panel.right() + px(0.5), "{key} 超出面板");
+        assert!(bounds.top() >= panel.top() - px(0.5) && bounds.bottom() <= panel.bottom() + px(0.5), "{key} 超出面板");
+        slots.insert(key, bounds);
+    }
+    for key in ["left_top", "right_top", "left_bottom", "right_bottom"] {
+        let bounds = slots[key];
+        assert!((bounds.size.width - px(56.)).abs() <= px(3.) && (bounds.size.height - px(56.)).abs() <= px(3.), "{key} 角弧热区应约为 56×56，实际 {:?}×{:?}", bounds.size.width, bounds.size.height);
+    }
+    for key in ["top", "bottom"] {
+        let bounds = slots[key];
+        assert!((bounds.size.width - px(240.)).abs() <= px(3.) && (bounds.size.height - px(28.)).abs() <= px(3.), "{key} 边线热区尺寸不对：{:?}×{:?}", bounds.size.width, bounds.size.height);
+    }
+    for key in ["left", "right"] {
+        let bounds = slots[key];
+        assert!((bounds.size.width - px(28.)).abs() <= px(3.) && (bounds.size.height - px(120.)).abs() <= px(3.), "{key} 边线热区尺寸不对：{:?}×{:?}", bounds.size.width, bounds.size.height);
+    }
+    // 相对位置：边线在屏幕轮廓外侧，四角在对应角落外侧。
+    assert!(slots["top"].center().y < slots["left_top"].center().y);
+    assert!(slots["bottom"].center().y > slots["left_bottom"].center().y);
+    assert!(slots["left"].center().x < slots["left_top"].center().x);
+    assert!(slots["right"].center().x > slots["right_top"].center().x);
+    assert!(slots["left_top"].center().x < slots["right_top"].center().x);
+    assert!(slots["left_top"].center().y < slots["left_bottom"].center().y);
+    assert!(slots["top"].center().x > slots["left_top"].center().x && slots["top"].center().x < slots["right_top"].center().x);
     let editor = h.bounds("screen-editor-left_bottom").expect("默认选中槽位应显示编辑器");
-    assert!(editor.left() >= list.right() - px(0.5), "编辑器应在槽位列表右侧，而不是掉到下方");
-    assert!(editor.right() <= panel.right() + px(0.5) && editor.top() >= panel.top() - px(0.5), "编辑器应在同一面板内");
+    assert!(editor.left() >= panel.left() - px(0.5) && editor.right() <= panel.right() + px(0.5), "编辑器应在同一面板内");
+    assert!(editor.top() >= panel.top() - px(0.5), "编辑器应在轮廓下方");
 
     let corner = ScreenSlot::Corner(ScreenCorner::LeftTop);
     h.click("screen-slot-left_top").expect("点击左上角槽位");
     assert_eq!(h.screen_slot(), Some(corner), "点击槽位应切换选中");
     let editor = h.bounds("screen-editor-left_top").expect("点击后应显示左上角编辑器");
-    assert!(editor.left() >= list.right() - px(0.5) && editor.right() <= panel.right() + px(0.5), "切换后编辑器仍在右侧同一面板");
+    assert!(editor.left() >= panel.left() - px(0.5) && editor.right() <= panel.right() + px(0.5), "切换后编辑器仍在同一面板内");
     assert!(editor.top() >= panel.top() - px(0.5) && editor.bottom() <= panel.bottom() + px(0.5), "编辑器被面板裁切");
 
     // 动作下拉：先选「什么也不做」，再选「按键序列」并用快捷键录入捕获。
@@ -677,10 +820,92 @@ async fn gesture_detail_trigger_and_hotkey_capture_updates_draft(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn trajectory_preview_layers_white_border_under_the_colored_line(cx: &mut TestAppContext) {
+    let stroke = [Direction::E, Direction::SE, Direction::S, Direction::NE];
+    let (width, height) = (160.0f32, 72.0f32);
+    let halo = trajectory_svg(&stroke, width, height, true).expect("缺少白色底边 SVG");
+    let core = trajectory_svg(&stroke, width, height, false).expect("缺少彩色线 SVG");
+    let (halo_image, core_image) = cx.update(|cx| {
+        let renderer = cx.svg_renderer();
+        (
+            renderer.render_single_frame(&halo, 1.0).expect("白边 SVG 栅格化失败"),
+            renderer.render_single_frame(&core, 1.0).expect("彩线 SVG 栅格化失败"),
+        )
+    });
+    assert_eq!(halo_image.size(0), core_image.size(0), "两层 SVG 尺寸应一致");
+    let size = halo_image.size(0);
+    let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+    assert!(w >= 80 && h >= 36, "栅格化尺寸过小：{w}×{h}");
+    let hb = halo_image.as_bytes(0).expect("白边层缺像素");
+    let cb = core_image.as_bytes(0).expect("彩线层缺像素");
+    let bg = (28.0f32, 32.0f32, 40.0f32);
+    let core_ink = (47.0f32, 91.0f32, 255.0f32);
+    let mut white = Vec::new();
+    let mut colored = Vec::new();
+    let mut soft_halo = 0usize;
+    let mut soft_core = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let index = (y * w + x) * 4;
+            let ha = hb[index + 3];
+            let ca = cb[index + 3];
+            if ha > 0 && ha < 255 {
+                soft_halo += 1;
+            }
+            if ca > 0 && ca < 255 {
+                soft_core += 1;
+            }
+            let ha_f = ha as f32 / 255.0;
+            let ca_f = ca as f32 / 255.0;
+            let mix = |base: f32, under: f32, over: f32| {
+                (base * (1.0 - ha_f) + under * ha_f) * (1.0 - ca_f) + over * ca_f
+            };
+            let (r, g, b) = (
+                mix(bg.0, 255.0, core_ink.0),
+                mix(bg.1, 255.0, core_ink.1),
+                mix(bg.2, 255.0, core_ink.2),
+            );
+            if ha > 200 && ca < 20 && r > 220.0 && g > 220.0 && b > 220.0 {
+                white.push((x, y));
+            }
+            if ca > 200 && r < 120.0 && b > 190.0 {
+                colored.push((x, y));
+            }
+        }
+    }
+    assert!(!colored.is_empty(), "彩线层没有渲染出蓝色线芯");
+    assert!(!white.is_empty(), "白色底边层没有渲染出来");
+    assert!(soft_halo > 0, "白边外缘没有抗锯齿过渡");
+    assert!(soft_core > 0, "彩线边缘没有抗锯齿过渡");
+    // 白色底边必须紧贴彩线外侧（放大到栅格化比例后距离不超过几像素）。
+    let scale = (w as f32 / width).max(h as f32 / height);
+    let reach = (6.0 * scale).ceil() as i32;
+    let near_white = white.iter().any(|&(wx, wy)| {
+        colored
+            .iter()
+            .any(|&(cx, cy)| (wx as i32 - cx as i32).abs() <= reach && (wy as i32 - cy as i32).abs() <= reach)
+    });
+    assert!(near_white, "白边没有包在彩线外侧");
+}
+
+#[gpui::test]
 async fn navigation_lists_scenes_tab_and_drops_record_tab(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
-    assert!(h.bounds("nav-gestures").is_some());
-    assert!(h.bounds("nav-scenes").is_some(), "缺少场景标签页");
+    let order = ["gestures", "scenes", "screen-edges", "test", "options", "transfer", "quickstart", "about"];
+    let tops: Vec<f32> = order
+        .iter()
+        .map(|id| {
+            let key = format!("nav-{id}");
+            h.bounds(&key).unwrap_or_else(|| panic!("缺少侧栏项 {key}")).top().as_f32()
+        })
+        .collect();
+    for pair in tops.windows(2) {
+        assert!(pair[1] > pair[0], "侧栏顺序应为 手势→场景→触发角→测试→选项→导入导出→快速入门→关于：{tops:?}");
+    }
+    // 分组分隔线让相邻组之间的间距明显大于组内间距。
+    let in_group = h.bounds("nav-scenes").unwrap().top().as_f32() - h.bounds("nav-gestures").unwrap().top().as_f32();
+    let between_groups = h.bounds("nav-options").unwrap().top().as_f32() - h.bounds("nav-test").unwrap().top().as_f32();
+    assert!(between_groups > in_group + 1.0, "功能分组之间应有分隔间距：{in_group} vs {between_groups}");
     assert!(h.bounds("nav-record").is_none(), "录制不应再有独立标签页");
     h.click("nav-scenes").expect("点击场景标签页");
     assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Scenes);
@@ -1099,65 +1324,95 @@ async fn context_menu_scene_jumps_to_gestures_with_filter_scroll_empty_and_searc
 }
 
 #[gpui::test]
-async fn onboarding_wizard_navigates_persists_and_reopens_from_quickstart_and_options(cx: &mut TestAppContext) {
+async fn onboarding_wizard_opens_separate_window_navigates_persists_and_keeps_settings_independent(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
-    h.cx.update(|_, cx| assert!(!h.shell.read(cx).onboarding_open, "界面测试模式不应自动弹向导"));
+    assert!(h.onboarding_handle().is_none(), "界面测试模式不应自动弹向导");
+
+    // 从快速入门打开独立窗口；设置窗口不被遮挡也不被锁住。
     h.click("nav-quickstart").expect("切到快速入门");
-    h.click("quickstart-onboarding").expect("从快速入门重开向导");
-    h.cx.update(|_, cx| {
-        let shell = h.shell.read(cx);
-        assert!(shell.onboarding_open && shell.onboarding_step == 0, "向导应从第一步打开");
+    h.click("quickstart-onboarding").expect("从快速入门打开向导");
+    let opened = h.pump_until_onboarding();
+    let mut onboarding_cx = VisualTestContext::from_window(opened.into(), &h.cx);
+    onboarding_cx.update(|window, cx| {
+        let _ = window.draw(cx);
     });
-    for key in ["onboarding-dialog", "onboarding-prev", "onboarding-next", "onboarding-skip"] {
-        assert!(h.bounds(key).is_some(), "向导缺少控件 {key}");
+    assert_eq!(h.onboarding_update(|view, _, _| view.step()), 0, "向导应从第一步打开");
+    // 独立窗口内键盘操作：右/回车下一步、左退回、Esc 跳过。
+    onboarding_cx.simulate_keystrokes("right");
+    assert_eq!(h.onboarding_update(|view, _, _| view.step()), 1, "右方向键应进入下一步");
+    onboarding_cx.simulate_keystrokes("left");
+    assert_eq!(h.onboarding_update(|view, _, _| view.step()), 0, "左方向键应回到上一步");
+    h.click("nav-options").expect("引导开着时设置窗口仍可操作");
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Options, "设置窗口应正常切页");
+    assert!(h.onboarding_handle().is_some(), "切设置页不应关掉引导窗口");
+    let draft_before = h.cx.update(|_, cx| h.shell.read(cx).draft.config.clone());
+
+    // 下一步/上一步，直到走完最后一步完成。
+    h.onboarding_update(|view, window, cx| view.next(window, cx));
+    h.onboarding_update(|view, window, cx| view.next(window, cx));
+    assert_eq!(h.onboarding_update(|view, _, _| view.step()), 2);
+    h.onboarding_update(|view, _, cx| view.prev(cx));
+    assert_eq!(h.onboarding_update(|view, _, _| view.step()), 1);
+    while h.onboarding_update(|view, _, _| view.step()) + 1 < ONBOARDING_STEPS {
+        h.onboarding_update(|view, window, cx| view.next(window, cx));
     }
-    h.click("onboarding-next").expect("下一步");
-    h.click("onboarding-next").expect("下一步");
-    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).onboarding_step), 2);
-    h.click("onboarding-prev").expect("上一步");
-    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).onboarding_step), 1);
-    while h.cx.update(|_, cx| h.shell.read(cx).onboarding_step) + 1 < ONBOARDING_STEPS {
-        h.click("onboarding-next").expect("继续下一步");
-    }
-    h.click("onboarding-next").expect("完成向导");
-    h.cx.update(|_, cx| {
-        let shell = h.shell.read(cx);
-        assert!(!shell.onboarding_open, "完成后向导应关闭");
-        assert!(shell.status.contains("引导完成"), "缺少完成反馈：{}", shell.status);
-    });
+    h.onboarding_update(|view, window, cx| view.next(window, cx));
+    h.draw(2);
+    assert!(h.onboarding_handle().is_none(), "完成后引导窗口应关闭");
     assert!(settings::onboarding::is_done(&h.config_path), "完成状态应持久化到配置文件旁");
     assert!(std::fs::read_to_string(settings::onboarding::path_for_config(&h.config_path)).unwrap().contains("status=completed"));
+    // 引导窗口开关不影响设置窗口的页面与草稿。
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Options, "关闭引导不应切走设置页");
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).draft.config.clone()), draft_before, "关闭引导不应改动设置草稿");
 
-    // 选项页也能重看，并可从那里跳过
-    h.click("nav-options").expect("切到选项页");
+    // 选项页也能重开；已开着一扇时再点只置前，不叠第二扇。
     h.click("opt-onboarding").expect("从选项页重开向导");
-    h.cx.update(|_, cx| assert!(h.shell.read(cx).onboarding_open));
-    h.click("onboarding-skip").expect("跳过引导");
-    h.cx.update(|_, cx| {
-        let shell = h.shell.read(cx);
-        assert!(!shell.onboarding_open, "跳过后向导应关闭");
-        assert!(shell.status.contains("已跳过引导"), "缺少跳过反馈：{}", shell.status);
+    h.pump_until_onboarding();
+    assert_eq!(h.onboarding_update(|view, _, _| view.step()), 0, "重开应从第一步开始");
+    h.click("opt-onboarding").expect("再次点击重开");
+    h.draw(2);
+    let onboarding_windows = h.cx.update(|_, cx| {
+        cx.windows()
+            .into_iter()
+            .filter(|handle| handle.downcast::<OnboardingWindow>().is_some())
+            .count()
     });
-    assert!(settings::onboarding::is_done(&h.config_path), "已有完成标记时重看后跳过仍保持已完成状态");
+    assert_eq!(onboarding_windows, 1, "不应叠出第二扇引导窗口");
+    h.onboarding_update(|view, window, cx| view.skip(window, cx));
+    h.draw(2);
+    assert!(h.onboarding_handle().is_none(), "跳过后向导窗口应关闭");
+    assert!(settings::onboarding::is_done(&h.config_path), "重看后跳过仍有完成标记");
 
-    // 新用户直接跳过也要落盘，避免下次再弹
+    // 新用户直接跳过也要落盘，避免下次再弹；设置窗口保持打开。
     let mut fresh = Harness::new_with_fixture(cx, 1200., 780., scene_fixture()).await;
     assert!(!settings::onboarding::is_done(&fresh.config_path));
     fresh.click("nav-quickstart").expect("切到快速入门");
     fresh.click("quickstart-onboarding").expect("打开向导");
-    fresh.click("onboarding-skip").expect("直接跳过");
+    fresh.pump_until_onboarding();
+    fresh.onboarding_update(|view, window, cx| view.skip(window, cx));
+    fresh.draw(2);
+    assert!(fresh.onboarding_handle().is_none(), "直接跳过后引导窗口应关闭");
     assert!(settings::onboarding::is_done(&fresh.config_path), "跳过状态应持久化");
     assert!(std::fs::read_to_string(settings::onboarding::path_for_config(&fresh.config_path)).unwrap().contains("status=skipped"));
 
-    // 关窗时若向导还开着，按跳过持久化，避免下次再弹
+    // 直接关掉引导窗口按跳过持久化，且不影响设置窗口。
     let mut closed = Harness::new_with_fixture(cx, 1200., 780., scene_fixture()).await;
     closed.click("nav-quickstart").expect("切到快速入门");
     closed.click("quickstart-onboarding").expect("打开向导");
-    closed.cx.update(|_, cx| {
-        closed.shell.update(cx, |this, cx| {
-            let _ = this.close_requested(cx);
-        });
-    });
-    closed.cx.update(|_, cx| assert!(!closed.shell.read(cx).onboarding_open));
+    closed.pump_until_onboarding();
+    closed.onboarding_update(|view, _, cx| view.closed_by_user(cx));
+    closed.draw(2);
     assert!(settings::onboarding::is_done(&closed.config_path), "关窗关闭向导应按跳过持久化");
+    assert!(!closed.cx.update(|_, cx| *closed.shell.read(cx).onboarding_opening.borrow()), "打开标记应清理");
+    // 关设置窗口不应关掉或落盘引导窗口
+    let mut both = Harness::new_with_fixture(cx, 1200., 780., scene_fixture()).await;
+    both.click("nav-quickstart").expect("切到快速入门");
+    both.click("quickstart-onboarding").expect("打开向导");
+    both.pump_until_onboarding();
+    both.cx.update(|_, cx| {
+        assert!(both.shell.update(cx, |this, cx| this.close_requested(cx)), "设置窗口无草稿应允许关闭");
+    });
+    both.draw(2);
+    assert!(both.onboarding_handle().is_some(), "关设置窗口不应关掉引导窗口");
+    assert!(!settings::onboarding::is_done(&both.config_path), "关设置窗口不应替引导落盘");
 }
