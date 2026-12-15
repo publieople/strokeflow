@@ -324,16 +324,16 @@ impl Harness {
     }
 
     fn open_scene_manager(&mut self) {
-        self.click("scene-manager-toggle").expect("点击场景管理");
-        let open = self.cx.update(|_, cx| self.shell.read(cx).scene_manager_open);
-        assert!(open, "场景管理未打开");
+        self.click("nav-scenes").expect("点击侧栏场景");
+        let page = self.cx.update(|_, cx| self.shell.read(cx).page);
+        assert_eq!(page, Page::Scenes, "场景页未打开");
         assert!(self.bounds("scene-list").is_some(), "缺少场景列表");
     }
 }
 
 #[gpui::test]
 async fn scene_manager_scrolls_then_clicks_third_and_last_with_detail_selection(cx: &mut TestAppContext) {
-    let mut h = Harness::new(cx, 1200., 780.).await;
+    let mut h = Harness::new(cx, 1200., 600.).await;
     h.open_scene_manager();
 
     // 先滚到列表末尾，再滚回来点第 3 项：坐标必须随真实滚轮更新。
@@ -623,4 +623,107 @@ async fn gesture_detail_trigger_and_hotkey_capture_updates_draft(cx: &mut TestAp
         }
         other => panic!("取消后快捷键动作不对：{other:?}"),
     }
+}
+
+#[gpui::test]
+async fn navigation_lists_scenes_tab_and_drops_record_tab(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    assert!(h.bounds("nav-gestures").is_some());
+    assert!(h.bounds("nav-scenes").is_some(), "缺少场景标签页");
+    assert!(h.bounds("nav-record").is_none(), "录制不应再有独立标签页");
+    h.click("nav-scenes").expect("点击场景标签页");
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Scenes);
+    assert!(h.bounds("scene-list").is_some(), "场景页应显示场景列表");
+    h.click("nav-gestures").expect("切回手势页");
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Gestures);
+}
+
+#[gpui::test]
+async fn recording_shows_modal_dialog_that_cancels_by_button_and_escape(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    let open_demo = |h: &mut Harness| {
+        h.cx.update(|_, cx| {
+            h.shell
+                .update(cx, |this, cx| this.demo_record_preview(true, vec![Direction::N], cx));
+        });
+        h.draw(2);
+    };
+    open_demo(&mut h);
+    assert!(h.bounds("record-dialog").is_some(), "录制时应弹出正在录制手势的窗口");
+    assert!(h.bounds("record-save").is_some(), "录制弹窗缺少保存按钮");
+    assert!(h.bounds("record-cancel").is_some(), "录制弹窗缺少取消按钮");
+    assert_eq!(
+        h.cx.update(|_, cx| h.shell.read(cx).page),
+        Page::Gestures,
+        "录制弹窗不应切换离开当前页"
+    );
+    h.click("record-cancel").expect("点击取消录制");
+    assert!(!h.cx.update(|_, cx| h.shell.read(cx).record_locked()), "取消后录制弹窗状态应清除");
+    let (_, kind, status) = h.status();
+    assert_eq!(kind, StatusKind::Info, "取消后应回到普通提示：{status}");
+    assert!(status.contains("取消录制"), "缺少取消录制反馈：{status}");
+
+    open_demo(&mut h);
+    assert!(h.cx.update(|_, cx| h.shell.read(cx).record_locked()));
+    h.cx.simulate_keystrokes("escape");
+    h.draw(2);
+    assert!(!h.cx.update(|_, cx| h.shell.read(cx).record_locked()), "Esc 应作废并关闭录制弹窗");
+    let (_, _, status) = h.status();
+    assert!(status.contains("取消录制"), "Esc 取消缺少反馈：{status}");
+}
+
+#[gpui::test]
+async fn elevation_takeover_updates_feedback_and_permission_without_closing(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.click("nav-options").expect("切到选项页");
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.elevating_since = Some(Instant::now());
+            this.elevation = Some(settings::Elevation { state: settings::State::Normal, detail: String::new() });
+            this.elevation_feedback = Some(ElevationFeedback::Waiting);
+            cx.notify();
+        });
+    });
+    h.draw(2);
+    assert!(h.bounds("opt-elevate").is_some(), "等待 UAC 时选项页仍应保持显示");
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| this.on_takeover_ready(cx));
+    });
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.elevating_since.is_none(), "接管完成后应结束等待态");
+        assert_eq!(shell.elevation.as_ref().map(|e| e.state), Some(settings::State::Elevated));
+        assert_eq!(shell.elevation_feedback, Some(ElevationFeedback::Success));
+        assert!(shell.status.contains("已提权"), "缺少提权成功反馈：{}", shell.status);
+        assert!(!shell.can_elevate(), "已提权后不应允许再次提权");
+    });
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Options, "接管后应留在原页面");
+}
+
+#[gpui::test]
+async fn scene_page_renames_and_reorders_without_breaking_selection(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.open_scene_manager();
+    h.click_scene_row(2).expect("选择场景 2");
+    h.click_detail("scene-input-name").expect("点击场景名输入框");
+    h.cx.simulate_input("X");
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.scenes[2].name, "场景 2X", "场景改名未写入草稿");
+        assert!(shell.is_dirty(), "改名后应标记未保存");
+    });
+    h.click_detail("scene-move-up").expect("点击上移");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.scene_selected, 1, "上移后应保持选中被移动的场景");
+        assert_eq!(shell.draft.config.scenes[1].name, "场景 2X", "上移后场景名丢失");
+    });
+    h.click_detail("scene-move-down").expect("点击下移");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.scene_selected, 2, "下移后应回到原下标");
+        assert_eq!(shell.draft.config.scenes[2].name, "场景 2X");
+    });
 }

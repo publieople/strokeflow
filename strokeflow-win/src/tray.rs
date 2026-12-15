@@ -43,6 +43,15 @@ const ELEVATE_MESSAGE: u32 = WM_APP + 3;
 const EXIT_MESSAGE: u32 = WM_APP + 4;
 const EXIT_CONFIRMED_MESSAGE: u32 = WM_APP + 5;
 static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// 托盘循环因提权接管而退出：设置窗口要留给新进程接管，不能关闭。
+static TAKEOVER_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// 托盘消息循环退出的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayExit {
+    Quit,
+    Takeover,
+}
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -157,7 +166,7 @@ pub fn request_exit() -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(thread, 0x0012, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
-pub fn run() {
+pub fn run() -> TrayExit {
     TRAY_THREAD.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::SeqCst);
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败").0);
@@ -227,6 +236,11 @@ pub fn run() {
         TRAY_THREAD.store(0, Ordering::SeqCst);
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
+    if TAKEOVER_EXIT.swap(false, Ordering::SeqCst) {
+        TrayExit::Takeover
+    } else {
+        TrayExit::Quit
+    }
 }
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -272,7 +286,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // 拉起成功才退出：用户取消 UAC 时当前实例照常运行；结果回告给设置界面
         match crate::elevate::relaunch_as_admin_result() {
             Ok(()) => {
-                settings_ipc::begin_settings_exit();
+                // 设置窗口保持打开：新管理员进程接管后会发 reveal 让它留在原页并显示新状态
+                TAKEOVER_EXIT.store(true, Ordering::SeqCst);
                 crate::elevate::report_outcome(crate::elevate::ElevateOutcome::Started);
                 PostQuitMessage(0);
             }
@@ -343,7 +358,7 @@ unsafe fn show_menu(hwnd: HWND) {
 
 /// 打开设置界面：已有常驻设置实例时直接走本地 IPC 显隐/定位页/置前（不再起进程）；
 /// 没有实例时才启动同目录的设置程序，由它自己占单实例并成为常驻。
-fn open_settings(quick_start: bool) {
+pub(crate) fn open_settings(quick_start: bool) {
     if settings_ipc::signal_settings_show(quick_start) {
         return;
     }
@@ -401,6 +416,11 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn takeover_exit_is_distinct_from_a_normal_tray_quit() {
+        assert_ne!(TrayExit::Takeover, TrayExit::Quit);
     }
 
     #[test]

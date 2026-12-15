@@ -1506,6 +1506,33 @@ impl Draft {
         self.refresh();
     }
 
+    /// 改场景显示名；空名表示回退显示 id。返回是否真的变化。
+    pub fn rename_scene(&mut self, scene_index: usize, name: String) -> bool {
+        let Some(scene) = self.config.scenes.get_mut(scene_index) else { return false };
+        if scene.name == name {
+            return false;
+        }
+        scene.name = name;
+        self.refresh();
+        true
+    }
+
+    /// 上移/下移场景在列表里的顺序；场景通过 id 与手势绑定，移动不改变匹配关系。返回新下标。
+    pub fn move_scene(&mut self, scene_index: usize, delta: isize) -> Option<usize> {
+        let len = self.config.scenes.len();
+        if scene_index >= len {
+            return None;
+        }
+        let target = scene_index as isize + delta;
+        if target < 0 || target >= len as isize {
+            return None;
+        }
+        let target = target as usize;
+        self.config.scenes.swap(scene_index, target);
+        self.refresh();
+        Some(target)
+    }
+
     /// 给场景加一条空匹配；返回新匹配下标。
     pub fn add_scene_match(&mut self, scene_index: usize) -> Option<usize> {
         let scene = self.config.scenes.get_mut(scene_index)?;

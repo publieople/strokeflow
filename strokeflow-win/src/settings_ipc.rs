@@ -95,6 +95,11 @@ pub fn signal_settings_show(quick_start: bool) -> bool {
     signal_event(if quick_start { "quick-start" } else { "show" })
 }
 
+/// 提权接管完成后通知已有设置窗口留在原页重新显示；没有实例时返回 false。
+pub fn signal_settings_reveal() -> bool {
+    signal_event("reveal")
+}
+
 /// 设置界面因未保存草稿暂缓退出（GPUI 调用）。
 pub fn signal_settings_quit_blocked() -> bool {
     signal_event("quit-blocked")

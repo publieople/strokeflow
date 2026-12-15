@@ -31,7 +31,7 @@ const USAGE: &str = r#"用法：strokeflow-gpui [选项]
   --quick-start          打开设置窗口并进入快速入门页
   --resident             预热为隐藏的常驻设置界面（由常驻引擎启动；托盘经本地 IPC 热开）
   --config 路径          读写指定的配置文件副本（自测用；不参与单实例、不动开机自启）
-  --page 名称            启动页：gestures|options|record|test|transfer|about|quickstart（自测用）
+  --page 名称            启动页：gestures|scenes|screen-edges|options|test|transfer|about|quickstart（自测用）
   --no-focus             窗口显示但不抢系统焦点（自测/截图用）
   --width N / --height N 指定初始窗口逻辑尺寸（自测/截图用）
   --open-detail          窄窗截图时直接进入选中规则的编辑页（自测/截图用）
@@ -466,6 +466,28 @@ fn main() -> ExitCode {
                                 eprintln!(
                                     "settings_quit_deferred hwnd={hwnd} revealed={revealed} blocked_signal={blocked}"
                                 );
+                            }
+                            app::WakeEvent::Elevated => {
+                                let shell = slot_for_wake.borrow().clone();
+                                let activate = activate_on_wake;
+                                async_cx.update(|cx| {
+                                    if let Some(shell) = shell {
+                                        shell.update(cx, |this, cx| this.on_takeover_ready(cx));
+                                    }
+                                    let revealed = strokeflow_settings_core::reveal_own_window(activate);
+                                    if let Some(handle) = cx.windows().first().copied() {
+                                        let _ = handle.update(cx, |_, window, _cx| {
+                                            if activate {
+                                                window.activate_window();
+                                            }
+                                            window.refresh();
+                                        });
+                                    }
+                                    eprintln!(
+                                        "settings_elevated_revealed hwnd={} activate={activate} revealed={revealed}",
+                                        strokeflow_settings_core::own_window_hwnd_value()
+                                    );
+                                });
                             }
                             app::WakeEvent::Show(page) => {
                                 let t0 = Instant::now();

@@ -1125,11 +1125,13 @@ static QUICK_EVENT: AtomicIsize = AtomicIsize::new(0);
 static QUIT_EVENT: AtomicIsize = AtomicIsize::new(0);
 static QUIT_BLOCKED_EVENT: AtomicIsize = AtomicIsize::new(0);
 static QUIT_CANCELLED_EVENT: AtomicIsize = AtomicIsize::new(0);
+static REVEAL_EVENT: AtomicIsize = AtomicIsize::new(0);
 
-/// 唤醒常驻设置界面的命令：显示某页，或优雅退出（引擎退出/重启时释放窗口与通道）。
+/// 唤醒常驻设置界面的命令：显示某页、接管完成后重新显示当前页，或优雅退出（引擎退出/重启时释放窗口与通道）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCommand {
     Show(Page),
+    Reveal,
     Quit,
 }
 
@@ -1150,6 +1152,7 @@ pub fn acquire() -> Instance {
         QUIT_EVENT.store(open_event_kind("quit"), Ordering::Relaxed);
         QUIT_BLOCKED_EVENT.store(open_event_kind("quit-blocked"), Ordering::Relaxed);
         QUIT_CANCELLED_EVENT.store(open_event_kind("quit-cancelled"), Ordering::Relaxed);
+        REVEAL_EVENT.store(open_event_kind("reveal"), Ordering::Relaxed);
         Instance::Primary(handle)
     }
 }
@@ -1162,6 +1165,11 @@ pub fn signal(page: Page) {
 /// 通知常驻设置界面优雅退出并释放窗口与通道。
 pub fn signal_quit() {
     signal_kind("quit");
+}
+
+/// 提权接管完成后，通知已有设置窗口留在原页重新显示并更新为管理员状态。
+pub fn signal_reveal() {
+    signal_kind("reveal");
 }
 
 fn signal_persistent(slot: &AtomicIsize) -> bool {
@@ -1215,10 +1223,16 @@ pub fn wait_for_command() -> Option<SettingsCommand> {
     let show = SHOW_EVENT.load(Ordering::Relaxed);
     let quick = QUICK_EVENT.load(Ordering::Relaxed);
     let quit = QUIT_EVENT.load(Ordering::Relaxed);
-    if show == 0 || quick == 0 || quit == 0 {
+    let reveal = REVEAL_EVENT.load(Ordering::Relaxed);
+    if show == 0 || quick == 0 || quit == 0 || reveal == 0 {
         return None;
     }
-    let handles = [HANDLE(show as *mut c_void), HANDLE(quick as *mut c_void), HANDLE(quit as *mut c_void)];
+    let handles = [
+        HANDLE(show as *mut c_void),
+        HANDLE(quick as *mut c_void),
+        HANDLE(quit as *mut c_void),
+        HANDLE(reveal as *mut c_void),
+    ];
     let index = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0;
     if index == WAIT_OBJECT_0.0 {
         Some(SettingsCommand::Show(Page::Options))
@@ -1226,6 +1240,8 @@ pub fn wait_for_command() -> Option<SettingsCommand> {
         Some(SettingsCommand::Show(Page::QuickStart))
     } else if index == WAIT_OBJECT_0.0 + 2 {
         Some(SettingsCommand::Quit)
+    } else if index == WAIT_OBJECT_0.0 + 3 {
+        Some(SettingsCommand::Reveal)
     } else {
         None
     }
