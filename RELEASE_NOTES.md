@@ -1,12 +1,19 @@
-# strokeflow v0.1.0 发布说明
+# strokeflow v0.1.1 发布说明
 
 strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包。
 
 ## 下载文件
 
-- `strokeflow-gpui-v0.1.0-x64.zip`：便携包，解压后含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE`。
-- `strokeflow-gpui-setup-v0.1.0-x64.exe`：Inno Setup 安装包，沿用旧版单 exe 安装包的 AppId，设计为可覆盖升级。
+- `strokeflow-gpui-v0.1.1-x64.zip`：便携包，解压后含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE`。
+- `strokeflow-gpui-setup-v0.1.1-x64.exe`：Inno Setup 安装包，沿用旧版单 exe 安装包的 AppId，设计为可覆盖升级。
 - `SHA256SUMS`：两个产物的 SHA-256 校验和。
+
+## 0.1.1 修复
+
+- 启动：设置程序不再在 PE 加载期静态依赖 `comctl32.dll!TaskDialogIndirect`（该导出只存在于 Common-Controls v6 激活上下文）。改为运行时解析 v6 导出，v6 不可用时回退 `MessageBoxW`；安装后首次启动、常驻预热、独立启动与升级路径共用同一修复，系统 `comctl32` 5.82 不会再把进程拦在 main 之前。
+- 场景管理：场景列表与详情分区、各自可滚动并显示滚动条，19 个场景可逐项浏览/选中/编辑；修正页面根节点多占一个标题栏高度导致详情底部被状态栏遮挡的问题。
+- 界面：侧栏图标列宽统一、文字左对齐并截断长标题；移除重复页面副标题、内部 ID、教学式提示与冗余状态，保留校验错误、数据风险/备份说明和可访问性标签。
+- 验证：新增隔离 `--ui-test`，在真实 GPUI 窗口里用进程内鼠标/滚轮事件命中测试 1200×780、860×760、1280×820 三种尺寸，覆盖全部 19 个场景、长名、多匹配、编辑后切换与草稿保留。
 
 ## 主要变化
 

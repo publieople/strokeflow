@@ -47,6 +47,7 @@ struct Options {
     no_focus: bool,
     hold_ms: Option<u64>,
     self_test: bool,
+    ui_test: bool,
     select_row: Option<usize>,
     scene_manager: bool,
     resident_prewarm: bool,
@@ -63,6 +64,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         no_focus: false,
         hold_ms: None,
         self_test: false,
+        ui_test: false,
         select_row: None,
         scene_manager: false,
         resident_prewarm: false,
@@ -79,6 +81,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--resident" => options.resident_prewarm = true,
             "--no-focus" => options.no_focus = true,
             "--self-test" => options.self_test = true,
+            "--ui-test" => options.ui_test = true,
             "--page" => {
                 let value = iter.next().ok_or("--page 后面要跟一个页名")?;
                 options.page = app::Page::from_id(value).ok_or_else(|| format!("不认识的页名：{value}"))?;
@@ -144,9 +147,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if options.self_test && options.config.is_none() {
-        eprintln!("--self-test 必须配 --config（用配置副本，避免动真实配置）");
+    if (options.self_test || options.ui_test) && options.config.is_none() {
+        eprintln!("--self-test / --ui-test 必须配 --config（用配置副本，避免动真实配置）");
         return ExitCode::from(2);
+    }
+    if options.ui_test {
+        // 仅用于隔离进程内命中测试：记录布局边界，禁用动画，不参与单实例与真实常驻链路。
+        std::env::set_var("STROKEFLOW_UI_TEST", "1");
     }
     if options.demo.is_some() && options.config.is_none() {
         eprintln!("--demo 必须配 --config（用配置副本，避免动真实配置）");
@@ -178,7 +185,7 @@ fn main() -> ExitCode {
 
     // 正式窗口参与单实例：已开着就把已有窗口叫到前面，自己退出。
     // 自测窗口（--config / --self-test）不参与，读的是另一份配置。
-    let single_instance = options.config.is_none() && !options.self_test;
+    let single_instance = options.config.is_none() && !options.self_test && !options.ui_test;
     // 只有引擎预热或托盘拉起的设置界面才常驻隐藏；用户直接打开时关窗正常退出进程。
     let resident = single_instance
         && (options.resident_prewarm
@@ -208,7 +215,7 @@ fn main() -> ExitCode {
     };
     let wake = single_instance.then(app::Wake::start);
     // 自测/截图用的 --no-focus 窗口被唤起时不激活，避免抢系统焦点；正式窗口保持原有置前行为。
-    let activate_on_wake = !options.no_focus && !options.self_test;
+    let activate_on_wake = !options.no_focus && !options.self_test && !options.ui_test;
 
     let selftest_ok = Arc::new(AtomicBool::new(false));
     let selftest_result = selftest_ok.clone();
@@ -221,11 +228,13 @@ fn main() -> ExitCode {
     let open_detail = options.open_detail;
     let no_focus = options.no_focus
         || options.self_test
+        || options.ui_test
         || std::env::var_os("STROKEFLOW_TEST_SETTINGS_NO_FOCUS").is_some();
     let window_width = options.width.unwrap_or(1200.0).max(840.0);
     let window_height = options.height.unwrap_or(780.0).max(600.0);
     let hold_ms = options.hold_ms;
     let self_test = options.self_test;
+    let ui_test = options.ui_test;
     let demo_mode = options.demo.clone();
     let config_override = options.config.clone();
     eprintln!(
@@ -283,7 +292,9 @@ fn main() -> ExitCode {
                     window,
                     cx,
                 );
-                if self_test {
+                if ui_test {
+                    mounted.shell.update(cx, |this, cx| this.start_ui_test(window, cx));
+                } else if self_test {
                     let failures = mounted.shell.update(cx, |this, cx| this.run_self_test_actions(window, cx));
                     if failures.is_empty() {
                         println!("selftest_actions=ok");
@@ -501,6 +512,9 @@ fn main() -> ExitCode {
 
     if self_test {
         return if selftest_ok.load(Ordering::SeqCst) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    if ui_test {
+        return if app::UI_TEST_PASSED.load(Ordering::SeqCst) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     ExitCode::SUCCESS
 }
