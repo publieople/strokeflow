@@ -582,6 +582,10 @@ const FORM_FIELD_OFFSET: f32 = FORM_LABEL_WIDTH + FORM_LABEL_GAP;
 /// 下拉弹出层自身宽度的上下限，与触发控件宽度解耦但跟随其位置。
 const POPUP_WIDTH_MIN: f32 = 180.0;
 const POPUP_WIDTH_MAX: f32 = 360.0;
+/// 弹出层与窗口边缘、触发控件之间的间距，以及没有锚点时的回退高度。
+const POPUP_EDGE_MARGIN: f32 = 8.0;
+const POPUP_GAP: f32 = 3.0;
+const POPUP_FALLBACK_HEIGHT: f32 = 228.0;
 static TEST_RECORD_LOCK: Mutex<()> = Mutex::new(());
 static TEST_RECORD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -1549,8 +1553,25 @@ fn popup_menu_width(anchor_width: f32) -> f32 {
     anchor_width.clamp(POPUP_WIDTH_MIN, POPUP_WIDTH_MAX)
 }
 
+/// 弹出层可用高度：取触发控件上方/下方更宽裕的一侧，空间不足才限制高度并滚动。
+fn popup_max_height(anchor: Option<Bounds<Pixels>>, window_height: f32) -> f32 {
+    let Some(anchor) = anchor else {
+        return POPUP_FALLBACK_HEIGHT;
+    };
+    let above = (anchor.top().as_f32() - POPUP_EDGE_MARGIN - POPUP_GAP).max(0.0);
+    let below = (window_height - anchor.bottom().as_f32() - POPUP_EDGE_MARGIN - POPUP_GAP).max(0.0);
+    let limit = (window_height - POPUP_EDGE_MARGIN * 2.0).max(60.0);
+    above.max(below).max(80.0).min(limit)
+}
+
 /// 把弹出层延迟绘制到窗口层并用锚点定位；不占文档流、不被滚动容器裁切。
-fn anchored_popup(anchor: Option<Bounds<Pixels>>, width: Pixels, child: impl IntoElement) -> gpui::AnyElement {
+fn anchored_popup(
+    anchor: Option<Bounds<Pixels>>,
+    width: Pixels,
+    probe: &Option<UiProbeMap>,
+    probe_key: &str,
+    child: impl IntoElement,
+) -> gpui::AnyElement {
     let Some(target) = anchor else {
         return div().into_any_element();
     };
@@ -1558,9 +1579,16 @@ fn anchored_popup(anchor: Option<Bounds<Pixels>>, width: Pixels, child: impl Int
         anchored()
             .anchor(Anchor::TopLeft)
             .attach(target, Anchor::BottomLeft)
-            .offset(point(px(0.), px(3.)))
-            .snap_to_window_with_margin(px(8.))
-            .child(div().w(width).child(child)),
+            .offset(point(px(0.), px(POPUP_GAP)))
+            .snap_to_window_with_margin(px(POPUP_EDGE_MARGIN))
+            .child(
+                div()
+                    .relative()
+                    .w(width)
+                    .occlude()
+                    .child(child)
+                    .child(probe_overlay_for(probe, probe_key)),
+            ),
     )
     .with_priority(gpui_base::POPUP_PRIORITY)
     .into_any_element()
@@ -3493,7 +3521,12 @@ impl AppShell {
                     let match_index = rule
                         .app
                         .as_ref()
-                        .and_then(|app| scenes[index].matches.iter().position(|item| item == app))
+                        .and_then(|app| {
+                            scenes[index]
+                                .matches
+                                .iter()
+                                .position(|item| item == app || gesture_core::config::matchers_overlap(item, app))
+                        })
                         .unwrap_or(0)
                         .min(match_count.saturating_sub(1));
                     vec![(index, match_index)]
@@ -7278,10 +7311,11 @@ impl AppShell {
         let mut wrapper = div().flex().flex_col().w_full().child(trigger);
         if open {
             let hover_bg = crate::theme::hover(dark);
+            let anchor = self.popover_anchors.borrow().get(id_prefix).copied();
+            let menu_max_h = popup_max_height(anchor, self.window_height);
             let mut list = div()
                 .w_full()
-                .max_h(px(228.))
-                .occlude()
+                .max_h(px(menu_max_h))
                 .overflow_x_hidden()
                 .overflow_y_scrollbar()
                 .rounded(px(8.))
@@ -7301,6 +7335,7 @@ impl AppShell {
                         .id(format!("{id_prefix}-option-{index}"))
                         .role(Role::Button)
                         .relative()
+                        .flex_none()
                         .w_full()
                         .h(px(30.))
                         .px_2()
@@ -7335,11 +7370,11 @@ impl AppShell {
             } else {
                 list.into_any_element()
             };
-            let anchor = self.popover_anchors.borrow().get(id_prefix).copied();
             let menu_width = anchor
                 .map(|bounds| popup_menu_width(bounds.size.width.as_f32()))
                 .unwrap_or(POPUP_WIDTH_MIN + 60.0);
-            wrapper = wrapper.child(anchored_popup(anchor, px(menu_width), list));
+            let menu_probe = format!("{id_prefix}-menu");
+            wrapper = wrapper.child(anchored_popup(anchor, px(menu_width), &self.ui_probe, &menu_probe, list));
         }
         wrapper
     }
@@ -7722,11 +7757,12 @@ impl AppShell {
                 cx,
             ));
         }
+        let scene_menu_anchor = self.popover_anchors.borrow().get("scene-filter-button").copied();
+        let scene_menu_max_h = popup_max_height(scene_menu_anchor, self.window_height);
         let scene_menu: gpui::AnyElement = if self.scene_menu_open {
             let panel = div()
                 .relative()
                 .w_full()
-                .occlude()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(crate::theme::border_strong(dark))
@@ -7752,7 +7788,7 @@ impl AppShell {
                     div()
                         .id("scene-menu-scroll")
                         .w_full()
-                        .max_h(px(300.))
+                        .max_h(px((scene_menu_max_h - 72.0).max(60.0)))
                         .overflow_x_hidden()
                         .overflow_y_scrollbar()
                         .child(menu_items),
@@ -7767,9 +7803,8 @@ impl AppShell {
             } else {
                 panel.into_any_element()
             };
-            let anchor = self.popover_anchors.borrow().get("scene-filter-button").copied();
             let menu_width = (self.window_width - 32.0).clamp(320.0, 560.0);
-            anchored_popup(anchor, px(menu_width), panel)
+            anchored_popup(scene_menu_anchor, px(menu_width), &self.ui_probe, "scene-filter-menu-box", panel)
         } else {
             div().into_any_element()
         };
@@ -9002,10 +9037,12 @@ impl AppShell {
                         });
                     });
                 let mut scene_group = div().flex().flex_col().gap_2().child(picker);
+                let picker_anchor = self.popover_anchors.borrow().get("detail-scene-picker").copied();
                 if picker_open {
+                    let options_max_h = (popup_max_height(picker_anchor, self.window_height) - 16.0).max(60.0);
                     let mut options = div()
                         .id("detail-scene-options")
-                        .max_h(px(224.))
+                        .max_h(px(options_max_h))
                         .overflow_x_hidden()
                         .overflow_y_scrollbar()
                         .flex()
@@ -9088,11 +9125,16 @@ impl AppShell {
                     } else {
                         panel.into_any_element()
                     };
-                    let anchor = self.popover_anchors.borrow().get("detail-scene-picker").copied();
-                    let menu_width = anchor
+                    let menu_width = picker_anchor
                         .map(|bounds| popup_menu_width(bounds.size.width.as_f32()))
                         .unwrap_or(POPUP_WIDTH_MIN + 60.0);
-                    scene_group = scene_group.child(anchored_popup(anchor, px(menu_width), panel));
+                    scene_group = scene_group.child(anchored_popup(
+                        picker_anchor,
+                        px(menu_width),
+                        &self.ui_probe,
+                        "detail-scene-menu",
+                        panel,
+                    ));
                 }
                 scope_section = scope_section.child(scene_group).child(self.hint_line("在左侧「场景」里编辑匹配规则。", cx));
             }
@@ -9529,10 +9571,10 @@ impl AppShell {
         let blacklist_selected = self.scene_blacklist_selected || scene_count == 0;
         let mut scene_list = div()
             .id("scene-list")
-            .track_scroll(&self.scene_list_scroll)
             .size_full()
             .overflow_x_hidden()
-            .overflow_y_scrollbar()
+            .overflow_y_scroll()
+            .track_scroll(&self.scene_list_scroll)
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -9626,7 +9668,8 @@ impl AppShell {
                 .min_h(px(0.))
                 .w_full()
                 .child(scene_list)
-                .child(self.probe_overlay("scene-list")),
+                .child(self.probe_overlay("scene-list"))
+                .vertical_scrollbar(&self.scene_list_scroll),
         );
 
         let mut detail = div().w_full().min_w(px(0.)).px_6().pt_5().pb_6().flex().flex_col().gap_4();

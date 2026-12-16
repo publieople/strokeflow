@@ -1407,6 +1407,312 @@ async fn dropdown_open_keeps_label_columns_page_width_and_constrains_menu(cx: &m
 }
 
 #[gpui::test]
+async fn screen_action_dropdown_shows_first_and_last_and_scrolls_when_space_is_short(cx: &mut TestAppContext) {
+    let slot = ScreenSlot::Edge(ScreenEdge::Left);
+    let inside = |inner: Bounds<Pixels>, outer: Bounds<Pixels>| {
+        inner.left().as_f32() >= outer.left().as_f32() - 0.75
+            && inner.right().as_f32() <= outer.right().as_f32() + 0.75
+            && inner.top().as_f32() >= outer.top().as_f32() - 0.75
+            && inner.bottom().as_f32() <= outer.bottom().as_f32() + 0.75
+    };
+    for (width, height, expect_scrolling) in [
+        (1200.0f32, 780.0f32, false),
+        (1200.0, 1200.0, false),
+        (860.0, 760.0, false),
+        (1200.0, 360.0, true),
+    ] {
+        let mut h = Harness::new(cx, width, height).await;
+        h.click("nav-screen-edges").expect("切到触发角与摩擦边页");
+        h.scroll_into_view("screen-edges-viewport", "screen-slot-left").expect("滚到左边缘");
+        h.click("screen-slot-left").expect("选中左边缘");
+        let install_action = |h: &mut Harness| {
+            h.cx.update(|window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    this.draft.set_screen_action(
+                        slot,
+                        Some(ScreenAction {
+                            name: Some("控制面板".to_string()),
+                            action: Action::Window { op: WindowOp::Close },
+                        }),
+                    );
+                    this.reload_screen_editor(window, cx);
+                    cx.notify();
+                });
+            });
+            h.draw(2);
+        };
+        install_action(&mut h);
+        h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("滚到动作下拉");
+        h.draw(2);
+        let trigger = h.bounds("screen-action-kind-trigger").expect("缺少动作下拉");
+
+        // 第一次展开：检查菜单边界与可见性，并选首项「什么也不做」
+        h.click("screen-action-kind-trigger").expect("展开动作下拉");
+        h.draw(2);
+        let menu = h.bounds("screen-action-kind-menu").expect("缺少动作下拉菜单外框");
+        assert!(
+            menu.left().as_f32() >= 7.0
+                && menu.right().as_f32() <= width - 7.0 + 0.75
+                && menu.top().as_f32() >= 7.0
+                && menu.bottom().as_f32() <= height - 7.0 + 0.75,
+            "{width}x{height} 菜单超出窗口安全边距：{menu:?}"
+        );
+        assert!(
+            menu.bottom().as_f32() <= trigger.top().as_f32() - 0.5
+                || menu.top().as_f32() >= trigger.bottom().as_f32() + 0.5,
+            "{width}x{height} 菜单不应遮住触发控件：menu={menu:?} trigger={trigger:?}"
+        );
+        let mut options = Vec::new();
+        for index in 0..9 {
+            options.push(
+                h.bounds(&format!("screen-action-kind-option-{index}"))
+                    .unwrap_or_else(|| panic!("{width}x{height} 缺少第 {index} 项")),
+            );
+        }
+        assert!(inside(options[0], menu), "{width}x{height} 首项应完整可见：{:?} / {menu:?}", options[0]);
+        if expect_scrolling {
+            assert!(!inside(options[8], menu), "{width}x{height} 矮窗下末项初始应被裁切：{:?} / {menu:?}", options[8]);
+        } else {
+            for (index, bounds) in options.iter().enumerate() {
+                assert!(inside(*bounds, menu), "{width}x{height} 第 {index} 项未完整显示：{bounds:?} / {menu:?}");
+            }
+        }
+        h.click("screen-action-kind-option-0").expect("点击首项");
+        h.draw(2);
+        h.cx.update(|_, cx| {
+            assert!(
+                h.shell.read(cx).draft.config.screen_action(slot).is_none(),
+                "{width}x{height} 点击首项后槽位应清空"
+            );
+            assert!(h.shell.read(cx).open_select.is_none(), "选择后菜单应关闭");
+        });
+
+        // 重新填入动作并展开：选末项「任务切换」，矮窗先滚动到末项可见
+        install_action(&mut h);
+        h.scroll_into_view("screen-edges-viewport", "screen-action-kind-trigger").expect("再次滚到动作下拉");
+        h.draw(2);
+        h.click("screen-action-kind-trigger").expect("再次展开动作下拉");
+        h.draw(2);
+        let menu = h.bounds("screen-action-kind-menu").expect("缺少二次展开菜单外框");
+        if expect_scrolling {
+            let mut sign = 1.0f32;
+            let mut previous_top = h.bounds("screen-action-kind-option-8").unwrap().top().as_f32();
+            let mut visible = false;
+            for _ in 0..40 {
+                let bounds = h.bounds("screen-action-kind-option-8").unwrap();
+                if inside(bounds, menu) && bounds.bottom().as_f32() <= menu.bottom().as_f32() - 0.5 {
+                    visible = true;
+                    break;
+                }
+                let pos = point(
+                    px(menu.left().as_f32() + 60.0),
+                    px(menu.top().as_f32() + menu.size.height.as_f32() * 0.5),
+                );
+                h.cx.simulate_event(ScrollEvent {
+                    position: pos,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-70.0 * sign))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                });
+                h.draw(1);
+                let top_after = h.bounds("screen-action-kind-option-8").unwrap().top().as_f32();
+                if (top_after - previous_top).abs() < 0.1 {
+                    sign = -sign;
+                }
+                previous_top = top_after;
+            }
+            assert!(
+                visible,
+                "{width}x{height} 滚轮后末项仍不可见：option8={:?} menu={menu:?}",
+                h.bounds("screen-action-kind-option-8")
+            );
+        } else {
+            let last = h.bounds("screen-action-kind-option-8").expect("缺少末项");
+            assert!(inside(last, menu), "{width}x{height} 末项应完整可见：{last:?} / {menu:?}");
+        }
+        h.click("screen-action-kind-option-8").expect("点击末项");
+        h.draw(2);
+        h.cx.update(|_, cx| {
+            let action = h
+                .shell
+                .read(cx)
+                .draft
+                .config
+                .screen_action(slot)
+                .map(|binding| binding.action.clone());
+            assert_eq!(action, Some(Action::TaskSwitcher), "{width}x{height} 点击末项后应切到任务切换");
+        });
+    }
+}
+
+fn gesture_jump_fixture() -> String {
+    let mut toml = String::new();
+    for index in 0..14usize {
+        let extra = match index {
+            3 => ", { process = \"multi.exe\" }",
+            11 => ", { process = \"multi.exe\" }",
+            13 => ", { process = \"s13b.exe\" }",
+            _ => "",
+        };
+        toml.push_str(&format!(
+            "[[scenes]]\nid = \"s{index}\"\nname = \"场景 {index}\"\nmatch = [{{ process = \"s{index}a.exe\" }}{extra}]\n\n"
+        ));
+    }
+    toml.push_str(
+        "[[gestures]]\nstroke = [\"W\"]\nname = \"全局测试\"\naction = { type = \"keys\", sequence = [\"ctrl\", \"c\"] }\n\n[[gestures]]\nstroke = [\"E\"]\nname = \"远端多匹配\"\napp = { process = \"s13b.exe\" }\naction = { type = \"keys\", sequence = [\"ctrl\", \"v\"] }\n\n[[gestures]]\nstroke = [\"S\"]\nname = \"多场景共用\"\napp = { process = \"multi.exe\" }\naction = { type = \"window\", op = \"close\" }\n\n[[gestures]]\nstroke = [\"N\"]\nname = \"显式远端\"\nscene = \"s13\"\naction = { type = \"keys\", sequence = [\"ctrl\", \"z\"] }\n",
+    );
+    toml
+}
+
+#[gpui::test]
+async fn gesture_right_click_locates_far_and_multi_scenes_and_keeps_reverse_left_edit(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., gesture_jump_fixture()).await;
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.config.gestures[0].name = Some("未保存改动".to_string());
+            this.select_raw(0, window, cx);
+            this.note_draft_changed();
+            this.toggle_group("s:s13".to_string(), cx);
+            cx.notify();
+        });
+    });
+    h.draw(2);
+    let row = h.bounds("gesture-row-1").expect("缺少手势行 1");
+    for fraction in [0.02f32, 0.12, 0.28, 0.44, 0.58, 0.72, 0.86, 0.985] {
+        let pos = point(
+            px(row.left().as_f32() + row.size.width.as_f32() * fraction),
+            row.center().y,
+        );
+        h.right_click_at(pos);
+        h.cx.update(|_, cx| {
+            let shell = h.shell.read(cx);
+            assert_eq!(shell.page, Page::Gestures, "右键 {fraction} 不应切页");
+            assert!(
+                matches!(shell.context_menu, Some(ContextMenu::Gesture { raw: 1, .. })),
+                "行内 {fraction} 处右键未弹出手势菜单"
+            );
+            assert_eq!(shell.draft.selected(), Some(0), "右键不应改变选中");
+            assert!(shell.is_dirty(), "右键不应清掉未保存标记");
+            assert_eq!(shell.draft.config.gestures[0].name.as_deref(), Some("未保存改动"));
+        });
+        assert!(h.bounds("context-goto-scene").is_some(), "{fraction} 处菜单缺少定位场景入口");
+        h.cx.simulate_keystrokes("escape");
+        h.draw(2);
+    }
+
+    // 远端多匹配应用范围手势：定位到场景 13 第 2 条匹配并滚入可见区
+    h.right_click("gesture-row-1").expect("右键远端多匹配手势");
+    h.click("context-goto-scene").expect("点击定位场景");
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert_eq!(shell.scene_selected, 13, "应定位到远端场景 13");
+        assert_eq!(shell.scene_match_selected, 1, "应选中多匹配中的第 2 条");
+        assert!(shell.status.contains("场景 13"), "状态应说明目标场景：{}", shell.status);
+        assert!(shell.status.contains("2 / 2"), "状态应说明匹配序号：{}", shell.status);
+        assert_eq!(shell.draft.selected(), Some(0), "跳转后手势选中应保留");
+        assert!(shell.is_dirty(), "跳转后未保存状态应保留");
+        assert_eq!(shell.draft.config.gestures[0].name.as_deref(), Some("未保存改动"));
+        assert_eq!(shell.scene_name_input.read(cx).value().as_ref(), "场景 13");
+    });
+    assert_eq!(h.process_input(), "s13b.exe", "详情应同步选中匹配的进程名");
+    let list = h.bounds("scene-list").expect("缺少场景列表");
+    let row = h.bounds("scene-select-13").expect("缺少远端场景行");
+    assert!(
+        row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5),
+        "远端场景应整体滚入可见区：row={row:?} list={list:?}"
+    );
+
+    // 多场景共用应用范围：定位配置顺序首个场景（场景 3 第 2 条匹配）并提示共 2 个
+    h.click("nav-gestures").expect("回到手势页");
+    h.right_click("gesture-row-2").expect("右键多场景共用");
+    h.click("context-goto-scene").expect("定位多场景共用");
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert_eq!(shell.scene_selected, 3, "多场景命中应定位配置顺序首个（场景 3）");
+        assert_eq!(shell.scene_match_selected, 1, "场景 3 内应定位 multi.exe 所在匹配");
+        assert!(shell.status.contains("场景 3"), "状态应说明目标场景：{}", shell.status);
+        assert!(
+            shell.status.contains("共 2 个匹配场景"),
+            "状态应说明多场景命中总数：{}",
+            shell.status
+        );
+        assert_eq!(shell.draft.selected(), Some(0));
+        assert!(shell.is_dirty());
+    });
+    assert_eq!(h.process_input(), "multi.exe");
+    let list = h.bounds("scene-list").expect("缺少场景列表");
+    let row = h.bounds("scene-select-3").expect("缺少场景 3 行");
+    assert!(
+        row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5),
+        "从列表底部跳回场景 3 也应可见：row={row:?} list={list:?}"
+    );
+
+    // 显式绑定远端场景：定位场景 13 第 1 条匹配
+    h.click("nav-gestures").expect("回到手势页");
+    h.right_click("gesture-row-3").expect("右键显式远端");
+    h.click("context-goto-scene").expect("定位显式远端");
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Scenes);
+        assert_eq!(shell.scene_selected, 13);
+        assert_eq!(shell.scene_match_selected, 0);
+        assert!(shell.status.contains("已定位到场景「场景 13」"), "{}", shell.status);
+        assert!(shell.status.contains("1 / 2"), "{}", shell.status);
+        assert_eq!(shell.draft.selected(), Some(0));
+        assert!(shell.is_dirty());
+    });
+    assert_eq!(h.process_input(), "s13a.exe");
+    let list = h.bounds("scene-list").expect("缺少场景列表");
+    let row = h.bounds("scene-select-13").expect("缺少远端场景行");
+    assert!(
+        row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5),
+        "显式远端场景应滚入可见区：row={row:?} list={list:?}"
+    );
+
+    // 场景 → 手势反向右键：筛选场景 13 并定位场景内手势，草稿与脏标记保留
+    h.right_click("scene-select-13").expect("右键场景 13");
+    assert!(h.bounds("context-goto-gestures").is_some(), "场景右键缺少查看手势入口");
+    h.click("context-goto-gestures").expect("跳回手势页");
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Gestures);
+        assert_eq!(shell.scene_filter, SceneFilter::Scene("s13".to_string()));
+        assert_eq!(shell.draft.selected(), Some(3), "反向右键应定位场景 13 对应手势");
+        assert!(shell.status.contains("场景 13"), "反向右键缺少场景说明：{}", shell.status);
+        assert!(shell.is_dirty(), "反向右键不应清掉未保存草稿");
+        assert_eq!(shell.draft.config.gestures[0].name.as_deref(), Some("未保存改动"));
+    });
+    let pane = h.bounds("gestures-list-pane").expect("缺少手势列表视口");
+    let row = h.bounds("gesture-row-3").expect("过滤后应显示场景 13 手势");
+    assert!(
+        row.top() >= pane.top() - px(0.5) && row.bottom() <= pane.bottom() + px(0.5),
+        "反向右键目标应可见：row={row:?} pane={pane:?}"
+    );
+
+    // 清掉筛选后左键仍可正常选中与同步详情，草稿改动保留
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| this.set_scene_filter(SceneFilter::All, window, cx));
+    });
+    h.draw(2);
+    h.click("gesture-row-2").expect("左键选中多场景共用");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.page, Page::Gestures);
+        assert_eq!(shell.draft.selected(), Some(2), "左键应正常选中");
+        assert_eq!(shell.name.read(cx).value().as_ref(), "多场景共用", "详情名称未同步");
+        assert!(shell.is_dirty(), "左键选中不应清掉草稿");
+        assert_eq!(shell.draft.config.gestures[0].name.as_deref(), Some("未保存改动"));
+    });
+}
+
+#[gpui::test]
 async fn gesture_detail_dropdown_and_scene_filter_popup_do_not_shift_form_or_list(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
     h.select_rule(0);
