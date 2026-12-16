@@ -720,6 +720,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gdiplus_bitmap_matches_premultiplied_hdc_composition() {
+        use windows::Win32::Graphics::GdiPlus::{FlushIntentionSync, GdipCreateFromHDC, GdipFlush, GdipGraphicsClear};
+        let trail: Vec<(i32, i32)> = (0..24)
+            .map(|i| {
+                let t = i as f32 / 23.0;
+                let angle = std::f32::consts::PI * (0.2 + t * 1.6);
+                ((120.0 + 70.0 * angle.cos()) as i32, (100.0 + 70.0 * angle.sin()) as i32)
+            })
+            .collect();
+        let color = [47u8, 91, 255, 255];
+        let mut bitmap = unsafe { Layer::new_scaled(HWND::default(), bounds_scaled(&trail, 1.0), color, 1.0) };
+        unsafe { bitmap.draw_all(&trail) };
+        let (w, h) = (bitmap.width, bitmap.height);
+        unsafe {
+            let (dc, hdc_bitmap, hdc_bits) = create_bitmap(w, h);
+            let previous = SelectObject(dc, HGDIOBJ(hdc_bitmap.0));
+            gdiplus_start();
+            let mut graphics: *mut GpGraphics = ptr::null_mut();
+            check(GdipCreateFromHDC(dc, &mut graphics));
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            check(GdipGraphicsClear(graphics, 0));
+            let (core, border, _) = trail_metrics(1.0);
+            let border_pen = pen(0xFFFF_FFFF, border);
+            let core_pen = pen(argb(color), core);
+            let points: Vec<PointF> = trail
+                .iter()
+                .map(|&(px, py)| PointF { X: (px - bitmap.left) as f32, Y: (py - bitmap.top) as f32 })
+                .collect();
+            GdipDrawLines(graphics, border_pen, points.as_ptr(), points.len() as i32);
+            GdipDrawLines(graphics, core_pen, points.as_ptr(), points.len() as i32);
+            GdipFlush(graphics, FlushIntentionSync);
+            let mut max_channel_delta = 0u8;
+            let mut soft_edge_pixels = 0usize;
+            for index in 0..(w * h) as usize {
+                let bitmap_pixel = *bitmap.bits.add(index);
+                let hdc_pixel = *hdc_bits.add(index);
+                let alpha = bitmap_pixel >> 24;
+                soft_edge_pixels += usize::from(alpha > 0 && alpha < 255);
+                for (a, b) in bitmap_pixel.to_le_bytes().into_iter().zip(hdc_pixel.to_le_bytes()) {
+                    max_channel_delta = max_channel_delta.max(a.abs_diff(b));
+                }
+            }
+            assert!(soft_edge_pixels > 0, "抗锯齿过渡像素不能在上屏前丢失");
+            assert!(max_channel_delta <= 1, "Bitmap 与 HDC 预乘合成只允许舍入差 1，实际为 {max_channel_delta}");
+            GdipDeletePen(border_pen);
+            GdipDeletePen(core_pen);
+            GdipDeleteGraphics(graphics);
+            SelectObject(dc, previous);
+            let _ = DeleteObject(HGDIOBJ(hdc_bitmap.0));
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn a_fully_opaque_pixel_is_left_alone() {
         assert_eq!(premultiplied(0xFF2F_5BFF), 0xFF2F_5BFF);
     }
