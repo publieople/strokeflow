@@ -2286,6 +2286,116 @@ async fn scene_crosshair_failures_and_cancel_keep_match_values_and_clear_active_
 }
 
 #[gpui::test]
+async fn stale_scene_pick_after_external_reload_is_discarded_without_writing_wrong_target(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., scene_pick_fixture()).await;
+    h.click("nav-scenes").expect("切到场景页");
+    h.draw(2);
+    h.click("scene-select-0").expect("选中文件管理器场景");
+    h.click("scene-match-1").expect("选中第二条匹配");
+    h.draw(2);
+    set_scene_pick_test_hold();
+    let pos = h.bounds("scene-pick-window").expect("缺少准星按钮").center();
+    h.left_down_at(pos);
+    h.left_up_at(pos);
+    h.draw(2);
+    let old_token = h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.scene_pick_active, "按住准星后应停在等待异步结果状态");
+        let target = shell.scene_pick_target.as_ref().expect("缺少进行中的拾取目标");
+        assert_eq!(target.scene_id, "files");
+        assert_eq!(target.match_index, 1);
+        target.token
+    });
+
+    // 外部重载：场景顺序颠倒、目标场景匹配缩短，旧下标现在指向别的场景/不存在的匹配
+    let reloaded = "[[scenes]]\nid = \"other\"\nname = \"其他程序\"\nmatch = [{ process = \"renamed.exe\" }]\n\n[[scenes]]\nid = \"files\"\nname = \"文件管理器\"\nmatch = [{ process = \"explorer.exe\" }]\n\n[[gestures]]\nstroke = [\"W\"]\nname = \"测试手势\"\naction = { type = \"keys\", sequence = [\"alt\", \"left\"] }\n";
+    std::fs::write(&h.config_path, reloaded).expect("写入外部修改后的配置");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| this.refresh_disk_state(window, cx));
+    });
+    h.draw(2);
+    let after_reload = h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.scene_pick_active, "重载后进行中的拾取应失效");
+        assert!(shell.scene_pick_target.is_none(), "重载后应清除拾取目标");
+        assert_eq!(shell.draft.config.scenes.len(), 2);
+        assert_eq!(shell.draft.config.scenes[0].id, "other");
+        shell.draft.config.clone()
+    });
+
+    // 迟到的旧结果：必须因 token 失效被丢弃，不能按旧下标写入重载后的任何场景
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.finish_scene_match_pick(
+                old_token,
+                Ok(settings::Pick::Process { name: "late.exe".to_string(), path: None }),
+                window,
+                cx,
+            );
+        });
+    });
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config, after_reload, "过期拾取结果不能改动重载后的配置");
+        assert!(!shell.is_dirty(), "过期结果不应标记未保存");
+        assert!(!shell.scene_pick_active);
+    });
+
+    // 重新开始一次新拾取；旧 token 再回来也不能抢占新拾取或写入错误匹配
+    set_scene_pick_test_hold();
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.scene_blacklist_selected = false;
+            this.scene_selected = 0;
+            this.scene_match_selected = 0;
+            this.start_scene_match_pick(window, cx);
+        });
+    });
+    h.draw(2);
+    let new_token = h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.scene_pick_active, "新拾取应处于等待结果状态");
+        shell.scene_pick_target.as_ref().expect("缺少新拾取目标").token
+    });
+    assert_ne!(new_token, old_token, "重载后的新拾取必须换新 token");
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.finish_scene_match_pick(
+                old_token,
+                Ok(settings::Pick::Process { name: "late.exe".to_string(), path: None }),
+                window,
+                cx,
+            );
+        });
+    });
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.scene_pick_active, "旧 token 不应取消进行中的新拾取");
+        assert_eq!(shell.draft.config, after_reload, "旧 token 不应改动配置");
+    });
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.finish_scene_match_pick(
+                new_token,
+                Ok(settings::Pick::Process { name: "new.exe".to_string(), path: None }),
+                window,
+                cx,
+            );
+        });
+    });
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.scene_pick_active);
+        assert_eq!(shell.draft.config.scenes[0].id, "other");
+        assert_eq!(shell.draft.config.scenes[0].matches[0].process.as_deref(), Some("new.exe"));
+        assert_eq!(shell.draft.config.scenes[1].matches[0].process.as_deref(), Some("explorer.exe"));
+        assert!(shell.is_dirty());
+    });
+}
+
+#[gpui::test]
 async fn interactive_controls_use_spring_transitions_for_hover_press_release_and_exit(cx: &mut TestAppContext) {
     let mut h = Harness::new_with_fixture(cx, 1200., 780., scene_pick_fixture()).await;
     h.cx.update(|_, cx| cx.set_reduce_motion(false));

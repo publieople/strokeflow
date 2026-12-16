@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gesture_core::action::WindowOp;
-use gesture_core::config::{Config, GestureRule, Modifier, NamePosition, ScreenAction, TriggerKey};
+use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, ScreenAction, TriggerKey};
 use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gesture_core::action::Action;
 use gesture_core::direction::Direction;
@@ -966,6 +966,27 @@ fn take_scene_pick_test_result() -> Option<Result<settings::Pick, String>> {
 fn take_scene_pick_test_result() -> Option<Result<settings::Pick, String>> {
     None
 }
+
+#[cfg(test)]
+thread_local! {
+    static SCENE_PICK_TEST_HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 测试用：让准星拾取停在「等待异步结果」状态，验证重载后的过期结果不会写错目标。
+#[cfg(test)]
+fn set_scene_pick_test_hold() {
+    SCENE_PICK_TEST_HOLD.with(|hold| hold.set(true));
+}
+
+#[cfg(test)]
+fn take_scene_pick_test_hold() -> bool {
+    SCENE_PICK_TEST_HOLD.with(|hold| hold.replace(false))
+}
+
+#[cfg(not(test))]
+fn take_scene_pick_test_hold() -> bool {
+    false
+}
 static TEST_RECORD_LOCK: Mutex<()> = Mutex::new(());
 static TEST_RECORD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -1745,6 +1766,15 @@ impl KeyCapture {
     }
 }
 
+/// 一次进行中的场景匹配拾取：绑定稳定的场景 id 与拾取开始时的匹配内容，
+/// 配置重载时作废；异步结果只认同一 token，避免下标漂移写错场景或匹配。
+struct ScenePickTarget {
+    token: u64,
+    scene_id: String,
+    match_index: usize,
+    match_before: AppRule,
+}
+
 pub struct AppShell {
     page: Page,
     previous_page: Page,
@@ -1788,6 +1818,8 @@ pub struct AppShell {
     scene_match_selected: usize,
     scene_blacklist_selected: bool,
     scene_pick_active: bool,
+    scene_pick_target: Option<ScenePickTarget>,
+    scene_pick_seq: u64,
     scene_name_input: Entity<InputState>,
     scene_inputs: Vec<(ScopeField, Entity<InputState>)>,
     blacklist_input: Entity<InputState>,
@@ -3404,6 +3436,7 @@ impl AppShell {
 
     /// 整份配置被替换（保存/放弃/重载/导入/恢复默认）后，把场景页的选中、筛选和输入框同步回新配置。
     fn sync_scene_state_after_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_scene_pick();
         self.confirm_scene_delete = false;
         let scene_count = self.draft.config.scenes.len();
         if scene_count == 0 {
@@ -3669,51 +3702,67 @@ impl AppShell {
             cx.notify();
             return;
         }
-        let match_count = self
-            .draft
-            .config
-            .scenes
-            .get(self.scene_selected)
-            .map(|scene| scene.matches.len())
-            .unwrap_or(0);
-        if match_count == 0 {
+        let Some(scene) = self.draft.config.scenes.get(self.scene_selected) else { return };
+        if scene.matches.is_empty() {
             self.set_status("这个场景还没有匹配，先点「添加匹配」再拾取窗口", StatusKind::Warn);
             cx.notify();
             return;
         }
-        let scene_index = self.scene_selected;
-        let match_index = self.scene_match_selected.min(match_count - 1);
+        let match_index = self.scene_match_selected.min(scene.matches.len() - 1);
+        let scene_id = scene.id.clone();
+        let match_before = scene.matches[match_index].clone();
+        self.scene_pick_seq = self.scene_pick_seq.wrapping_add(1);
+        let token = self.scene_pick_seq;
+        self.scene_pick_target = Some(ScenePickTarget { token, scene_id, match_index, match_before });
         self.scene_pick_active = true;
         self.set_status("按住准星拖到目标窗口后松开；Esc 或右键取消", StatusKind::Info);
         cx.notify();
+        if take_scene_pick_test_hold() {
+            return;
+        }
         if let Some(result) = take_scene_pick_test_result() {
-            self.finish_scene_match_pick(scene_index, match_index, result, window, cx);
+            self.finish_scene_match_pick(token, result, window, cx);
             return;
         }
         self.run_async(window, cx, settings::pick_window_drag, move |this, result, window, cx| {
-            this.finish_scene_match_pick(scene_index, match_index, result, window, cx);
+            this.finish_scene_match_pick(token, result, window, cx);
         });
+    }
+
+    /// 配置被整份替换（保存/放弃/重载/导入/恢复默认）时作废旧拾取：递增 token 并清除活动状态，
+    /// 迟到的异步结果会因 token 不符被直接丢弃。
+    fn cancel_scene_pick(&mut self) {
+        self.scene_pick_seq = self.scene_pick_seq.wrapping_add(1);
+        self.scene_pick_active = false;
+        self.scene_pick_target = None;
     }
 
     fn finish_scene_match_pick(
         &mut self,
-        scene_index: usize,
-        match_index: usize,
+        token: u64,
         result: Result<settings::Pick, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.scene_pick_active || self.scene_pick_target.as_ref().map(|target| target.token) != Some(token) {
+            return;
+        }
+        let Some(target) = self.scene_pick_target.take() else { return };
         self.scene_pick_active = false;
         match result {
             Ok(pick) => {
-                let (filled, message) = self.draft.apply_scene_pick(scene_index, match_index, &pick);
+                let resolved = self.draft.scene_match_position(&target.scene_id, target.match_index, &target.match_before);
+                let (filled, message) =
+                    self.draft.apply_scene_pick(&target.scene_id, target.match_index, &target.match_before, &pick);
                 if filled {
                     self.note_draft_changed();
-                    if !self.scene_blacklist_selected
-                        && self.scene_selected == scene_index
-                        && self.scene_match_selected == match_index
-                    {
-                        self.sync_scene_inputs(window, cx);
+                    if let Some((scene_index, match_index)) = resolved {
+                        if !self.scene_blacklist_selected
+                            && self.scene_selected == scene_index
+                            && self.scene_match_selected == match_index
+                        {
+                            self.sync_scene_inputs(window, cx);
+                        }
                     }
                     self.set_status(message, StatusKind::Ok);
                 } else {
@@ -15126,6 +15175,8 @@ pub fn mount(
         scene_match_selected: 0,
         scene_blacklist_selected: false,
         scene_pick_active: false,
+        scene_pick_target: None,
+        scene_pick_seq: 0,
         scene_name_input: scene_name_input.clone(),
         scene_inputs: scene_inputs.clone(),
         blacklist_input: blacklist_input.clone(),

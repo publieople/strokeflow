@@ -1676,9 +1676,23 @@ impl Draft {
         format!("已填入 {name}")
     }
 
+    /// 按稳定的场景 id 与匹配内容定位当前草稿里的目标匹配：
+    /// 优先同一位置且内容仍与拾取开始时一致，其次在场景内按内容查找；场景被删或匹配被改就找不到。
+    pub fn scene_match_position(&self, scene_id: &str, preferred_index: usize, expected: &AppRule) -> Option<(usize, usize)> {
+        let scene_index = self.config.scenes.iter().position(|scene| scene.id == scene_id)?;
+        let matches = &self.config.scenes[scene_index].matches;
+        let match_index = matches
+            .get(preferred_index)
+            .filter(|matcher| *matcher == expected)
+            .map(|_| preferred_index)
+            .or_else(|| matches.iter().position(|matcher| matcher == expected))?;
+        Some((scene_index, match_index))
+    }
+
     /// 场景匹配拾取：默认只按进程名匹配，只填目标匹配的进程名，不改路径、标题或其他匹配。
+    /// 用场景 id 与匹配内容绑定目标，不依赖可能因重载/重排变化的数组下标。
     /// 返回 (是否真的填入, 给用户看的一句话)；失败、取消、选到自身或无效目标时原值不动。
-    pub fn apply_scene_pick(&mut self, scene_index: usize, match_index: usize, pick: &Pick) -> (bool, String) {
+    pub fn apply_scene_pick(&mut self, scene_id: &str, match_index: usize, expected: &AppRule, pick: &Pick) -> (bool, String) {
         let Pick::Process { name, .. } = pick else {
             let message = match pick {
                 Pick::OwnWindow => "松手在设置窗口自己上，匹配未改动".to_string(),
@@ -1692,6 +1706,9 @@ impl Draft {
         let name = optional(name);
         let Some(name) = name else {
             return (false, "没有读到进程名，匹配未改动".to_string());
+        };
+        let Some((scene_index, match_index)) = self.scene_match_position(scene_id, match_index, expected) else {
+            return (false, "目标场景或匹配已变化，匹配未改动".to_string());
         };
         let Some(matcher) = self
             .config
@@ -2252,8 +2269,9 @@ action = { type = "window", op = "close" }
         let first_before = scene.matches[0].clone();
         let index = if scene.matches.len() > 1 { 1 } else { draft.add_scene_match(0).expect("添加第二条匹配") };
         let original = draft.config.scenes[0].matches[index].clone();
+        let scene_id = draft.config.scenes[0].id.clone();
 
-        let (filled, message) = draft.apply_scene_pick(0, index, &Pick::Process {
+        let (filled, message) = draft.apply_scene_pick(&scene_id, index, &original, &Pick::Process {
             name: "explorer.exe".to_string(),
             path: Some("C:\\Windows\\explorer.exe".to_string()),
         });
@@ -2265,14 +2283,46 @@ action = { type = "window", op = "close" }
         assert_eq!(draft.config.scenes[0].matches[0], first_before, "不能影响第一条匹配");
 
         let after = draft.config.clone();
+        let picked_snapshot = draft.config.scenes[0].matches[index].clone();
         for pick in [Pick::OwnWindow, Pick::NoWindow, Pick::Timeout, Pick::Cancelled] {
-            let (changed, message) = draft.apply_scene_pick(0, index, &pick);
+            let (changed, message) = draft.apply_scene_pick(&scene_id, index, &picked_snapshot, &pick);
             assert!(!changed && message.contains("未改动"), "{pick:?}: {message}");
             assert_eq!(draft.config, after, "失败/取消不应破坏原值");
         }
-        let (changed, _) = draft.apply_scene_pick(9, 0, &Pick::Process { name: "x.exe".into(), path: None });
-        assert!(!changed);
+        let (changed, message) = draft.apply_scene_pick("missing", 0, &original, &Pick::Process { name: "x.exe".into(), path: None });
+        assert!(!changed && message.contains("未改动"), "{message}");
         assert_eq!(draft.config, after);
+    }
+
+    #[test]
+    fn scene_pick_resolves_by_scene_id_and_match_content_after_reordering() {
+        let mut draft = draft();
+        let scene_id = draft.config.scenes[0].id.clone();
+        let index = if draft.config.scenes[0].matches.len() > 1 { 1 } else { draft.add_scene_match(0).expect("添加第二条匹配") };
+        let snapshot = draft.config.scenes[0].matches[index].clone();
+        // 在目标场景前插入另一个场景，并把目标匹配挪到场景最前：旧下标指向的内容已经不同
+        let mut other = draft.config.scenes[0].clone();
+        other.id = "other".to_string();
+        other.name = "其他".to_string();
+        other.matches = vec![AppRule { process: Some("other.exe".into()), ..Default::default() }];
+        draft.config.scenes.insert(0, other.clone());
+        let target_position = draft.config.scenes.iter().position(|scene| scene.id == scene_id).unwrap();
+        let moved = draft.config.scenes[target_position].matches.remove(index);
+        draft.config.scenes[target_position].matches.insert(0, moved);
+
+        let (filled, _) = draft.apply_scene_pick(&scene_id, index, &snapshot, &Pick::Process { name: "calc.exe".into(), path: None });
+        assert!(filled);
+        let scene = draft.config.scenes.iter().find(|scene| scene.id == scene_id).unwrap();
+        assert_eq!(scene.matches[0].process.as_deref(), Some("calc.exe"));
+        assert_eq!(scene.matches[0].title, snapshot.title);
+        assert_eq!(draft.config.scenes.iter().find(|scene| scene.id == "other").unwrap(), &other, "不能写错到场景重排后同下标的其他场景");
+
+        let before = draft.config.clone();
+        let mut changed_snapshot = snapshot.clone();
+        changed_snapshot.process = Some("gone.exe".into());
+        let (changed, message) = draft.apply_scene_pick(&scene_id, index, &changed_snapshot, &Pick::Process { name: "x.exe".into(), path: None });
+        assert!(!changed && message.contains("未改动"), "{message}");
+        assert_eq!(draft.config, before);
     }
 
     #[test]

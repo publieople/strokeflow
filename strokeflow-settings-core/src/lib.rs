@@ -752,6 +752,9 @@ unsafe fn process_under(window: HWND) -> Pick {
         return Pick::NoWindow;
     }
     let root = window_info::root(window);
+    if window_info::is_desktop_shell_window(root) {
+        return Pick::NoWindow;
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(root, Some(&mut pid));
     if pid == std::process::id() {
@@ -1381,7 +1384,7 @@ mod tests {
     use gesture_core::action::{KeySequence, WindowOp};
     use gesture_core::config::WindowInfo;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetShellWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GetDesktopWindow, GetShellWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WS_POPUP,
     };
     use gesture_core::config::{AppRule, DisplayConfig, GeneralConfig, Modifier, NamePosition, RecognizerConfig, TriggerKey};
     use gesture_core::direction::Direction::*;
@@ -1423,15 +1426,12 @@ mod tests {
     }
 
     #[test]
-    fn another_process_window_resolves_to_its_executable_name() {
-        // 外壳窗口属于 explorer：普通进程，读得到进程名
-        let Pick::Process { name, path } = (unsafe { process_under(GetShellWindow()) }) else {
-            panic!("外壳窗口属于 explorer");
-        };
-        assert!(name.to_lowercase().ends_with(".exe"), "{name}");
-        let path = path.expect("读得到进程名就读得到完整路径");
-        assert!(path.to_lowercase().ends_with(&name.to_lowercase()), "{path}");
+    fn desktop_and_taskbar_shell_windows_are_not_pick_targets() {
+        // 外壳窗口属于 explorer：不能再被当成用户应用填进进程名
+        assert_eq!(unsafe { process_under(GetShellWindow()) }, Pick::NoWindow);
+        assert_eq!(unsafe { process_under(GetDesktopWindow()) }, Pick::NoWindow);
     }
+
 
     #[test]
     fn the_command_line_picks_the_page() {
@@ -1811,25 +1811,60 @@ action = { type = "window", op = "minimize" }
         assert_eq!(validate(&config).unwrap_err().rule, Some(1));
     }
 
-    /// 自检：把这台机器上的真实配置复制一份去迁移，原文件一个字节都不动。
+    /// 迁移：自带测试样本里的旧版按应用匹配规则迁入场景后，命中行为不变且重复迁移幂等；
+    /// 样本写死在测试里，不依赖本机真实配置的条数，也不读写真实配置文件。
     #[test]
-    fn the_real_config_migrates_into_scenes_without_changing_behaviour() {
-        let Ok(real) = config_path() else { return };
-        let Ok(text) = std::fs::read_to_string(&real) else { return };
-        let dir = temp_dir("real-migration");
-        let copy = dir.join("config.toml");
-        std::fs::write(&copy, &text).unwrap();
+    fn legacy_app_rules_migrate_into_scenes_without_changing_behaviour() {
+        let legacy = r#"
+[recognizer]
+fuzz = 1
 
-        let original = Config::from_toml(&text).unwrap();
-        let mut migrated = Config::from_toml(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+[[scenes]]
+id = "terminal"
+name = "终端"
+match = [{ process = "wt.exe" }]
+
+[[gestures]]
+stroke = ["E", "S"]
+name = "全局关闭"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["W"]
+name = "Chrome 最小化"
+app = { process = "Chrome.exe" }
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["S"]
+name = "Chrome 最大化"
+app = { process = "chrome.EXE" }
+action = { type = "window", op = "maximize" }
+
+[[gestures]]
+stroke = ["N"]
+name = "资源管理器最大化"
+app = { path = 'C:\Windows\explorer.exe' }
+action = { type = "window", op = "maximize" }
+
+[[gestures]]
+stroke = ["E"]
+trigger = "x1"
+name = "终端关闭"
+scene = "terminal"
+action = { type = "window", op = "close" }
+"#;
+        let original = Config::from_toml(legacy).unwrap();
+        let mut migrated = original.clone();
         migrated.migrate_legacy_apps();
 
-        assert_eq!(original.gestures.len(), 219);
-        // 放宽后的重叠检测不能让用户现有配置变成非法
-        validate(&migrated).expect("迁移后的真实配置仍然合法");
-        assert_eq!(migrated.scenes.len(), 19);
-        assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 106);
-        assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_none()).count(), 113);
+        assert_eq!(original.gestures.len(), 5);
+        // 放宽后的重叠检测不能让迁移后的配置变成非法
+        validate(&migrated).expect("迁移后的配置仍然合法");
+        assert_eq!(migrated.scenes.len(), 3, "终端原有场景 + Chrome 共享场景 + 资源管理器新场景");
+        assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 4);
+        assert_eq!(migrated.gestures.iter().filter(|rule| rule.scene.is_none()).count(), 1);
+        assert!(migrated.gestures.iter().all(|rule| rule.app.is_none() || rule.scene.is_some()));
 
         for (index, rule) in original.gestures.iter().enumerate() {
             let field = |pick: fn(&AppRule) -> &Option<String>| rule.app.as_ref().and_then(|app| pick(app).clone());
@@ -1846,8 +1881,10 @@ action = { type = "window", op = "minimize" }
             };
             assert_eq!(hit(&original), hit(&migrated), "第 {} 条规则迁移后行为变了", index + 1);
         }
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), text, "原文件被改动了");
-        let _ = std::fs::remove_dir_all(&dir);
+
+        let once = migrated.clone();
+        migrated.migrate_legacy_apps();
+        assert_eq!(migrated, once, "重复迁移必须幂等");
     }
 
     #[test]

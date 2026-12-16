@@ -132,6 +132,35 @@ fn is_shell_class(class: &str) -> bool {
     matches!(class, "WorkerW" | "CanvasWindow" | "ImmersiveLauncher" | "Windows.UI.Core.CoreWindow")
 }
 
+/// 桌面、任务栏等非应用外壳的窗口类；拾取目标程序时要排除，避免把 explorer.exe 当成用户应用。
+pub fn is_desktop_shell_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "ApplicationManager_DesktopShellWindow"
+    )
+}
+
+/// 窗口是不是桌面/任务栏这类系统外壳（不属于任何应用窗口）。
+pub fn is_desktop_shell_window(window: HWND) -> bool {
+    if window.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let root = root(window);
+        if root.0.is_null() {
+            return false;
+        }
+        if root == GetDesktopWindow() || root == GetShellWindow() {
+            return true;
+        }
+        is_desktop_shell_window_class(&class_name(root))
+    }
+}
+
 /// 顶层根窗口：窗口操作要作用在它上面，命中子窗口时往上找。
 pub fn root(window: HWND) -> HWND {
     unsafe {
@@ -302,6 +331,16 @@ mod tests {
         assert!(!covers(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, screen));
         // 小一圈也不算
         assert!(!covers(RECT { left: 0, top: 0, right: 1919, bottom: 1080 }, screen));
+    }
+
+    #[test]
+    fn desktop_and_taskbar_classes_are_shell_not_app_windows() {
+        for class in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "ApplicationManager_DesktopShellWindow"] {
+            assert!(is_desktop_shell_window_class(class), "{class}");
+        }
+        for class in ["CabinetWClass", "Chrome_WidgetWin_1", "Notepad", "Windows.UI.Core.CoreWindow"] {
+            assert!(!is_desktop_shell_window_class(class), "{class}");
+        }
     }
 
     #[test]
