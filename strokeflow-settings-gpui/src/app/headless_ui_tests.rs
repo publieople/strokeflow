@@ -1161,6 +1161,28 @@ async fn scene_drag_reorder_keeps_cross_scene_overlap_block_and_save_message(cx:
     assert_eq!(std::fs::read(&h.config_path).expect("读取保存后副本"), before_disk, "被拦截时不应改写配置文件");
 }
 
+#[gpui::test]
+async fn duplicate_scene_ids_drag_the_selected_row_without_touching_disk(cx: &mut TestAppContext) {
+    let fixture = "[[scenes]]\nid = \"same\"\nname = \"甲\"\nmatch = [{ process = \"a.exe\" }]\n\n[[scenes]]\nid = \"same\"\nname = \"乙\"\nmatch = [{ process = \"b.exe\" }]\n\n[[scenes]]\nid = \"other\"\nname = \"丙\"\nmatch = [{ process = \"c.exe\" }]\n";
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., fixture.to_string()).await;
+    h.click("nav-scenes").expect("重复 ID 配置应能进入场景编辑器");
+    h.click("scene-select-1").expect("选中乙");
+    let before_disk = std::fs::read(&h.config_path).expect("读取保存前磁盘快照");
+
+    h.drag_scene_row(1, 2).expect("把乙拖到丙的位置");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.scenes.iter().map(|scene| scene.name.as_str()).collect::<Vec<_>>(), vec!["甲", "丙", "乙"], "拖动乙不能误移同 ID 的甲");
+        assert_eq!(shell.draft.config.scenes[2].matches[0].process.as_deref(), Some("b.exe"));
+        assert_eq!(shell.draft.config.scenes[0].matches[0].process.as_deref(), Some("a.exe"));
+        assert_eq!(shell.scene_selected, 2, "选中项应跟随乙");
+    });
+    assert_eq!(std::fs::read(&h.config_path).unwrap(), before_disk, "控件拖动后、保存前不应写盘");
+
+    h.click("save").expect("尝试保存重复 ID 配置");
+    assert_eq!(std::fs::read(&h.config_path).unwrap(), before_disk, "重复 ID 校验失败时仍不应写盘");
+}
+
 fn gesture_drag_fixture() -> String {
     "[[scenes]]\nid = \"work\"\nname = \"工作\"\nmatch = [{ process = \"work.exe\" }]\n\n[[gestures]]\nstroke = [\"E\"]\nname = \"全局0\"\naction = { type = \"window\", op = \"close\" }\n\n[[gestures]]\nstroke = [\"W\"]\nname = \"全局1\"\naction = { type = \"window\", op = \"minimize\" }\n\n[[gestures]]\nstroke = [\"S\"]\nscene = \"work\"\nname = \"场景0\"\naction = { type = \"window\", op = \"maximize\" }\n\n[[gestures]]\nstroke = [\"N\"]\nname = \"全局2\"\naction = { type = \"window\", op = \"top_most\" }\n\n[[gestures]]\nstroke = [\"E\"]\nscene = \"work\"\nname = \"场景1\"\naction = { type = \"window\", op = \"close\" }\n"
         .to_string()
@@ -1171,6 +1193,7 @@ async fn gesture_rows_drag_reorder_within_group_keep_selection_edits_and_persist
     let mut h = Harness::new_with_fixture(cx, 1200., 780., gesture_drag_fixture()).await;
     h.click("nav-gestures").expect("切到手势页");
     h.draw(2);
+    let before_save = std::fs::read(&h.config_path).expect("读取拖动前磁盘快照");
     assert!(h.bounds("gesture-row-0").is_some() && h.bounds("gesture-row-1").is_some() && h.bounds("gesture-row-3").is_some(), "全局组应默认展开并显示三条全局手势");
 
     // 选中全局1并留下未保存的名称改动
@@ -1233,8 +1256,7 @@ async fn gesture_rows_drag_reorder_within_group_keep_selection_edits_and_persist
         assert_eq!(shell.draft.config.gestures[0].scene, None, "全局手势仍保持全局归属");
         assert_eq!(shell.draft.selected(), Some(0), "拖动别的分组不应串改当前选中");
     });
-    let before_save = std::fs::read_to_string(&h.config_path).expect("读取保存前副本");
-    assert_eq!(std::fs::read_to_string(&h.config_path).expect("读取保存前副本"), before_save, "拖动不应自动保存");
+    assert_eq!(std::fs::read(&h.config_path).expect("读取保存前副本"), before_save, "多次控件拖动后、保存前不应写盘");
 
     h.click("save").expect("点击保存");
     h.draw(2);
@@ -1268,7 +1290,7 @@ async fn gesture_rows_drag_reorder_within_group_keep_selection_edits_and_persist
     });
     reopened.draw(2);
 
-    // 非「顺序」排序与筛选下不启用拖动，避免排序视图与配置顺序错位
+    // 非「顺序」排序下拖动不改顺序，并给出一次提示
     let pinned = reopened.cx.update(|_, cx| reopened.shell.read(cx).draft.config.gestures.clone());
     reopened.cx.update(|_, cx| {
         reopened.shell.update(cx, |this, cx| this.set_sort(SortMode::Name, cx));
@@ -1276,23 +1298,57 @@ async fn gesture_rows_drag_reorder_within_group_keep_selection_edits_and_persist
     reopened.draw(2);
     reopened.drag_gesture_row(0, 2).expect("按名称排序时尝试拖动");
     reopened.cx.update(|_, cx| {
-        assert_eq!(reopened.shell.read(cx).draft.config.gestures, pinned, "非顺序排序下拖动不应改写配置顺序");
+        let shell = reopened.shell.read(cx);
+        assert_eq!(shell.draft.config.gestures, pinned, "非顺序排序下拖动不应改写配置顺序");
+        assert!(shell.status.contains("顺序"), "非顺序排序拖动应有简短反馈：{}", shell.status);
+    });
+    reopened.cx.update(|_, cx| {
         reopened.shell.update(cx, |this, cx| this.set_sort(SortMode::Config, cx));
     });
     reopened.draw(2);
+
+    // 搜索过滤生效时不能拖动，给出反馈
     reopened.cx.update(|_, cx| {
         reopened.shell.update(cx, |this, cx| {
-            this.scene_filter = SceneFilter::Scene("work".to_string());
-            this.filter_revision = this.filter_revision.wrapping_add(1);
+            this.draft.set_query("全局".to_string());
             cx.notify();
         });
     });
     reopened.draw(2);
-    assert!(reopened.bounds("gesture-row-3").is_some(), "场景筛选应显示场景组手势");
-    reopened.drag_gesture_row(3, 4).expect("场景筛选下尝试拖动");
+    reopened.drag_gesture_row(0, 2).expect("搜索过滤下尝试拖动");
     reopened.cx.update(|_, cx| {
-        assert_eq!(reopened.shell.read(cx).draft.config.gestures, pinned, "搜索或场景筛选生效时拖动不应改写配置顺序");
+        let shell = reopened.shell.read(cx);
+        assert_eq!(shell.draft.config.gestures, pinned, "搜索过滤下拖动不应改写配置顺序");
+        assert!(shell.status.contains("搜索"), "搜索过滤下拖动应有简短反馈：{}", shell.status);
     });
+    reopened.cx.update(|_, cx| {
+        reopened.shell.update(cx, |this, cx| {
+            this.draft.set_query(String::new());
+            cx.notify();
+        });
+    });
+    reopened.draw(2);
+}
+
+#[gpui::test]
+async fn scene_context_jump_allows_immediate_group_drag_without_early_save(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., gesture_drag_fixture()).await;
+    let before_disk = std::fs::read(&h.config_path).expect("读取拖动前磁盘快照");
+    h.click("nav-scenes").expect("切到场景页");
+    h.right_click("scene-select-0").expect("右键工作场景");
+    h.click("context-goto-gestures").expect("点击在手势页查看此场景");
+    h.draw(2);
+    assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).scene_filter.clone()), SceneFilter::Scene("work".to_string()));
+    assert!(h.bounds("gesture-row-2").is_some() && h.bounds("gesture-row-4").is_some());
+
+    h.drag_gesture_row(2, 4).expect("单场景筛选下直接拖动场景手势");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.gestures.iter().map(|rule| rule.name.as_deref().unwrap_or_default()).collect::<Vec<_>>(), vec!["全局0", "全局1", "全局2", "场景1", "场景0"]);
+        assert_eq!(shell.scene_filter, SceneFilter::Scene("work".to_string()), "拖动不应清除场景筛选");
+        assert!(shell.status.contains("手势顺序已调整"), "{}", shell.status);
+    });
+    assert_eq!(std::fs::read(&h.config_path).unwrap(), before_disk, "控件拖动后、保存前不应写盘");
 }
 
 #[gpui::test]

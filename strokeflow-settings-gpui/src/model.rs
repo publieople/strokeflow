@@ -1554,19 +1554,21 @@ impl Draft {
         Some(to)
     }
 
-    /// 拖拽调序：把指定 id 的场景直接移到目标下标，其余场景保持相对顺序；返回新下标。
-    /// 场景与手势靠 id 绑定，排序不改变匹配关系与冲突校验；目标已是原位时返回 None。
-    pub fn reorder_scene(&mut self, scene_id: &str, target_index: usize) -> Option<usize> {
-        let from = self.config.scenes.iter().position(|scene| scene.id == scene_id)?;
+    /// 拖拽调序：按源行下标 + 该行内容快照定位，避免重复场景 id 时移动到另一行；
+    /// 只移动展示顺序，其余场景保持相对顺序，返回新下标。原位投放或快照不再匹配时返回 None。
+    pub fn reorder_scene(&mut self, scene_index: usize, expected: &Scene, target_index: usize) -> Option<usize> {
+        if self.config.scenes.get(scene_index) != Some(expected) {
+            return None;
+        }
         let len = self.config.scenes.len();
         if len == 0 {
             return None;
         }
         let target = target_index.min(len - 1);
-        if from == target {
+        if scene_index == target {
             return None;
         }
-        let scene = self.config.scenes.remove(from);
+        let scene = self.config.scenes.remove(scene_index);
         self.config.scenes.insert(target, scene);
         self.refresh();
         Some(target)
@@ -2401,13 +2403,14 @@ action = { type = "window", op = "close" }
         });
         draft.refresh();
         let target_scene = draft.config.scenes[2].clone();
-        assert_eq!(draft.reorder_scene(&ids[2], 0), Some(0));
+        assert_eq!(draft.reorder_scene(2, &target_scene, 0), Some(0));
         assert_eq!(draft.config.scenes[0], target_scene, "目标场景应整体移到首位");
         assert_eq!(draft.config.scenes[1].id, ids[0]);
         assert_eq!(draft.config.scenes[2].id, ids[1]);
         assert_eq!(draft.config.gestures.last().unwrap().scene.as_deref(), Some(ids[2].as_str()), "手势仍绑定原场景 id");
         assert!(draft.is_dirty());
-        assert_eq!(draft.reorder_scene(&ids[2], 0), None, "原位投放不应改变配置");
+        assert_eq!(draft.reorder_scene(0, &target_scene, 0), None, "原位投放不应改变配置");
+        assert_eq!(draft.reorder_scene(1, &target_scene, 2), None, "源行快照不匹配时不能移动别的行");
 
         let saved = Config::from_toml(&draft.config.to_toml()).unwrap();
         assert_eq!(saved.scenes.iter().map(|scene| scene.id.clone()).collect::<Vec<_>>(), vec![ids[2].clone(), ids[0].clone(), ids[1].clone()], "保存并重读后场景顺序保持不变");

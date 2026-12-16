@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gesture_core::action::WindowOp;
-use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, ScreenAction, TriggerKey};
+use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, Scene, ScreenAction, TriggerKey};
 use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gesture_core::action::Action;
 use gesture_core::direction::Direction;
@@ -1777,7 +1777,8 @@ struct ScenePickTarget {
 
 #[derive(Clone)]
 struct SceneDragPayload {
-    scene_id: String,
+    source_index: usize,
+    snapshot: Scene,
     name: String,
     ink: Hsla,
 }
@@ -1789,6 +1790,7 @@ struct GestureDragPayload {
     name: String,
     ink: Hsla,
     rule: GestureRule,
+    blocked: Option<&'static str>,
 }
 
 struct RowDragPreview {
@@ -3533,6 +3535,24 @@ impl AppShell {
         }
     }
 
+    /// 手势拖动当前是否受限：只在拖动被尝试时给一次简短反馈，不常驻说明。
+    /// 场景筛选（含右键跳转后的单场景筛选）不影响同组拖动；搜索与其它排序方式下不允许拖动。
+    fn gesture_drag_block_reason(&self) -> Option<&'static str> {
+        if self.record_locked() {
+            return Some("录制中不能拖动排序");
+        }
+        if self.sort_mode != SortMode::Config {
+            return Some("先切回「顺序」排序再拖动调序");
+        }
+        if !self.draft.query.trim().is_empty() {
+            return Some("清空搜索后再拖动调序");
+        }
+        if self.inline_rename.is_some() {
+            return Some("先完成改名再拖动调序");
+        }
+        None
+    }
+
     /// 手势列表拖动落位：只在同一分组内移动，顺序写进配置草稿；选中项、脏标记和最近修改等
     /// 按原始下标记录的状态跟着规则一起移动，不改场景归属、动作或匹配规则。
     fn drop_gesture_row(
@@ -3540,10 +3560,18 @@ impl AppShell {
         source_raw: usize,
         expected: &GestureRule,
         target_raw: usize,
+        blocked: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.record_locked() {
+        if let Some(reason) = blocked {
+            self.set_status(reason, StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.gesture_drag_block_reason() {
+            self.set_status(reason, StatusKind::Warn);
+            cx.notify();
             return;
         }
         let Some(source) = self.draft.config.gestures.get(source_raw) else { return; };
@@ -3556,9 +3584,6 @@ impl AppShell {
         if source.scene != target.scene {
             self.set_status("只能在同一分组内拖动排序", StatusKind::Warn);
             cx.notify();
-            return;
-        }
-        if !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All || self.sort_mode != SortMode::Config {
             return;
         }
         let Some(new_raw) = self.draft.reorder_gesture(source_raw, target_raw) else { return };
@@ -3575,14 +3600,29 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 场景列表拖动落位：只改场景展示顺序，选中项按场景 id 跟随，匹配与未保存草稿留在原场景里。
-    fn drop_scene_row(&mut self, scene_id: &str, target_index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let selected_scene_id = self.draft.config.scenes.get(self.scene_selected).map(|scene| scene.id.clone());
-        let Some(new_index) = self.draft.reorder_scene(scene_id, target_index) else { return };
-        if let Some(selected_id) = selected_scene_id {
-            if let Some(position) = self.draft.config.scenes.iter().position(|scene| scene.id == selected_id) {
-                self.scene_selected = position;
-            }
+    /// 场景列表拖动落位：按源行下标 + 内容快照定位，重复场景 id 不会误移另一行；
+    /// 只改展示顺序，选中项按位置映射跟随，匹配与未保存草稿留在原场景里。
+    fn drop_scene_row(
+        &mut self,
+        source_index: usize,
+        expected: &Scene,
+        target_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.record_locked() {
+            return;
+        }
+        if self.draft.config.scenes.get(source_index) != Some(expected) {
+            self.set_status("场景列表已变化，排序未应用", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let len = self.draft.config.scenes.len();
+        let selected_before = self.scene_selected;
+        let Some(new_index) = self.draft.reorder_scene(source_index, expected, target_index) else { return };
+        if selected_before < len {
+            self.scene_selected = model::reordered_index(selected_before, source_index, new_index);
         }
         self.flash_scene_row(new_index);
         self.note_draft_changed();
@@ -8652,11 +8692,7 @@ impl AppShell {
                             GestureRow::Rule(raw) => {
                                     let rule = this.draft.config.gestures.get(raw)?;
                                     let active = this.effective_selected() == Some(raw);
-                                    let can_drag = this.sort_mode == SortMode::Config
-                                        && this.draft.query.trim().is_empty()
-                                        && this.scene_filter == SceneFilter::All
-                                        && this.inline_rename.is_none()
-                                        && !this.record_locked();
+                                    let drag_block = this.gesture_drag_block_reason();
                                     let dirty = this.dirty_rules.contains(&raw);
                                     let problem = this.draft.problems.rule(raw).is_some() || this.draft.has_pending_action(raw);
                                     let editing = this.inline_rename == Some(raw);
@@ -8751,7 +8787,7 @@ impl AppShell {
                                                 });
                                             }
                                         });
-                                    if can_drag {
+                                    {
                                         let view_drop = view.clone();
                                         let drag_group = group.clone();
                                         let drag_highlight = theme.primary.opacity(0.14);
@@ -8762,6 +8798,7 @@ impl AppShell {
                                             name: display_name.clone(),
                                             ink: drag_ink,
                                             rule: rule.clone(),
+                                            blocked: drag_block,
                                         };
                                         row_el = row_el
                                             .on_drag(payload, |payload: &GestureDragPayload, _offset, _window, cx| {
@@ -8770,7 +8807,7 @@ impl AppShell {
                                                 cx.new(|_| RowDragPreview { name, ink })
                                             })
                                             .drag_over::<GestureDragPayload>(move |style, payload, _window, _cx| {
-                                                if payload.group != drag_group || payload.raw == raw {
+                                                if payload.blocked.is_some() || payload.group != drag_group || payload.raw == raw {
                                                     style
                                                 } else {
                                                     style.bg(drag_highlight)
@@ -8779,7 +8816,8 @@ impl AppShell {
                                             .on_drop::<GestureDragPayload>(move |payload, window, cx| {
                                                 let source_raw = payload.raw;
                                                 let expected = payload.rule.clone();
-                                                view_drop.update(cx, |this, cx| this.drop_gesture_row(source_raw, &expected, raw, window, cx));
+                                                let blocked = payload.blocked;
+                                                view_drop.update(cx, |this, cx| this.drop_gesture_row(source_raw, &expected, raw, blocked, window, cx));
                                             });
                                     }
                                     if active {
@@ -8839,13 +8877,8 @@ impl AppShell {
                                             .filter(|text| !text.is_empty())
                                             .collect::<Vec<_>>()
                                             .join(" + ");
-                                        let traj_color = if active {
-                                            theme.accent_foreground
-                                        } else if enabled {
-                                            theme.foreground.opacity(0.94)
-                                        } else {
-                                            theme.muted_foreground
-                                        };
+                                        // 列表与详情/录制统一：白边包住主题色彩线；停用才用弱化色。
+                                        let traj_color = if enabled { theme.primary } else { theme.muted_foreground };
                                         let mut top = div().flex().items_center().gap(px(6.)).child(trigger_pill);
                                         if !mods.is_empty() {
                                             top = top.child(
@@ -10309,7 +10342,7 @@ impl AppShell {
             let ink = scene_color(&scene.id, cx);
             let view_context = view.clone();
             let view_drop = view.clone();
-            let drag_over_id = scene.id.clone();
+            let drag_over_index = index;
             let drag_highlight = theme.primary.opacity(0.14);
             let row = div()
                 .id(format!("scene-select-{index}"))
@@ -10352,7 +10385,7 @@ impl AppShell {
                     cx.stop_propagation();
                 })
                 .on_drag(
-                    SceneDragPayload { scene_id: scene.id.clone(), name: name.clone(), ink },
+                    SceneDragPayload { source_index: index, snapshot: scene.clone(), name: name.clone(), ink },
                     |payload: &SceneDragPayload, _offset, _window, cx| {
                         let name = payload.name.clone();
                         let ink = payload.ink;
@@ -10360,15 +10393,16 @@ impl AppShell {
                     },
                 )
                 .drag_over::<SceneDragPayload>(move |style, payload, _window, _cx| {
-                    if payload.scene_id == drag_over_id {
+                    if payload.source_index == drag_over_index {
                         style
                     } else {
                         style.bg(drag_highlight)
                     }
                 })
                 .on_drop::<SceneDragPayload>(move |payload, window, cx| {
-                    let scene_id = payload.scene_id.clone();
-                    view_drop.update(cx, |this, cx| this.drop_scene_row(&scene_id, index, window, cx));
+                    let source_index = payload.source_index;
+                    let snapshot = payload.snapshot.clone();
+                    view_drop.update(cx, |this, cx| this.drop_scene_row(source_index, &snapshot, index, window, cx));
                 })
                 .on_click(move |_, window, cx| {
                     view_select.update(cx, |this, cx| this.select_scene(index, window, cx));
