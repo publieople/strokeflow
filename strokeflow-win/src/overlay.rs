@@ -78,6 +78,23 @@ fn dpi_scale_at(x: f64, y: f64) -> f64 {
     dpi_scale_system()
 }
 
+/// 轨迹路点最小间距（物理像素）：与 WGestures 一样按相对上一个已记录路点的位移过滤，
+/// 避免逐事件连接 1 像素抖动把轮廓画碎。
+const TRAIL_STEP_PX: i32 = 3;
+
+/// 新点离上一个已记录路点至少 `TRAIL_STEP_PX` 像素才加入轨迹，返回是否加入。
+fn append_trail_point(trail: &mut Vec<(i32, i32)>, point: (i32, i32)) -> bool {
+    if let Some(&last) = trail.last() {
+        let dx = (point.0 - last.0) as i64;
+        let dy = (point.1 - last.1) as i64;
+        if dx * dx + dy * dy < (TRAIL_STEP_PX as i64) * (TRAIL_STEP_PX as i64) {
+            return false;
+        }
+    }
+    trail.push(point);
+    true
+}
+
 /// 轨迹绘制尺寸（像素）：彩色笔 2 × 缩放，白边总宽 = 彩色笔 + 4 × 缩放（左右各多 2 × 缩放），
 /// 外扩量盖住白边半宽与抗锯齿。逻辑尺寸随 DPI 等比缩放，125%/150% 下比例不变。
 fn trail_metrics(scale: f64) -> (f32, f32, i32) {
@@ -143,9 +160,8 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
             Ok(DrawCmd::Point(point)) => {
                 let current = (point.x as i32, point.y as i32);
                 cursor = current;
-                // 同一位置重复上报的点不记：零长度线段只会多出一个圆点
-                if let Some(&previous) = trail.last().filter(|previous| **previous != current) {
-                    trail.push(current);
+                if append_trail_point(&mut trail, current) {
+                    let previous = trail[trail.len() - 2];
                     if let Some(color) = color {
                         let bounds = bounds_scaled(&trail, scale);
                         // 位图装不下新的包围盒就重建并整条重画，否则只重画新增的这一段
@@ -771,6 +787,19 @@ mod tests {
             let _ = DeleteObject(HGDIOBJ(hdc_bitmap.0));
             let _ = DeleteDC(dc);
         }
+    }
+
+    #[test]
+    fn trail_waypoints_require_three_pixels_from_last_kept_point() {
+        let mut trail = Vec::new();
+        assert!(append_trail_point(&mut trail, (10, 10)), "首个路点直接记录");
+        assert!(!append_trail_point(&mut trail, (10, 10)), "重复点不记录");
+        assert!(!append_trail_point(&mut trail, (11, 10)), "相距 1 像素不记录");
+        assert!(!append_trail_point(&mut trail, (12, 11)), "相对已记录路点不足 3 像素不记录");
+        assert!(append_trail_point(&mut trail, (10, 13)), "竖直相距 3 像素记录");
+        assert!(!append_trail_point(&mut trail, (11, 14)), "以最后记录路点为基准过滤");
+        assert!(append_trail_point(&mut trail, (13, 13)), "水平相距 3 像素记录");
+        assert_eq!(trail, vec![(10, 10), (10, 13), (13, 13)]);
     }
 
     #[test]
