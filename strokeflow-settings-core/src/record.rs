@@ -901,6 +901,15 @@ pub fn start_continuous(
     start_with(SessionPolicy::Continuous, config, display, execute_on_modifier, None, on_stroke)
 }
 
+/// 接收一条钩子事件并记录其处理时间；必须在 `recv` 返回后再读时钟，
+/// 否则阻塞等待的时间会被算进上一条事件与当前事件之间。
+fn receive_stamped(
+    recv: impl FnOnce() -> Result<Event, RecvTimeoutError>,
+    clock: impl FnOnce() -> Instant,
+) -> Result<(Event, Instant), RecvTimeoutError> {
+    recv().map(|event| (event, clock()))
+}
+
 /// 按策略开始录制：两种生命周期共用这一份实现。
 fn start_with(
     policy: SessionPolicy,
@@ -951,9 +960,8 @@ fn start_with(
                 if flag.load(Ordering::SeqCst) {
                     break;
                 }
-                let now = Instant::now();
-                match input.recv_timeout(POLL) {
-                    Ok(event) => {
+                match receive_stamped(|| input.recv_timeout(POLL), Instant::now) {
+                    Ok((event, now)) => {
                         let effective = match &event {
                             Event::Down { point, .. } => {
                                 config.effective_move(window_info::screen_width_at(point.x as i32, point.y as i32))
@@ -1710,6 +1718,80 @@ mod tests {
         let recorded = stroke.recorded.expect("右键+滚轮前应录到有效组合");
         assert!(recorded.stroke.is_empty());
         assert!(recorded.modifiers.contains(&Modifier::WheelForward));
+    }
+
+    #[test]
+    fn queued_event_timestamp_excludes_receive_wait_and_keeps_stay_boundary() {
+        let t0 = Instant::now();
+        let arrival = t0 + Duration::from_millis(505);
+        let clock = Cell::new(t0);
+        let (event, stamp) = receive_stamped(
+            || {
+                clock.set(arrival);
+                Ok(Event::Move(at(500.0, 700.0)))
+            },
+            || clock.get(),
+        )
+        .expect("接收应成功");
+        assert!(matches!(event, Event::Move(_)));
+        assert_eq!(stamp, arrival, "阻塞接收结束后才取事件时间，不能用等待前的旧时钟");
+
+        let config = RecognizerConfig {
+            min_segment_px: 24.0,
+            initial_move_px: 4.0,
+            initial_stay_timeout_ms: 0,
+            stay_timeout_ms: 500,
+            fuzz: 0,
+            ..Default::default()
+        };
+        let prepare = |config: &RecognizerConfig| {
+            let mut rec = Recorder::new(config.clone(), false);
+            let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+            assert!(matches!(feed(&mut rec, down, t0, 24.0), Fed::Started { .. }));
+            assert!(matches!(feed(&mut rec, Event::Move(at(520.0, 500.0)), t0, 24.0), Fed::Moved(_)));
+            rec
+        };
+
+        // 恰在阈值上不算超时：转向移动仍应正常画点和反馈。
+        let mut on_boundary = prepare(&config);
+        let at_boundary = t0 + Duration::from_millis(500);
+        assert!(matches!(
+            feed(&mut on_boundary, Event::Move(at(500.0, 700.0)), at_boundary, 24.0),
+            Fed::Moved(_)
+        ));
+        assert!(on_boundary.current_for_trail().is_some());
+        let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 700.0) };
+        let Fed::Finished(stroke) = feed(&mut on_boundary, up, at_boundary + Duration::from_millis(10), 24.0) else {
+            panic!("未超时的一笔松手应正常定稿");
+        };
+        assert!(stroke.recorded.is_some(), "未超时的一笔应正常交付录制结果");
+        assert!(stroke.discarded.is_none());
+
+        // 实际间隔 505ms 的事件使用接收后的时间戳，必须判超时，不能沿用等待前的 470ms。
+        let mut timed_out = prepare(&config);
+        let stale_before_wait = t0 + Duration::from_millis(470);
+        let actual_arrival = t0 + Duration::from_millis(505);
+        let probe_clock = Cell::new(stale_before_wait);
+        let (_, stamped) = receive_stamped(
+            || {
+                probe_clock.set(actual_arrival);
+                Ok(Event::Move(at(500.0, 700.0)))
+            },
+            || probe_clock.get(),
+        )
+        .expect("接收应成功");
+        assert_eq!(stamped, actual_arrival);
+        assert!(matches!(
+            feed(&mut timed_out, Event::Move(at(500.0, 700.0)), stamped, 24.0),
+            Fed::Nothing
+        ));
+        assert!(timed_out.current_for_trail().is_none(), "超时转向不应触发试画配色或继续显示");
+        let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 700.0) };
+        let Fed::Finished(stroke) = feed(&mut timed_out, up, actual_arrival + Duration::from_millis(10), 24.0) else {
+            panic!("超时的一笔松手应结束并说明原因");
+        };
+        assert!(stroke.recorded.is_none());
+        assert!(matches!(stroke.discarded, Some(Discarded::StayTimeout { .. })), "松手应保留停留超时反馈");
     }
 
     #[test]
