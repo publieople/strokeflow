@@ -1775,6 +1775,55 @@ struct ScenePickTarget {
     match_before: AppRule,
 }
 
+#[derive(Clone)]
+struct SceneDragPayload {
+    scene_id: String,
+    name: String,
+    ink: Hsla,
+}
+
+#[derive(Clone)]
+struct GestureDragPayload {
+    raw: usize,
+    group: String,
+    name: String,
+    ink: Hsla,
+    rule: GestureRule,
+}
+
+struct RowDragPreview {
+    name: String,
+    ink: Hsla,
+}
+
+impl Render for RowDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        div()
+            .w(px(220.))
+            .h(px(34.))
+            .px_3()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme.primary.opacity(0.55))
+            .bg(crate::theme::surface_alt(dark))
+            .opacity(0.94)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(self.ink))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(theme.foreground)
+                    .child(self.name.clone()),
+            )
+    }
+}
+
 pub struct AppShell {
     page: Page,
     previous_page: Page,
@@ -3482,6 +3531,64 @@ impl AppShell {
             self.set_status(format!("场景已移到第 {} 位", index + 1), StatusKind::Info);
             cx.notify();
         }
+    }
+
+    /// 手势列表拖动落位：只在同一分组内移动，顺序写进配置草稿；选中项、脏标记和最近修改等
+    /// 按原始下标记录的状态跟着规则一起移动，不改场景归属、动作或匹配规则。
+    fn drop_gesture_row(
+        &mut self,
+        source_raw: usize,
+        expected: &GestureRule,
+        target_raw: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.record_locked() {
+            return;
+        }
+        let Some(source) = self.draft.config.gestures.get(source_raw) else { return; };
+        if source != expected {
+            self.set_status("手势列表已变化，排序未应用", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let Some(target) = self.draft.config.gestures.get(target_raw) else { return; };
+        if source.scene != target.scene {
+            self.set_status("只能在同一分组内拖动排序", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        if !self.draft.query.trim().is_empty() || self.scene_filter != SceneFilter::All || self.sort_mode != SortMode::Config {
+            return;
+        }
+        let Some(new_raw) = self.draft.reorder_gesture(source_raw, target_raw) else { return };
+        let remap = |index: usize| model::reordered_index(index, source_raw, target_raw);
+        self.dirty_rules = self.dirty_rules.iter().map(|index| remap(*index)).collect();
+        self.recent = self.recent.iter().map(|index| remap(*index)).collect();
+        self.inline_rename = self.inline_rename.map(remap);
+        self.hovered_row = self.hovered_row.map(remap);
+        self.record_target = self.record_target.map(remap);
+        self.flash_rule_row(new_raw);
+        self.note_draft_changed();
+        self.sync_rule_editor_inputs(window, cx);
+        self.set_status("手势顺序已调整，保存后保留", StatusKind::Info);
+        cx.notify();
+    }
+
+    /// 场景列表拖动落位：只改场景展示顺序，选中项按场景 id 跟随，匹配与未保存草稿留在原场景里。
+    fn drop_scene_row(&mut self, scene_id: &str, target_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_scene_id = self.draft.config.scenes.get(self.scene_selected).map(|scene| scene.id.clone());
+        let Some(new_index) = self.draft.reorder_scene(scene_id, target_index) else { return };
+        if let Some(selected_id) = selected_scene_id {
+            if let Some(position) = self.draft.config.scenes.iter().position(|scene| scene.id == selected_id) {
+                self.scene_selected = position;
+            }
+        }
+        self.flash_scene_row(new_index);
+        self.note_draft_changed();
+        self.sync_scene_inputs(window, cx);
+        self.set_status("场景顺序已调整，保存后保留", StatusKind::Info);
+        cx.notify();
     }
 
     fn request_scene_delete(&mut self, cx: &mut Context<Self>) {
@@ -8545,6 +8652,11 @@ impl AppShell {
                             GestureRow::Rule(raw) => {
                                     let rule = this.draft.config.gestures.get(raw)?;
                                     let active = this.effective_selected() == Some(raw);
+                                    let can_drag = this.sort_mode == SortMode::Config
+                                        && this.draft.query.trim().is_empty()
+                                        && this.scene_filter == SceneFilter::All
+                                        && this.inline_rename.is_none()
+                                        && !this.record_locked();
                                     let dirty = this.dirty_rules.contains(&raw);
                                     let problem = this.draft.problems.rule(raw).is_some() || this.draft.has_pending_action(raw);
                                     let editing = this.inline_rename == Some(raw);
@@ -8639,6 +8751,37 @@ impl AppShell {
                                                 });
                                             }
                                         });
+                                    if can_drag {
+                                        let view_drop = view.clone();
+                                        let drag_group = group.clone();
+                                        let drag_highlight = theme.primary.opacity(0.14);
+                                        let drag_ink = if rule.scene.is_some() { scene_ink } else { theme.primary };
+                                        let payload = GestureDragPayload {
+                                            raw,
+                                            group: group.clone(),
+                                            name: display_name.clone(),
+                                            ink: drag_ink,
+                                            rule: rule.clone(),
+                                        };
+                                        row_el = row_el
+                                            .on_drag(payload, |payload: &GestureDragPayload, _offset, _window, cx| {
+                                                let name = payload.name.clone();
+                                                let ink = payload.ink;
+                                                cx.new(|_| RowDragPreview { name, ink })
+                                            })
+                                            .drag_over::<GestureDragPayload>(move |style, payload, _window, _cx| {
+                                                if payload.group != drag_group || payload.raw == raw {
+                                                    style
+                                                } else {
+                                                    style.bg(drag_highlight)
+                                                }
+                                            })
+                                            .on_drop::<GestureDragPayload>(move |payload, window, cx| {
+                                                let source_raw = payload.raw;
+                                                let expected = payload.rule.clone();
+                                                view_drop.update(cx, |this, cx| this.drop_gesture_row(source_raw, &expected, raw, window, cx));
+                                            });
+                                    }
                                     if active {
                                         let bg = div()
                                             .absolute()
@@ -10120,7 +10263,15 @@ impl AppShell {
         }
         left = left.child(div().px_3().pt_2().child(self.blacklist_scene_row(view, cx)));
         left = left.child(
-            div().px_4().pt_3().pb_1().text_size(px(11.)).text_color(theme.muted_foreground).child("自定义场景"),
+            div()
+                .px_4()
+                .pt_3()
+                .pb_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("自定义场景"))
+                .child(div().text_size(px(10.5)).text_color(theme.muted_foreground.opacity(0.75)).child("拖动排序")),
         );
         let selected = if scene_count == 0 { 0 } else { self.scene_selected.min(scene_count - 1) };
         let blacklist_selected = self.scene_blacklist_selected || scene_count == 0;
@@ -10157,6 +10308,9 @@ impl AppShell {
             let is_selected = !blacklist_selected && index == selected;
             let ink = scene_color(&scene.id, cx);
             let view_context = view.clone();
+            let view_drop = view.clone();
+            let drag_over_id = scene.id.clone();
+            let drag_highlight = theme.primary.opacity(0.14);
             let row = div()
                 .id(format!("scene-select-{index}"))
                 .role(Role::Button)
@@ -10181,7 +10335,7 @@ impl AppShell {
                         .text_size(px(12.5))
                         .when(is_selected, |text| text.font_semibold())
                         .text_color(if scene.enabled { theme.foreground } else { theme.muted_foreground })
-                        .child(if name.trim().is_empty() { scene.id.clone() } else { name }),
+                        .child(if name.trim().is_empty() { scene.id.clone() } else { name.clone() }),
                 )
                 .when(!scene.enabled, |this| {
                     this.child(div().flex_none().text_size(px(10.5)).text_color(theme.muted_foreground).child("停用"))
@@ -10196,6 +10350,25 @@ impl AppShell {
                     let y = event.position.y.as_f32();
                     view_context.update(cx, |this, cx| this.open_scene_context_menu(index, x, y, cx));
                     cx.stop_propagation();
+                })
+                .on_drag(
+                    SceneDragPayload { scene_id: scene.id.clone(), name: name.clone(), ink },
+                    |payload: &SceneDragPayload, _offset, _window, cx| {
+                        let name = payload.name.clone();
+                        let ink = payload.ink;
+                        cx.new(|_| RowDragPreview { name, ink })
+                    },
+                )
+                .drag_over::<SceneDragPayload>(move |style, payload, _window, _cx| {
+                    if payload.scene_id == drag_over_id {
+                        style
+                    } else {
+                        style.bg(drag_highlight)
+                    }
+                })
+                .on_drop::<SceneDragPayload>(move |payload, window, cx| {
+                    let scene_id = payload.scene_id.clone();
+                    view_drop.update(cx, |this, cx| this.drop_scene_row(&scene_id, index, window, cx));
                 })
                 .on_click(move |_, window, cx| {
                     view_select.update(cx, |this, cx| this.select_scene(index, window, cx));

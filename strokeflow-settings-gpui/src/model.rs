@@ -1233,6 +1233,20 @@ struct PendingAction {
     error: String,
 }
 
+/// 数组重排后的新下标：被移动元素落到目标位置，中间元素按方向让位。
+/// 用于同步选中项、脏规则与待处理动作等按原始下标记录的状态。
+pub fn reordered_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
 /// 一份正在编辑的配置：当前内容、上次保存的内容，以及由它们算出来的视图状态。
 #[derive(Debug, Clone)]
 pub struct Draft {
@@ -1512,6 +1526,48 @@ impl Draft {
         }
         let target = target as usize;
         self.config.scenes.swap(scene_index, target);
+        self.refresh();
+        Some(target)
+    }
+
+    /// 手势拖拽调序：只允许同一分组（同为全局或同一场景）内互调，其余规则相对顺序不变，
+    /// 不改场景归属、动作或匹配规则；返回新下标（原地下放或跨组返回 None）。
+    pub fn reorder_gesture(&mut self, from: usize, to: usize) -> Option<usize> {
+        let len = self.config.gestures.len();
+        if from >= len || to >= len || from == to {
+            return None;
+        }
+        if self.config.gestures[from].scene != self.config.gestures[to].scene {
+            return None;
+        }
+        let rule = self.config.gestures.remove(from);
+        self.config.gestures.insert(to, rule);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.index = reordered_index(editor.index, from, to);
+        }
+        self.pending_actions = self
+            .pending_actions
+            .iter()
+            .map(|(key, pending)| (reordered_index(*key, from, to), pending.clone()))
+            .collect();
+        self.refresh();
+        Some(to)
+    }
+
+    /// 拖拽调序：把指定 id 的场景直接移到目标下标，其余场景保持相对顺序；返回新下标。
+    /// 场景与手势靠 id 绑定，排序不改变匹配关系与冲突校验；目标已是原位时返回 None。
+    pub fn reorder_scene(&mut self, scene_id: &str, target_index: usize) -> Option<usize> {
+        let from = self.config.scenes.iter().position(|scene| scene.id == scene_id)?;
+        let len = self.config.scenes.len();
+        if len == 0 {
+            return None;
+        }
+        let target = target_index.min(len - 1);
+        if from == target {
+            return None;
+        }
+        let scene = self.config.scenes.remove(from);
+        self.config.scenes.insert(target, scene);
         self.refresh();
         Some(target)
     }
@@ -2323,6 +2379,127 @@ action = { type = "window", op = "close" }
         let (changed, message) = draft.apply_scene_pick(&scene_id, index, &changed_snapshot, &Pick::Process { name: "x.exe".into(), path: None });
         assert!(!changed && message.contains("未改动"), "{message}");
         assert_eq!(draft.config, before);
+    }
+
+    #[test]
+    fn reorder_scene_shifts_existing_order_moves_bindings_and_persists_through_toml() {
+        let mut draft = draft();
+        while draft.config.scenes.len() < 3 {
+            draft.add_scene();
+        }
+        let ids: Vec<String> = draft.config.scenes.iter().map(|scene| scene.id.clone()).collect();
+        draft.config.gestures.push(GestureRule {
+            stroke: vec![Direction::E],
+            modifiers: vec![],
+            trigger: TriggerKey::Right,
+            enabled: true,
+            execute_on_modifier: false,
+            action: Action::Window { op: WindowOp::Close },
+            name: Some("场景手势".into()),
+            app: None,
+            scene: Some(ids[2].clone()),
+        });
+        draft.refresh();
+        let target_scene = draft.config.scenes[2].clone();
+        assert_eq!(draft.reorder_scene(&ids[2], 0), Some(0));
+        assert_eq!(draft.config.scenes[0], target_scene, "目标场景应整体移到首位");
+        assert_eq!(draft.config.scenes[1].id, ids[0]);
+        assert_eq!(draft.config.scenes[2].id, ids[1]);
+        assert_eq!(draft.config.gestures.last().unwrap().scene.as_deref(), Some(ids[2].as_str()), "手势仍绑定原场景 id");
+        assert!(draft.is_dirty());
+        assert_eq!(draft.reorder_scene(&ids[2], 0), None, "原位投放不应改变配置");
+
+        let saved = Config::from_toml(&draft.config.to_toml()).unwrap();
+        assert_eq!(saved.scenes.iter().map(|scene| scene.id.clone()).collect::<Vec<_>>(), vec![ids[2].clone(), ids[0].clone(), ids[1].clone()], "保存并重读后场景顺序保持不变");
+        assert_eq!(saved.gestures.last().unwrap().scene.as_deref(), Some(ids[2].as_str()));
+
+        // 跨场景冲突规则不受排序影响：保持同样的保存拦截
+        let mut conflict = Config::from_toml(
+            r#"
+[[scenes]]
+id = "one"
+match = [{ process = "chrome.exe" }]
+
+[[scenes]]
+id = "two"
+match = [{ process = "chrome.exe" }]
+
+[[gestures]]
+scene = "one"
+stroke = ["E"]
+action = { type = "window", op = "close" }
+
+[[gestures]]
+scene = "two"
+stroke = ["E"]
+action = { type = "window", op = "minimize" }
+"#,
+        )
+        .unwrap();
+        let before = strokeflow_settings_core::validate(&conflict).unwrap_err().message;
+        conflict.scenes.reverse();
+        let after = strokeflow_settings_core::validate(&conflict).unwrap_err().message;
+        assert_eq!(before, after, "调序不应改变跨场景冲突的保存拦截提示");
+    }
+
+    #[test]
+    fn reorder_gesture_moves_within_group_keeps_fields_and_remaps_selection() {
+        let mut draft = Draft::new(
+            Config::from_toml(
+                r#"
+[[scenes]]
+id = "work"
+name = "工作"
+match = [{ process = "work.exe" }]
+
+[[gestures]]
+stroke = ["E"]
+name = "全局0"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["W"]
+name = "全局1"
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["S"]
+scene = "work"
+name = "场景0"
+action = { type = "window", op = "maximize" }
+
+[[gestures]]
+stroke = ["N"]
+name = "全局2"
+action = { type = "window", op = "top_most" }
+
+[[gestures]]
+stroke = ["E"]
+scene = "work"
+name = "场景1"
+action = { type = "window", op = "close" }
+"#,
+            )
+            .unwrap(),
+        );
+        draft.select(Some(0));
+        let before = draft.config.gestures[0].clone();
+        assert_eq!(draft.reorder_gesture(0, 3), Some(3));
+        assert_eq!(draft.config.gestures.iter().map(|r| r.name.as_deref().unwrap_or_default()).collect::<Vec<_>>(), vec!["全局1", "场景0", "全局2", "全局0", "场景1"]);
+        assert_eq!(draft.config.gestures[3], before, "调序不改变被移动手势的场景、动作与匹配字段");
+        assert_eq!(draft.selected(), Some(3), "选中项应跟随被移动的手势");
+        assert_eq!(draft.reorder_gesture(3, 0), Some(0));
+        assert_eq!(draft.selected(), Some(0));
+
+        // 跨分组拖动不生效，配置保持原样
+        let snapshot = draft.config.clone();
+        assert_eq!(draft.reorder_gesture(0, 2), None, "全局组不能与场景组互调");
+        assert_eq!(draft.config, snapshot);
+        let names = draft.config.gestures.iter().map(|r| r.name.clone().unwrap_or_default()).collect::<Vec<_>>();
+        let saved = Config::from_toml(&draft.config.to_toml()).unwrap();
+        assert_eq!(saved.gestures.iter().map(|r| r.name.clone().unwrap_or_default()).collect::<Vec<_>>(), names, "保存重读后手势顺序不变");
+        assert_eq!(saved.gestures[0].scene, None);
+        assert_eq!(saved.gestures[2].scene.as_deref(), Some("work"));
     }
 
     #[test]
