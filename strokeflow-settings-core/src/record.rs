@@ -441,14 +441,14 @@ impl Recorder {
     }
 
     /// 指针移动：起手前静止超过起手超时再离开起点，这一笔还原成普通拖拽；
-    /// 起手之后按停留超时判，静止太久这一笔作废。
-    pub fn moved_to(&mut self, point: Point, now: Instant) {
+    /// 起手之后按停留超时判，静止太久这一笔作废。返回这次移动是否仍属于要画出的有效轨迹。
+    pub fn moved_to(&mut self, point: Point, now: Instant) -> bool {
         let initial_stay = Duration::from_millis(self.config.initial_stay_timeout_ms);
         let stay = self.stay();
         let initial_move = self.config.initial_move_px;
-        let Some(active) = &mut self.active else { return };
+        let Some(active) = &mut self.active else { return false };
         if active.dragging || active.timed_out || active.frozen {
-            return;
+            return false;
         }
         if !active.started() {
             if !initial_stay.is_zero() {
@@ -459,14 +459,15 @@ impl Recorder {
                 }
             }
             if (point.x - active.start.x).hypot(point.y - active.start.y) <= initial_move {
-                return;
+                return !active.initial_timed_out;
             }
             if active.initial_timed_out {
                 active.dragging = true;
-                return;
+                return false;
             }
         }
         active.push(point, now, initial_move, stay);
+        !active.timed_out
     }
 
     /// 滚轮滚动：一次连续滚动只算一个修饰键事件，间隔内的后续滚动不上报（与引擎的钩子一致）。
@@ -551,8 +552,11 @@ fn feed(recorder: &mut Recorder, event: Event, now: Instant, effective_move: f64
             }
         }
         Event::Move(point) => {
-            recorder.moved_to(point, now);
-            Fed::Moved(point)
+            if recorder.moved_to(point, now) {
+                Fed::Moved(point)
+            } else {
+                Fed::Nothing
+            }
         }
         Event::Wheel(modifier) => {
             recorder.wheel(modifier, now);
@@ -648,12 +652,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         WM_XBUTTONDOWN | WM_XBUTTONUP => x_button(info),
         _ => None,
     };
+    let stroke = STROKE.with(|stroke| stroke.get());
+    let (swallow, next) = swallow(message, button, stroke);
+    STROKE.with(|stroke| stroke.set(next));
     let event = match message {
         WM_LBUTTONDOWN => Some(Event::Down { button: None, point, keyboard: held_modifiers() }),
         WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => Some(Event::Down { button, point, keyboard: held_modifiers() }),
         WM_LBUTTONUP => Some(Event::Up { button: None, point }),
         WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => Some(Event::Up { button, point }),
-        WM_MOUSEMOVE => Some(Event::Move(point)),
+        WM_MOUSEMOVE if stroke.is_some() => Some(Event::Move(point)),
         WM_MOUSEWHEEL => Some(Event::Wheel(if (info.mouseData >> 16) as i16 > 0 {
             Modifier::WheelForward
         } else {
@@ -670,8 +677,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         });
     }
-    let (swallow, next) = swallow(message, button, STROKE.with(|stroke| stroke.get()));
-    STROKE.with(|stroke| stroke.set(next));
     if swallow {
         LRESULT(1)
     } else {
@@ -1694,6 +1699,73 @@ mod tests {
         let recorded = stroke.recorded.expect("右键+滚轮前应录到有效组合");
         assert!(recorded.stroke.is_empty());
         assert!(recorded.modifiers.contains(&Modifier::WheelForward));
+    }
+
+    #[test]
+    fn idle_moves_never_emit_trail_points_before_between_or_after_strokes() {
+        let mut recorder = recorder();
+        let now = Instant::now();
+        assert!(matches!(feed(&mut recorder, Event::Move(at(510.0, 500.0)), now, 24.0), Fed::Nothing), "起手前空闲移动不能形成轨迹点");
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        assert!(matches!(feed(&mut recorder, down, now, 24.0), Fed::Started { .. }));
+        assert!(matches!(feed(&mut recorder, Event::Move(at(502.0, 501.0)), now, 24.0), Fed::Moved(_)), "起手阈值内的小幅移动仍按原行为跟随");
+        assert!(matches!(feed(&mut recorder, Event::Move(at(500.0, 560.0)), now, 24.0), Fed::Moved(point) if point == at(500.0, 560.0)), "正常移动仍应画出轨迹");
+        let up = Event::Up { button: Some(TriggerKey::Right), point: at(500.0, 560.0) };
+        assert!(matches!(feed(&mut recorder, up, now, 24.0), Fed::Finished(_)));
+        assert!(matches!(feed(&mut recorder, Event::Move(at(540.0, 560.0)), now, 24.0), Fed::Nothing), "收笔后空闲移动不能形成轨迹点");
+        // 连续会话之间再次空闲移动，然后正常开始第二笔
+        assert!(matches!(feed(&mut recorder, Event::Move(at(560.0, 580.0)), now, 24.0), Fed::Nothing));
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(600.0, 500.0), keyboard: vec![] };
+        assert!(matches!(feed(&mut recorder, down, now, 24.0), Fed::Started { .. }));
+        assert!(matches!(feed(&mut recorder, Event::Move(at(600.0, 560.0)), now, 24.0), Fed::Moved(_)));
+    }
+
+    #[test]
+    fn trail_points_stop_after_stay_timeout_or_freeze() {
+        let now = Instant::now();
+        let mut timed = Recorder::new(
+            RecognizerConfig { min_segment_px: 24.0, initial_move_px: 4.0, stay_timeout_ms: 500, ..Default::default() },
+            false,
+        );
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        feed(&mut timed, down, now, 24.0);
+        assert!(matches!(feed(&mut timed, Event::Move(at(500.0, 560.0)), now, 24.0), Fed::Moved(_)));
+        assert!(matches!(feed(&mut timed, Event::Move(at(500.0, 480.0)), later(now, 2_000), 24.0), Fed::Nothing), "停留超时后不应再发轨迹点");
+        let mut frozen = immediate_recorder();
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        feed(&mut frozen, down, now, 24.0);
+        assert!(matches!(feed(&mut frozen, Event::Move(at(500.0, 560.0)), now, 24.0), Fed::Moved(_)));
+        let left = Event::Down { button: None, point: at(500.0, 560.0), keyboard: vec![] };
+        assert!(matches!(feed(&mut frozen, left, later(now, 10), 24.0), Fed::Nothing));
+        assert!(matches!(feed(&mut frozen, Event::Move(at(500.0, 480.0)), later(now, 20), 24.0), Fed::Nothing), "冻结后不应再发轨迹点");
+    }
+
+    #[test]
+    fn hook_forwards_moves_only_while_a_stroke_is_active() {
+        use windows::Win32::Foundation::POINT;
+        let (tx, rx) = mpsc::channel();
+        EVENTS.with(|slot| *slot.borrow_mut() = Some(tx));
+        STROKE.with(|stroke| stroke.set(None));
+        let send = |message: u32, stroke: Option<TriggerKey>, point: (i32, i32)| {
+            STROKE.with(|current| current.set(stroke));
+            let info = MSLLHOOKSTRUCT { pt: POINT { x: point.0, y: point.1 }, ..Default::default() };
+            unsafe { mouse_proc(HC_ACTION as i32, WPARAM(message as usize), LPARAM((&info as *const MSLLHOOKSTRUCT) as isize)) };
+        };
+        send(WM_MOUSEMOVE, None, (10, 10));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "未按键的空闲移动不应进录制事件队列");
+        send(WM_RBUTTONDOWN, None, (10, 10));
+        assert!(matches!(rx.try_recv(), Ok(Event::Down { button: Some(TriggerKey::Right), .. })));
+        send(WM_MOUSEMOVE, Some(TriggerKey::Right), (10, 40));
+        assert!(matches!(rx.try_recv(), Ok(Event::Move(point)) if point == at(10.0, 40.0)));
+        send(WM_RBUTTONUP, Some(TriggerKey::Right), (10, 40));
+        assert!(matches!(rx.try_recv(), Ok(Event::Up { button: Some(TriggerKey::Right), .. })));
+        send(WM_MOUSEMOVE, None, (80, 40));
+        send(WM_MOUSEMOVE, None, (90, 40));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "收笔后与连续多笔之间的空闲移动都不应转发");
+        send(WM_RBUTTONDOWN, None, (90, 40));
+        assert!(matches!(rx.try_recv(), Ok(Event::Down { .. })), "下一笔起手仍应正常转发");
+        EVENTS.with(|slot| *slot.borrow_mut() = None);
+        STROKE.with(|stroke| stroke.set(None));
     }
 
     #[test]

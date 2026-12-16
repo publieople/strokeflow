@@ -82,25 +82,25 @@ fn dpi_scale_at(x: f64, y: f64) -> f64 {
 /// 避免逐事件连接 1 像素抖动把轮廓画碎。
 const TRAIL_STEP_PX: i32 = 3;
 
-/// 新点离上一个已记录路点至少 `TRAIL_STEP_PX` 像素才加入轨迹，返回是否加入。
-fn append_trail_point(trail: &mut Vec<(i32, i32)>, point: (i32, i32)) -> bool {
-    if let Some(&last) = trail.last() {
-        let dx = (point.0 - last.0) as i64;
-        let dy = (point.1 - last.1) as i64;
-        if dx * dx + dy * dy < (TRAIL_STEP_PX as i64) * (TRAIL_STEP_PX as i64) {
-            return false;
-        }
+/// 新点离上一个已记录路点至少 `TRAIL_STEP_PX` 像素才加入轨迹，返回上一个路点；
+/// 空轨迹没有 `Begin` 起点，迟到或空闲点一律拒绝，避免取上一路点时越界。
+fn append_trail_point(trail: &mut Vec<(i32, i32)>, point: (i32, i32)) -> Option<(i32, i32)> {
+    let last = *trail.last()?;
+    let dx = (point.0 - last.0) as i64;
+    let dy = (point.1 - last.1) as i64;
+    if dx * dx + dy * dy < (TRAIL_STEP_PX as i64) * (TRAIL_STEP_PX as i64) {
+        return None;
     }
     trail.push(point);
-    true
+    Some(last)
 }
 
-/// 轨迹绘制尺寸（像素）：彩色笔 2 × 缩放，白边总宽 = 彩色笔 + 4 × 缩放（左右各多 2 × 缩放），
-/// 外扩量盖住白边半宽与抗锯齿。逻辑尺寸随 DPI 等比缩放，125%/150% 下比例不变。
+/// 轨迹绘制尺寸（像素）：彩色笔 2 × DPI，白边总宽 = 彩色笔 + 4 物理像素（左右各多 2 像素），
+/// 与上游画笔构造一致；外扩量盖住白边半宽与抗锯齿。
 fn trail_metrics(scale: f64) -> (f32, f32, i32) {
     let scale = scale.max(0.1) as f32;
     let core = 2.0 * scale;
-    let border = core + BORDER_EXTRA * scale;
+    let border = core + BORDER_EXTRA;
     let padding = (border / 2.0).ceil() as i32 + 2;
     (core, border, padding)
 }
@@ -160,8 +160,7 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
             Ok(DrawCmd::Point(point)) => {
                 let current = (point.x as i32, point.y as i32);
                 cursor = current;
-                if append_trail_point(&mut trail, current) {
-                    let previous = trail[trail.len() - 2];
+                if let Some(previous) = append_trail_point(&mut trail, current) {
                     if let Some(color) = color {
                         let bounds = bounds_scaled(&trail, scale);
                         // 位图装不下新的包围盒就重建并整条重画，否则只重画新增的这一段
@@ -792,14 +791,18 @@ mod tests {
     #[test]
     fn trail_waypoints_require_three_pixels_from_last_kept_point() {
         let mut trail = Vec::new();
-        assert!(append_trail_point(&mut trail, (10, 10)), "首个路点直接记录");
-        assert!(!append_trail_point(&mut trail, (10, 10)), "重复点不记录");
-        assert!(!append_trail_point(&mut trail, (11, 10)), "相距 1 像素不记录");
-        assert!(!append_trail_point(&mut trail, (12, 11)), "相对已记录路点不足 3 像素不记录");
-        assert!(append_trail_point(&mut trail, (10, 13)), "竖直相距 3 像素记录");
-        assert!(!append_trail_point(&mut trail, (11, 14)), "以最后记录路点为基准过滤");
-        assert!(append_trail_point(&mut trail, (13, 13)), "水平相距 3 像素记录");
+        assert_eq!(append_trail_point(&mut trail, (10, 10)), None, "空轨迹不接受未 Begin 的点");
+        trail.push((10, 10));
+        assert_eq!(append_trail_point(&mut trail, (10, 10)), None, "重复点不记录");
+        assert_eq!(append_trail_point(&mut trail, (11, 10)), None, "相距 1 像素不记录");
+        assert_eq!(append_trail_point(&mut trail, (12, 11)), None, "相对已记录路点不足 3 像素不记录");
+        assert_eq!(append_trail_point(&mut trail, (10, 13)), Some((10, 10)), "竖直相距 3 像素记录并返回上一路点");
+        assert_eq!(append_trail_point(&mut trail, (11, 14)), None, "以最后记录路点为基准过滤");
+        assert_eq!(append_trail_point(&mut trail, (13, 13)), Some((10, 13)), "水平相距 3 像素记录");
         assert_eq!(trail, vec![(10, 10), (10, 13), (13, 13)]);
+        trail.clear();
+        assert_eq!(append_trail_point(&mut trail, (20, 20)), None, "End 清空后迟到的点不能重新起轨迹");
+        assert!(trail.is_empty());
     }
 
     #[test]
@@ -837,14 +840,13 @@ mod tests {
     }
 
     #[test]
-    fn trail_widths_scale_with_dpi_and_keep_the_border_ratio() {
-        // 100% / 125% / 150%：彩色 2×缩放、白边总宽 = 彩线 + 4×缩放（左右各 2×缩放），比例恒为 3
+    fn trail_widths_scale_with_dpi_and_border_stays_four_pixels_wider() {
+        // 100% / 125% / 150%：彩色笔 2×DPI，白边总宽固定比彩线宽 4 物理像素（与上游构造一致）。
         for scale in [1.0, 1.25, 1.5] {
             let (core, border, padding) = trail_metrics(scale);
             assert!((core - 2.0 * scale as f32).abs() < 1e-4, "scale {scale}: core {core}");
-            assert!((border - 6.0 * scale as f32).abs() < 1e-4, "scale {scale}: border {border}");
-            assert!((border - core - 4.0 * scale as f32).abs() < 1e-4, "scale {scale}: extra");
-            assert!((border / core - 3.0).abs() < 1e-4, "scale {scale}: ratio {}", border / core);
+            assert!((border - (core + 4.0)).abs() < 1e-4, "scale {scale}: border {border}");
+            assert!((border - core - 4.0).abs() < 1e-4, "scale {scale}: extra");
             assert!(padding as f32 >= border / 2.0 + 1.0, "scale {scale}: padding {padding}");
         }
     }
