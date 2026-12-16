@@ -10,3 +10,18 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     strokeflow_win::runtime::run()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn resident_executable_is_per_monitor_v2_dpi_aware_from_startup() {
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
+        };
+        let current = unsafe { GetThreadDpiAwarenessContext() };
+        assert!(
+            unsafe { AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.as_bool(),
+            "常驻可执行文件必须在启动时声明 PerMonitorV2 DPI 感知"
+        );
+    }
+}

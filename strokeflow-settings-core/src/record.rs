@@ -330,6 +330,9 @@ impl Active {
             return;
         }
         self.touch(now, stay);
+        if self.timed_out {
+            return;
+        }
         if !self.moved && (point.x - self.start.x).hypot(point.y - self.start.y) > initial_move {
             self.moved = true;
         }
@@ -400,6 +403,14 @@ impl Recorder {
     /// 当前正在画的一笔的快照（还没有按下起手键时是 None）。
     pub fn current(&self) -> Option<Recorded> {
         self.active.as_ref().map(Active::recorded)
+    }
+
+    /// 仍可安全用于试画配色/显示的当前快照：作废或还原为普通拖拽的一笔不算。
+    fn current_for_trail(&self) -> Option<Recorded> {
+        self.active
+            .as_ref()
+            .filter(|active| !active.dragging && !active.timed_out)
+            .map(Active::recorded)
     }
 
     /// 按下一个鼠标键：还没起手时右键、中键、侧键起手，左键不是起手键、忽略；
@@ -929,7 +940,7 @@ fn start_with(
             let mut finished: Option<Stroke> = None;
             let mut last_color: Option<Option<Rgba>> = None;
             let session_color = |recorder: &Recorder, trigger: TriggerKey| -> Option<Rgba> {
-                match (&trial, recorder.current()) {
+                match (&trial, recorder.current_for_trail()) {
                     (Some(context), Some(snapshot)) => {
                         SessionPolicy::Trial.trail_color(&trial_color_key, snapshot.trigger, context.recognized(&snapshot))
                     }
@@ -961,7 +972,7 @@ fn start_with(
                                 let _ = draw.send(DrawCmd::Point(point));
                                 if trial.is_some() {
                                     // 试画每移动一步按当前实际命中重算颜色（与普通识别一致）
-                                    if let Some(snapshot) = recorder.current() {
+                                    if let Some(snapshot) = recorder.current_for_trail() {
                                         let color = session_color(&recorder, snapshot.trigger);
                                         if last_color != Some(color) {
                                             let _ = draw.send(DrawCmd::Color(color));
@@ -982,7 +993,7 @@ fn start_with(
                             }
                             Fed::Nothing => {
                                 if trial.is_some() {
-                                    if let Some(snapshot) = recorder.current() {
+                                    if let Some(snapshot) = recorder.current_for_trail() {
                                         let color = session_color(&recorder, snapshot.trigger);
                                         if last_color != Some(color) {
                                             let _ = draw.send(DrawCmd::Color(color));
@@ -1702,6 +1713,56 @@ mod tests {
     }
 
     #[test]
+    fn stay_timeout_does_not_feed_invalid_move_or_change_trial_feedback() {
+        let rules = Config::from_toml(
+            r#"
+[recognizer]
+fuzz = 0
+[[gestures]]
+stroke = ["E"]
+name = "右"
+action = { type = "window", op = "close" }
+"#,
+        )
+        .unwrap();
+        let window = WindowInfo::default();
+        let mut display = DisplayConfig {
+            show_path_right: true,
+            show_path_unrecognized: false,
+            path_color_right: [47, 91, 255, 255],
+            path_color_unrecognized: [9, 8, 7, 255],
+            ..Default::default()
+        };
+        let config = RecognizerConfig {
+            min_segment_px: 24.0,
+            initial_move_px: 4.0,
+            initial_stay_timeout_ms: 0,
+            stay_timeout_ms: 500,
+            fuzz: 0,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut record = Recorder::new(config, false);
+        let down = Event::Down { button: Some(TriggerKey::Right), point: at(500.0, 500.0), keyboard: vec![] };
+        assert!(matches!(feed(&mut record, down, now, 24.0), Fed::Started { .. }));
+        for step in 1..=10 {
+            let point = at(500.0 + step as f64 * 20.0, 500.0);
+            assert!(matches!(feed(&mut record, Event::Move(point), later(now, step), 24.0), Fed::Moved(_)));
+        }
+        let before = record.current().expect("有效移动后应有快照");
+        assert_eq!(before.stroke, vec![E]);
+        assert!(record.current_for_trail().is_some());
+        assert_eq!(trial_trail_color(&rules, &window, &display, &before), Some([47, 91, 255, 255]), "超时前命中反馈合法");
+        assert!(matches!(feed(&mut record, Event::Move(at(500.0, 700.0)), later(now, 2_000), 24.0), Fed::Nothing));
+        let after = record.current().expect("超时后原快照仍可查询");
+        assert_eq!(after.stroke, vec![E], "跨越停留超时的移动不能再喂给识别器");
+        assert!(record.current_for_trail().is_none(), "超时后不再为试画配色/显示提供快照");
+        assert_eq!(trial_trail_color(&rules, &window, &display, &after), Some([47, 91, 255, 255]), "超时后的无效移动不能让试画颜色漂移或隐藏");
+        display.show_path_unrecognized = true;
+        assert_eq!(trial_trail_color(&rules, &window, &display, &after), Some([47, 91, 255, 255]));
+    }
+
+    #[test]
     fn idle_moves_never_emit_trail_points_before_between_or_after_strokes() {
         let mut recorder = recorder();
         let now = Instant::now();
@@ -1738,6 +1799,7 @@ mod tests {
         let left = Event::Down { button: None, point: at(500.0, 560.0), keyboard: vec![] };
         assert!(matches!(feed(&mut frozen, left, later(now, 10), 24.0), Fed::Nothing));
         assert!(matches!(feed(&mut frozen, Event::Move(at(500.0, 480.0)), later(now, 20), 24.0), Fed::Nothing), "冻结后不应再发轨迹点");
+        assert!(frozen.current_for_trail().is_some(), "冻结后仍保留已命中手势的合法反馈");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=icons/strokeflow.ico");
     println!("cargo:rerun-if-changed=icons/tray.ico");
+    println!("cargo:rerun-if-changed=strokeflow.manifest");
     embed_resource::compile("strokeflow.rc", embed_resource::NONE)
         .manifest_optional()
         .expect("嵌入图标资源失败");

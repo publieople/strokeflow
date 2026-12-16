@@ -10,7 +10,6 @@ use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
@@ -202,8 +201,8 @@ pub fn run() -> TrayExit {
         let _outcome_events = crate::elevate::create_outcome_events();
         listen_for_elevate();
 
-        // 托盘图标取自 exe 资源；进程没有 DPI 感知，SM_CXSMICON 永远是 96 DPI 下的值，得按系统 DPI 放大
-        let size = GetSystemMetrics(SM_CXSMICON) * GetDpiForSystem() as i32 / 96;
+        // 托盘图标取自 exe 资源；进程按 PerMonitorV2 感知，SM_CXSMICON 已随系统 DPI 缩放。
+        let size = GetSystemMetrics(SM_CXSMICON);
         // 资源里的托盘图标取不到时（图标没嵌进这个 exe）退回系统图标，不能因此不启动。
         let icon = LoadImageW(
             Some(instance),
