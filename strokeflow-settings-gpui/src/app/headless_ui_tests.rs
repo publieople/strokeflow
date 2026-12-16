@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme;
 
 use gpui::{
     Bounds, Modifiers, Point, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
@@ -168,6 +169,33 @@ impl Harness {
         self.cx.simulate_mouse_move(pos, None, Modifiers::none());
         self.cx.simulate_click(pos, Modifiers::none());
         self.draw(2);
+    }
+
+    fn hover_at(&mut self, pos: Point<Pixels>) {
+        self.cx.simulate_mouse_move(pos, None, Modifiers::none());
+        self.draw(2);
+    }
+
+    fn left_down_at(&mut self, pos: Point<Pixels>) {
+        self.cx.simulate_mouse_move(pos, None, Modifiers::none());
+        self.cx.simulate_event(MouseDownEvent {
+            position: pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        self.draw(1);
+    }
+
+    fn left_up_at(&mut self, pos: Point<Pixels>) {
+        self.cx.simulate_event(MouseUpEvent {
+            position: pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        self.draw(1);
     }
 
     fn click(&mut self, key: &str) -> Result<(), String> {
@@ -2114,4 +2142,232 @@ async fn onboarding_wizard_opens_separate_window_navigates_persists_and_keeps_se
     both.draw(2);
     assert!(both.onboarding_handle().is_some(), "关设置窗口不应关掉引导窗口");
     assert!(!settings::onboarding::is_done(&both.config_path), "关设置窗口不应替引导落盘");
+}
+
+fn scene_pick_fixture() -> String {
+    "[[scenes]]\nid = \"files\"\nname = \"文件管理器\"\nmatch = [{ process = \"explorer.exe\" }, {}]\n\n[[scenes]]\nid = \"other\"\nname = \"其他程序\"\nmatch = [{ process = \"other.exe\" }]\n\n[[gestures]]\nstroke = [\"W\"]\nname = \"测试手势\"\naction = { type = \"keys\", sequence = [\"alt\", \"left\"] }\n"
+        .to_string()
+}
+
+#[gpui::test]
+async fn scene_crosshair_pick_fills_selected_match_and_saves_without_touching_first_match(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., scene_pick_fixture()).await;
+    h.click("nav-scenes").expect("切到场景页");
+    h.draw(2);
+    h.click("scene-select-0").expect("选中文件管理器场景");
+    h.draw(2);
+    h.click("scene-match-1").expect("选中第二条待填写匹配");
+    h.draw(2);
+    assert_eq!(h.bounds("scene-pick-window").is_some(), true, "场景操作行应显示准星拾取按钮");
+    assert!(SCENE_PICK_TOOLTIP.contains("按住并拖动到目标窗口"), "缺少悬停提示文案");
+    assert!(SCENE_PICK_TOOLTIP.contains("松开后定位所属进程"), "缺少松开说明");
+
+    // 第二条空匹配：按住准星（用隔离注入模拟松开后取到 notepad.exe），回填进程名
+    set_scene_pick_test_result(Ok(settings::Pick::Process {
+        name: "notepad.exe".to_string(),
+        path: Some("C:\\Windows\\notepad.exe".to_string()),
+    }));
+    let before_disk = std::fs::read_to_string(&h.config_path).expect("读配置副本");
+    let pos = h.bounds("scene-pick-window").expect("缺少准星按钮").center();
+    h.left_down_at(pos);
+    h.left_up_at(pos);
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        let matches = &shell.draft.config.scenes[0].matches;
+        assert_eq!(matches[0].process.as_deref(), Some("explorer.exe"), "第一条匹配必须保持不变");
+        assert_eq!(matches[1].process.as_deref(), Some("notepad.exe"), "当前匹配应填入进程名");
+        assert_eq!(matches[1].title, None, "不应自动把窗口标题设成限制条件");
+        assert_eq!(matches[1].path, None, "默认按进程匹配，不自动写路径");
+        assert!(shell.is_dirty(), "回填后应标记未保存草稿");
+        assert_eq!(shell.scene_match_selected, 1, "选中匹配不应被改变");
+        assert!(shell.status.contains("notepad.exe") && shell.status.contains("第 2 条"), "缺少回填反馈：{}", shell.status);
+        assert_eq!(
+            shell.scene_input(ScopeField::Process).map(|input| input.read(cx).value().to_string()).as_deref(),
+            Some("notepad.exe"),
+            "进程名输入框应同步"
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&h.config_path).unwrap(), before_disk, "拾取不应自动保存");
+    h.click("save").expect("点击保存");
+    h.draw(2);
+    let saved = model::load_with_baseline(Some(&h.config_path)).expect("重读保存后的配置");
+    let scene = saved.config.scenes.iter().find(|scene| scene.id == "files").expect("缺少文件管理器场景");
+    assert_eq!(scene.matches.len(), 2, "保存后应保留两条匹配");
+    assert_eq!(scene.matches[0].process.as_deref(), Some("explorer.exe"), "保存后第一条不变");
+    assert_eq!(scene.matches[1].process.as_deref(), Some("notepad.exe"), "保存后第二条匹配生效");
+    assert_eq!(scene.matches[1].title, None, "保存后不包含自动标题限制");
+    assert!(!h.cx.update(|_, cx| h.shell.read(cx).is_dirty()), "保存后应清除未保存标记");
+
+    // 新建场景同样能按住准星；先确认未自动保存，保存后生效
+    h.click("scene-new").expect("新建场景");
+    h.draw(2);
+    let new_scene_index = h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.scene_blacklist_selected == false);
+        assert_eq!(shell.scene_match_selected, 0);
+        shell.scene_selected
+    });
+    assert!(h.bounds("scene-pick-window").is_some(), "新场景也应显示准星按钮");
+    set_scene_pick_test_result(Ok(settings::Pick::Process {
+        name: "calc.exe".to_string(),
+        path: Some("C:\\Windows\\System32\\calc.exe".to_string()),
+    }));
+    let before_new_disk = std::fs::read_to_string(&h.config_path).unwrap();
+    let pos = h.bounds("scene-pick-window").unwrap().center();
+    h.left_down_at(pos);
+    h.left_up_at(pos);
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        let scene = &shell.draft.config.scenes[new_scene_index];
+        assert_eq!(scene.matches[0].process.as_deref(), Some("calc.exe"), "新建场景匹配应填入进程名");
+        assert_eq!(scene.matches[0].title, None, "新场景也不自动写标题");
+        assert!(shell.is_dirty());
+    });
+    assert_eq!(std::fs::read_to_string(&h.config_path).unwrap(), before_new_disk, "新场景拾取不应自动保存");
+    h.click("save").expect("保存新场景");
+    h.draw(2);
+    let saved = model::load_with_baseline(Some(&h.config_path)).expect("重读保存后的配置");
+    assert!(
+        saved.config.scenes.iter().any(|scene| scene.matches.iter().any(|matcher| matcher.process.as_deref() == Some("calc.exe"))),
+        "保存后新场景的匹配应生效"
+    );
+    let files = saved.config.scenes.iter().find(|scene| scene.id == "files").unwrap();
+    assert_eq!(files.matches[0].process.as_deref(), Some("explorer.exe"));
+    assert_eq!(files.matches[1].process.as_deref(), Some("notepad.exe"));
+}
+
+#[gpui::test]
+async fn scene_crosshair_failures_and_cancel_keep_match_values_and_clear_active_state(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., scene_pick_fixture()).await;
+    h.click("nav-scenes").expect("切到场景页");
+    h.click("scene-select-0").expect("选中场景");
+    h.click("scene-match-1").expect("选中第二条匹配");
+    h.draw(2);
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.set_scene_match_field(0, 1, ScopeField::Process, "keep.exe".to_string());
+            this.draft.set_scene_match_field(0, 1, ScopeField::Title, "保留标题".to_string());
+            this.sync_scene_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    h.draw(2);
+    let before = h.cx.update(|_, cx| h.shell.read(cx).draft.config.clone());
+    let failures: Vec<(&str, Result<settings::Pick, String>)> = vec![
+        ("选到自身", Ok(settings::Pick::OwnWindow)),
+        ("没有目标窗口", Ok(settings::Pick::NoWindow)),
+        ("超时", Ok(settings::Pick::Timeout)),
+        ("取消", Ok(settings::Pick::Cancelled)),
+        ("读取失败", Err("读不到光标位置".to_string())),
+    ];
+    let pos = h.bounds("scene-pick-window").unwrap().center();
+    for (label, result) in failures {
+        set_scene_pick_test_result(result);
+        h.left_down_at(pos);
+        h.left_up_at(pos);
+        h.draw(2);
+        h.cx.update(|_, cx| {
+            let shell = h.shell.read(cx);
+            assert_eq!(shell.draft.config, before, "{label} 不应破坏原值");
+            assert!(!shell.scene_pick_active, "{label} 结束后应清除拾取状态");
+            assert!(
+                shell.status.contains("未改动") || shell.status.contains("已取消"),
+                "{label} 应有不破坏原值的反馈：{}",
+                shell.status
+            );
+            let matches = &shell.draft.config.scenes[0].matches;
+            assert_eq!(matches[0].process.as_deref(), Some("explorer.exe"));
+            assert_eq!(matches[1].process.as_deref(), Some("keep.exe"));
+            assert_eq!(matches[1].title.as_deref(), Some("保留标题"));
+        });
+    }
+}
+
+#[gpui::test]
+async fn interactive_controls_use_spring_transitions_for_hover_press_release_and_exit(cx: &mut TestAppContext) {
+    let mut h = Harness::new_with_fixture(cx, 1200., 780., scene_pick_fixture()).await;
+    h.cx.update(|_, cx| cx.set_reduce_motion(false));
+    h.click("nav-scenes").expect("切到场景页");
+    h.draw(2);
+
+    fn drive(h: &mut Harness, needle: &str, target: f32) -> Vec<f32> {
+        let mut samples = Vec::new();
+        for _ in 0..60 {
+            h.cx.executor().advance_clock(Duration::from_millis(8));
+            h.draw(1);
+            samples = motion_trace_samples(needle);
+            if let Some(last) = samples.last() {
+                if (last - target).abs() < 0.02 {
+                    break;
+                }
+            }
+        }
+        samples
+    }
+    let assert_transition = |samples: &[f32], target: f32, label: &str| {
+        let high = samples.iter().copied().fold(0.0f32, f32::max);
+        let has_mid = samples.iter().any(|value| *value > 0.03 && *value < high - 0.03);
+        assert!(samples.len() >= 3, "{label} 缺少逐帧采样：{samples:?}");
+        assert!(has_mid, "{label} 缺少中间态，只有静态变色：{samples:?}");
+        let last = *samples.last().unwrap();
+        assert!((last - target).abs() < 0.06, "{label} 终态不对：{samples:?}");
+    };
+
+    // 1) 侧栏导航（MotionSurface）：进入 → 中间态 → 悬停目标 → 移出回零
+    motion_trace_clear();
+    let nav_pos = h.bounds("motion-nav-gestures").or_else(|| h.bounds("nav-gestures")).expect("缺少侧栏导航").center();
+    h.hover_at(nav_pos);
+    let samples = drive(&mut h, "motion-nav-gestures", theme::MOTION_HOVER_TARGET);
+    assert_transition(&samples, theme::MOTION_HOVER_TARGET, "侧栏导航悬停");
+    motion_trace_clear();
+    h.hover_at(point(px(5.), px(5.)));
+    let samples = drive(&mut h, "motion-nav-gestures", 0.0);
+    assert_transition(&samples, 0.0, "侧栏导航移出");
+
+    // 2) 场景列表行（MotionSurface）：悬停淡入并移出
+    motion_trace_clear();
+    let row_pos = h.bounds("scene-select-1").expect("缺少第二个场景行").center();
+    h.hover_at(row_pos);
+    let samples = drive(&mut h, "motion-scene-row-1", theme::MOTION_HOVER_TARGET);
+    assert_transition(&samples, theme::MOTION_HOVER_TARGET, "场景列表行悬停");
+    motion_trace_clear();
+    h.hover_at(point(px(5.), px(5.)));
+    let samples = drive(&mut h, "motion-scene-row-1", 0.0);
+    assert_transition(&samples, 0.0, "场景列表行移出");
+
+    // 3) 标题栏窗口控件（MotionSurface）：悬停淡入并移出
+    motion_trace_clear();
+    let title_pos = h.bounds("titlebar-close").expect("缺少关闭按钮").center();
+    h.hover_at(title_pos);
+    let samples = drive(&mut h, "titlebar-motion-titlebar-close", theme::MOTION_HOVER_TARGET);
+    assert_transition(&samples, theme::MOTION_HOVER_TARGET, "标题栏关闭按钮悬停");
+    motion_trace_clear();
+    h.hover_at(point(px(400.), px(400.)));
+    let samples = drive(&mut h, "titlebar-motion-titlebar-close", 0.0);
+    assert_transition(&samples, 0.0, "标题栏关闭按钮移出");
+
+    // 3) 场景准星（Button 外壳）：悬停 → 按住 → 松开 → 移出；按住时走取消回填，不改配置
+    h.click("scene-match-1").expect("选中第二条匹配");
+    h.draw(2);
+    let pick_pos = h.bounds("scene-pick-window").expect("缺少准星按钮").center();
+    motion_trace_clear();
+    h.hover_at(pick_pos);
+    let samples = drive(&mut h, "scene-pick-window", theme::MOTION_HOVER_TARGET);
+    assert_transition(&samples, theme::MOTION_HOVER_TARGET, "准星悬停");
+    set_scene_pick_test_result(Ok(settings::Pick::Cancelled));
+    motion_trace_clear();
+    h.left_down_at(pick_pos);
+    let samples = drive(&mut h, "scene-pick-window", 1.0);
+    assert_transition(&samples, 1.0, "准星按压");
+    h.cx.update(|_, cx| assert!(h.shell.read(cx).status.contains("已取消"), "按住准星松手应走取消反馈"));
+    motion_trace_clear();
+    h.left_up_at(pick_pos);
+    let samples = drive(&mut h, "scene-pick-window", theme::MOTION_HOVER_TARGET);
+    assert_transition(&samples, theme::MOTION_HOVER_TARGET, "准星释放回悬停");
+    motion_trace_clear();
+    h.hover_at(point(px(400.), px(400.)));
+    let samples = drive(&mut h, "scene-pick-window", 0.0);
+    assert_transition(&samples, 0.0, "准星移出");
 }

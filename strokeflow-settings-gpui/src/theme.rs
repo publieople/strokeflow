@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui::{App, Hsla, Window, rgb};
+use gpui::{App, Hsla, SpringConfig, Window, rgb};
 use gpui_base::Spring;
 use gpui_component::{Theme, ThemeMode};
 
@@ -268,7 +268,16 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) {
             theme.motion.spring_move = Spring::new(Duration::ZERO);
         }
     });
+    // 系统关闭动画或隔离测试模拟减少动态时，弹簧直接落到终态，不排帧。
+    cx.set_reduce_motion(!motion_enabled());
 }
+
+/// 交互控件统一动效规范（参考 Argus 工具栏按钮的悬停提示与按压反馈，独立实现）：
+/// 悬停/按压共用一个临界阻尼弹簧，坐标 0=静止、0.55=悬停、1.0=按住；
+/// 颜色/描边按 0..0.55 映射悬停进度，0.55..1.0 映射按压进度，移出或松开沿同一弹簧回落。
+/// 不触发循环动画，静止时不排帧；减少动态效果时由 App::reduce_motion 直接跳到目标值。
+pub const MOTION_CONTROL_SPRING: SpringConfig = SpringConfig::new(520.0, 45.6, 1.0);
+pub const MOTION_HOVER_TARGET: f32 = 0.55;
 
 #[cfg(test)]
 mod tests {

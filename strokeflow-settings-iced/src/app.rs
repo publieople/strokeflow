@@ -863,6 +863,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
                 Ok(Pick::NoWindow) => set_status(state, "松手处没有窗口", StatusKind::Warn),
                 Ok(Pick::Timeout) => set_status(state, "按住太久，已取消拾取", StatusKind::Info),
+                Ok(Pick::Cancelled) => set_status(state, "已取消拾取", StatusKind::Info),
                 Err(error) => set_status(state, format!("拾取失败：{error}"), StatusKind::Error),
             }
             Task::none()

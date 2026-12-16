@@ -40,7 +40,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT, VIRTUAL_KEY};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_SHIFT, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
 
 /// 开发模式下常驻进程的可执行文件名；设置界面只重启与自己同目录的那一个。
@@ -641,6 +643,7 @@ pub enum Pick {
     OwnWindow,
     NoWindow,
     Timeout,
+    Cancelled,
 }
 
 /// 拾取阶段：先等一次新的左键按下（点按钮那一下已经松开），再等这次按下松开后取样。
@@ -677,6 +680,41 @@ pub fn pick_window() -> Result<Pick, String> {
             None => break,
         }
     }
+    sample_under_cursor()
+}
+
+/// 拖动拾取的一步判定：返回 None 继续等，Some(false) 取消，Some(true) 松开取样。
+/// 取消优先于松开，避免同一帧里错误把取消当成完成。
+fn drag_pick_step(left_down: bool, cancel_down: bool) -> Option<bool> {
+    if cancel_down {
+        Some(false)
+    } else if !left_down {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// 按住准星拖动拾取：从按下准星那一刻开始等这次左键松开（可跨出设置窗口），
+/// 松开时读取光标下目标窗口的进程。Esc 或右键取消。不调用 SetCapture/SetCursor/ClipCursor，
+/// 不注入输入，因此指针不会被锁住，结束后也不会留下捕获或改过的系统光标。
+pub fn pick_window_drag() -> Result<Pick, String> {
+    let deadline = Instant::now() + PICK_TIMEOUT;
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(Pick::Timeout);
+        }
+        let cancel_down = is_down(VK_ESCAPE) || is_down(VK_RBUTTON);
+        match drag_pick_step(is_down(VK_LBUTTON), cancel_down) {
+            None => std::thread::sleep(Duration::from_millis(16)),
+            Some(false) => return Ok(Pick::Cancelled),
+            Some(true) => break,
+        }
+    }
+    sample_under_cursor()
+}
+
+fn sample_under_cursor() -> Result<Pick, String> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.map_err(|error| format!("读不到光标位置（{error}）"))?;
     Ok(unsafe { process_under(WindowFromPoint(point)) })
@@ -684,7 +722,7 @@ pub fn pick_window() -> Result<Pick, String> {
 
 #[cfg(test)]
 mod pick_phase_tests {
-    use super::{next_pick_phase, PickPhase};
+    use super::{drag_pick_step, next_pick_phase, PickPhase};
 
     #[test]
     fn picking_waits_for_a_fresh_press_and_release_after_the_button_click() {
@@ -696,6 +734,15 @@ mod pick_phase_tests {
         assert_eq!(next_pick_phase(PickPhase::WaitRelease, true), Some(PickPhase::WaitRelease));
         // 松开：这次按下并松开完成，可以取样
         assert_eq!(next_pick_phase(PickPhase::WaitRelease, false), None);
+    }
+
+    #[test]
+    fn drag_pick_waits_while_held_and_handles_release_or_cancel() {
+        assert_eq!(drag_pick_step(true, false), None);
+        assert_eq!(drag_pick_step(true, true), Some(false));
+        // 松开并同时取消：取消优先，不能把取消误当取样完成
+        assert_eq!(drag_pick_step(false, true), Some(false));
+        assert_eq!(drag_pick_step(false, false), Some(true));
     }
 }
 

@@ -1201,6 +1201,7 @@ impl Draft {
                 Pick::OwnWindow => "松手在设置窗口自己上，没取到别的应用".to_string(),
                 Pick::NoWindow => "松手处没有窗口".to_string(),
                 Pick::Timeout => "按住太久，已取消拾取".to_string(),
+                Pick::Cancelled => "已取消拾取".to_string(),
                 Pick::Process { .. } => String::new(),
             };
         };

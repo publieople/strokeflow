@@ -14,18 +14,18 @@ use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gesture_core::action::Action;
 use gesture_core::direction::Direction;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Focusable as _, Hsla, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Render, Role, ScrollDelta, ScrollEvent,
-    ScrollHandle, ScrollSource, ScrollStrategy, SharedString, Size, Styled as _, Subscription, TitlebarOptions,
-    TouchPhase, Transformation, UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions,
-    anchored, canvas, deferred, div, ease_out_quint, point, prelude::*, px, radians, rgb, rgba, size, svg,
-    uniform_list,
+    Anchor, Animation, AnimationExt as _, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div,
+    ElementId, Entity, FocusHandle, Focusable as _, Hsla, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Render, RenderOnce, Role,
+    ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, ScrollStrategy, SharedString, Size, SpringAnimation,
+    Styled as _, Subscription, TitlebarOptions, TouchPhase, Transformation, UniformListScrollHandle, Window,
+    WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred, div, ease_out_quint, point,
+    prelude::*, px, radians, rgb, rgba, size, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Root, Sizable, StyledExt as _,
     scroll::ScrollableElement as _,
-    button::{Button, ButtonCustomVariant, ButtonVariants},
+    button::{Button as RawButton, ButtonCustomVariant, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     switch::Switch,
 };
@@ -90,6 +90,10 @@ stroke_icon!(ICON_WHEEL_UP, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 16
 stroke_icon!(ICON_WHEEL_DOWN, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9M8.6 13.1 12 16.5l3.4-3.4"/>"##);
 stroke_icon!(ICON_EVENT, r##"<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.6" fill="#000" stroke="none"/>"##);
 stroke_icon!(ICON_WARNING, r##"<path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 9v5M12 16.5h.01"/>"##);
+stroke_icon!(ICON_CROSSHAIR, r##"<circle cx="12" cy="12" r="6.4"/><path d="M12 2.8v4.2M12 17v4.2M2.8 12H7M17 12h4.2"/><circle cx="12" cy="12" r="1.6" fill="#000" stroke="none"/>"##);
+
+/// 场景匹配准星按钮的悬停提示：标题 + 一句话说明（对应 Argus 工具栏图标的悬停说明风格）。
+pub const SCENE_PICK_TOOLTIP: &str = "拾取窗口定位进程\n按住并拖动到目标窗口，松开后定位所属进程";
 
 
 fn page_icon(page: Page) -> &'static [u8] {
@@ -199,42 +203,57 @@ fn window_title_bar(
         let fg = colors.foreground;
         let hover_fg = colors.hover_foreground;
         let hover_bg = colors.hover_background;
-        let active_bg = colors.active_background;
-        let group: SharedString = format!("{id}-group").into();
-        let icon_group = group.clone();
-        let btn = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .relative()
-            .group(group)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(px(TITLEBAR_CONTROL_WIDTH))
-            .h_full()
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
-            .active(move |style| style.bg(active_bg).text_color(hover_fg))
-            .child(
-                svg()
-                    .data(icon_bytes)
-                    .size(px(14.))
-                    .text_color(fg)
-                    .group_hover(icon_group, move |style| style.text_color(hover_fg)),
-            )
-            .child(probe_overlay_for(&probe_map, id))
-            .window_control_area(area);
-        #[cfg(not(target_os = "windows"))]
-        let btn = btn.on_click(move |_, window, _| match area {
-            WindowControlArea::Min => window.minimize_window(),
-            WindowControlArea::Max => window.zoom_window(),
-            WindowControlArea::Close => window.remove_window(),
-            WindowControlArea::Drag => {}
-        });
-        controls = controls.child(btn);
+        let probe_map_btn = probe_map.clone();
+        let press_tint = if is_close { hover_fg } else { theme.foreground };
+        let ring_color = if is_close { None } else { Some(theme.primary) };
+        let motion = MotionSurface::new(format!("titlebar-motion-{id}"), move |progress| {
+            let btn = div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(TITLEBAR_CONTROL_WIDTH))
+                .h(px(TITLEBAR_HEIGHT))
+                .text_color(fg)
+                .cursor_pointer()
+                .child(
+                    div()
+                        .relative()
+                        .size(px(14.))
+                        .child(svg().data(icon_bytes).size(px(14.)).text_color(fg))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(progress)
+                                .child(svg().data(icon_bytes).size(px(14.)).text_color(hover_fg)),
+                        ),
+                )
+                .child(probe_overlay_for(&probe_map_btn, id))
+                .window_control_area(area);
+            #[cfg(not(target_os = "windows"))]
+            let btn = btn.on_click(move |_, window, _| match area {
+                WindowControlArea::Min => window.minimize_window(),
+                WindowControlArea::Max => window.zoom_window(),
+                WindowControlArea::Close => window.remove_window(),
+                WindowControlArea::Drag => {}
+            });
+            btn.into_any_element()
+        })
+        .radius(px(0.))
+        .hover_bg(Some(hover_bg))
+        .press_tint(Some(press_tint))
+        .ring(ring_color);
+        controls = controls.child(motion);
     }
 
     div()
@@ -571,6 +590,348 @@ fn anim_normal(cx: &App) -> Animation {
     Animation::new(cx.theme().motion.duration_normal).with_easing(ease_out_quint())
 }
 
+#[derive(Default)]
+struct MotionState {
+    hovered: bool,
+    pressed: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOTION_TRACE: RefCell<HashMap<String, Vec<f32>>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+fn motion_trace_clear() {
+    MOTION_TRACE.with(|trace| trace.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn motion_trace_samples(needle: &str) -> Vec<f32> {
+    MOTION_TRACE.with(|trace| {
+        let trace = trace.borrow();
+        let mut keys: Vec<&String> = trace.keys().filter(|key| key.contains(needle)).collect();
+        keys.sort();
+        keys.into_iter().flat_map(|key| trace[key].iter().copied()).collect()
+    })
+}
+
+/// 统一交互动效外壳：
+/// - 悬停/按压共用一个临界阻尼弹簧（0..0.55 悬停进度，0.55..1.0 按压进度）；
+/// - 悬停底色、外圈高亮、按压轻微下移/压暗都由弹簧值驱动，进入与移出沿同一弹簧回落；
+/// - 仅状态切换时排帧，静止时不持续重绘；减少动态时由 App::reduce_motion 直接落到终态。
+#[derive(IntoElement)]
+struct MotionSurface {
+    id: ElementId,
+    radius: Pixels,
+    hover_bg: Option<Hsla>,
+    ring: Option<Hsla>,
+    press_tint: Option<Hsla>,
+    disabled: bool,
+    fill: bool,
+    build: Box<dyn FnOnce(f32) -> gpui::AnyElement>,
+}
+
+impl MotionSurface {
+    fn new(id: impl Into<ElementId>, build: impl FnOnce(f32) -> gpui::AnyElement + 'static) -> Self {
+        Self {
+            id: id.into(),
+            radius: px(7.),
+            hover_bg: None,
+            ring: None,
+            press_tint: None,
+            disabled: false,
+            fill: false,
+            build: Box::new(build),
+        }
+    }
+
+    fn radius(mut self, radius: Pixels) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    fn hover_bg(mut self, color: Option<Hsla>) -> Self {
+        self.hover_bg = color;
+        self
+    }
+
+    fn ring(mut self, color: Option<Hsla>) -> Self {
+        self.ring = color;
+        self
+    }
+
+    fn press_tint(mut self, color: Option<Hsla>) -> Self {
+        self.press_tint = color;
+        self
+    }
+
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+}
+
+impl RenderOnce for MotionSurface {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let MotionSurface { id, radius, hover_bg, ring, press_tint, disabled, fill, build } = self;
+        let state = window.use_keyed_state((id.clone(), "motion-state"), cx, |_, _| MotionState::default());
+        let (hovered, pressed) = {
+            let state = state.read(cx);
+            (state.hovered, state.pressed)
+        };
+        let target = if disabled {
+            0.0
+        } else if pressed && hovered {
+            1.0
+        } else if hovered {
+            crate::theme::MOTION_HOVER_TARGET
+        } else {
+            0.0
+        };
+        let view = window.current_view();
+        let hover_state = state.clone();
+        let down_state = state.clone();
+        let up_state = state.clone();
+        let out_state = state.clone();
+        let spring = SpringAnimation::new(crate::theme::MOTION_CONTROL_SPRING).to(target);
+        #[cfg(test)]
+        let trace_key = format!("{id:?}");
+
+        div()
+            .id((id.clone(), "motion-hit"))
+            .relative()
+            .when(fill, |this| this.size_full())
+            .on_hover(move |inside, _window, cx| {
+                if disabled {
+                    return;
+                }
+                let inside = *inside;
+                let changed = hover_state.update(cx, |state, _| {
+                    if state.hovered != inside {
+                        state.hovered = inside;
+                        if !inside {
+                            state.pressed = false;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view);
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                if disabled {
+                    return;
+                }
+                let changed = down_state.update(cx, |state, _| {
+                    if !state.pressed {
+                        state.pressed = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view);
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                let changed = up_state.update(cx, |state, _| {
+                    if state.pressed {
+                        state.pressed = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view);
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_event, _window, cx| {
+                let changed = out_state.update(cx, |state, _| {
+                    if state.pressed {
+                        state.pressed = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view);
+                }
+            })
+            .with_spring((id.clone(), "motion-spring"), spring, move |el, value: f32| {
+                let hover = (value / crate::theme::MOTION_HOVER_TARGET).clamp(0.0, 1.0);
+                let press = ((value - crate::theme::MOTION_HOVER_TARGET) / (1.0 - crate::theme::MOTION_HOVER_TARGET)).clamp(0.0, 1.0);
+                #[cfg(test)]
+                MOTION_TRACE.with(|trace| trace.borrow_mut().entry(trace_key.clone()).or_default().push(value));
+                let mut surface = el;
+                if let Some(background) = hover_bg {
+                    surface = surface.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(radius)
+                            .bg(background)
+                            .opacity(hover * 0.95),
+                    );
+                }
+                if let Some(accent) = ring {
+                    surface = surface.child(
+                        div()
+                            .absolute()
+                            .inset(px(-1.5))
+                            .rounded(radius + px(1.5))
+                            .border_1()
+                            .border_color(accent)
+                            .opacity(hover * 0.55),
+                    );
+                }
+                surface = surface
+                    .child(div().relative().top(px(press * 0.8)).when(fill, |this| this.size_full()).child((build)(hover)));
+                if let Some(tint) = press_tint {
+                    surface = surface.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(radius)
+                            .bg(tint)
+                            .opacity(press * 0.12),
+                    );
+                }
+                surface
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ButtonAccent {
+    Primary,
+    Danger,
+}
+
+/// 项目按钮统一外壳：保留 gpui-component 的尺寸/内容/点击/提示/禁用与无障碍行为，
+/// 外层附加悬停外圈、按压位移与轻微压暗的真实弹簧过渡。
+#[derive(IntoElement)]
+struct Button {
+    id: ElementId,
+    inner: RawButton,
+    disabled: bool,
+    accent: ButtonAccent,
+}
+
+impl Button {
+    fn new(id: impl Into<ElementId>) -> Self {
+        let id = id.into();
+        Self {
+            id: id.clone(),
+            inner: RawButton::new(id),
+            disabled: false,
+            accent: ButtonAccent::Primary,
+        }
+    }
+
+    fn small(mut self) -> Self {
+        self.inner = self.inner.small();
+        self
+    }
+
+    fn xsmall(mut self) -> Self {
+        self.inner = self.inner.xsmall();
+        self
+    }
+
+    fn primary(mut self) -> Self {
+        self.accent = ButtonAccent::Primary;
+        self.inner = self.inner.primary();
+        self
+    }
+
+    fn ghost(mut self) -> Self {
+        self.inner = self.inner.ghost();
+        self
+    }
+
+    fn danger(mut self) -> Self {
+        self.accent = ButtonAccent::Danger;
+        self.inner = self.inner.danger();
+        self
+    }
+
+    fn custom(mut self, style: ButtonCustomVariant) -> Self {
+        self.inner = self.inner.custom(style);
+        self
+    }
+
+    fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.label(label);
+        self
+    }
+
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self.inner = self.inner.disabled(disabled);
+        self
+    }
+
+    fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.tooltip(tooltip);
+        self
+    }
+
+    fn tooltip_show_delay(mut self, delay: Duration) -> Self {
+        self.inner = self.inner.tooltip_show_delay(delay);
+        self
+    }
+
+    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.inner = self.inner.on_click(handler);
+        self
+    }
+
+    fn on_mouse_down(mut self, button: MouseButton, handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.inner = self.inner.on_mouse_down(button, handler);
+        self
+    }
+}
+
+impl Styled for Button {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.inner.style()
+    }
+}
+
+impl ParentElement for Button {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.inner.extend(elements);
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let accent = match self.accent {
+            ButtonAccent::Primary => cx.theme().primary,
+            ButtonAccent::Danger => cx.theme().danger,
+        };
+        let disabled = self.disabled;
+        let inner = self.inner;
+        MotionSurface::new((self.id, "button-motion"), move |_| inner.into_any_element())
+            .radius(px(7.))
+            .ring(Some(accent))
+            .press_tint(Some(cx.theme().foreground))
+            .disabled(disabled)
+    }
+}
+
 const ELEVATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 自绘无边框标题栏与窗口控件尺寸（逻辑像素）。
 const TITLEBAR_HEIGHT: f32 = 34.0;
@@ -586,6 +947,25 @@ const POPUP_WIDTH_MAX: f32 = 360.0;
 const POPUP_EDGE_MARGIN: f32 = 8.0;
 const POPUP_GAP: f32 = 3.0;
 const POPUP_FALLBACK_HEIGHT: f32 = 228.0;
+#[cfg(test)]
+thread_local! {
+    static SCENE_PICK_TEST_RESULT: RefCell<Option<Result<settings::Pick, String>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_scene_pick_test_result(result: Result<settings::Pick, String>) {
+    SCENE_PICK_TEST_RESULT.with(|slot| *slot.borrow_mut() = Some(result));
+}
+
+#[cfg(test)]
+fn take_scene_pick_test_result() -> Option<Result<settings::Pick, String>> {
+    SCENE_PICK_TEST_RESULT.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(not(test))]
+fn take_scene_pick_test_result() -> Option<Result<settings::Pick, String>> {
+    None
+}
 static TEST_RECORD_LOCK: Mutex<()> = Mutex::new(());
 static TEST_RECORD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -1407,6 +1787,7 @@ pub struct AppShell {
     scene_selected: usize,
     scene_match_selected: usize,
     scene_blacklist_selected: bool,
+    scene_pick_active: bool,
     scene_name_input: Entity<InputState>,
     scene_inputs: Vec<(ScopeField, Entity<InputState>)>,
     blacklist_input: Entity<InputState>,
@@ -3278,6 +3659,76 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 按住场景准星：从这次按下开始轮询左键，跨出设置窗口后松开读取目标窗口进程。
+    fn start_scene_match_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scene_pick_active {
+            return;
+        }
+        if self.scene_blacklist_selected || self.draft.config.scenes.get(self.scene_selected).is_none() {
+            self.set_status("先选中一个自定义场景的匹配再拾取窗口", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let match_count = self
+            .draft
+            .config
+            .scenes
+            .get(self.scene_selected)
+            .map(|scene| scene.matches.len())
+            .unwrap_or(0);
+        if match_count == 0 {
+            self.set_status("这个场景还没有匹配，先点「添加匹配」再拾取窗口", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        let scene_index = self.scene_selected;
+        let match_index = self.scene_match_selected.min(match_count - 1);
+        self.scene_pick_active = true;
+        self.set_status("按住准星拖到目标窗口后松开；Esc 或右键取消", StatusKind::Info);
+        cx.notify();
+        if let Some(result) = take_scene_pick_test_result() {
+            self.finish_scene_match_pick(scene_index, match_index, result, window, cx);
+            return;
+        }
+        self.run_async(window, cx, settings::pick_window_drag, move |this, result, window, cx| {
+            this.finish_scene_match_pick(scene_index, match_index, result, window, cx);
+        });
+    }
+
+    fn finish_scene_match_pick(
+        &mut self,
+        scene_index: usize,
+        match_index: usize,
+        result: Result<settings::Pick, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scene_pick_active = false;
+        match result {
+            Ok(pick) => {
+                let (filled, message) = self.draft.apply_scene_pick(scene_index, match_index, &pick);
+                if filled {
+                    self.note_draft_changed();
+                    if !self.scene_blacklist_selected
+                        && self.scene_selected == scene_index
+                        && self.scene_match_selected == match_index
+                    {
+                        self.sync_scene_inputs(window, cx);
+                    }
+                    self.set_status(message, StatusKind::Ok);
+                } else {
+                    let kind = match pick {
+                        settings::Pick::Cancelled | settings::Pick::Timeout => StatusKind::Info,
+                        _ => StatusKind::Warn,
+                    };
+                    self.set_status(message, kind);
+                }
+            }
+            Err(error) => self.set_status(format!("拾取失败：{error}（匹配未改动）"), StatusKind::Error),
+        }
+        cx.notify();
+    }
+
     fn copy_scene_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.draft.copy_scene(self.scene_selected) {
             self.scene_selected = index;
@@ -3673,6 +4124,8 @@ impl AppShell {
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
+        let menu_primary = theme.primary;
+        let menu_foreground = theme.foreground;
         let card_w = 236.0;
         let max_w = (self.window_width - 16.0 - card_w).max(8.0);
         let max_h = (self.window_height - 16.0 - 110.0).max(8.0);
@@ -3726,26 +4179,32 @@ impl AppShell {
                         };
                         menu_card = menu_card.child(self.probed(
                             "context-goto-scene",
-                            div()
-                                .id("context-goto-scene")
-                                .role(Role::Button)
-                                .relative()
-                                .w_full()
-                                .h(px(32.))
-                                .px_3()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(12.5))
-                                .text_color(theme.foreground)
-                                .hover(move |style| style.bg(crate::theme::hover(dark)))
-                                .child(icon(ICON_SCENES, 14., theme.primary))
-                                .child(div().min_w(px(0.)).truncate().child(label))
-                                .on_click(move |_, window, cx| {
-                                    view_jump.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
-                                }),
+                            MotionSurface::new("motion-context-goto-scene", move |_| {
+                                div()
+                                    .id("context-goto-scene")
+                                    .role(Role::Button)
+                                    .relative()
+                                    .w_full()
+                                    .h(px(32.))
+                                    .px_3()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(12.5))
+                                    .text_color(menu_foreground)
+                                    .child(icon(ICON_SCENES, 14., menu_primary))
+                                    .child(div().min_w(px(0.)).truncate().child(label))
+                                    .on_click(move |_, window, cx| {
+                                        view_jump.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
+                                    })
+                                    .into_any_element()
+                            })
+                            .radius(px(6.))
+                            .hover_bg(Some(crate::theme::hover(dark)))
+                            .ring(Some(menu_primary))
+                            .press_tint(Some(menu_foreground)),
                         ));
                     }
                     (Some(rule), None) => {
@@ -3762,26 +4221,32 @@ impl AppShell {
                         let raw_index = *raw;
                         menu_card = menu_card.child(self.probed(
                             "context-open-scenes",
-                            div()
-                                .id("context-open-scenes")
-                                .role(Role::Button)
-                                .relative()
-                                .w_full()
-                                .h(px(32.))
-                                .px_3()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(12.5))
-                                .text_color(theme.foreground)
-                                .hover(move |style| style.bg(crate::theme::hover(dark)))
-                                .child(icon(ICON_SCENES, 14., theme.primary))
-                                .child("打开场景页")
-                                .on_click(move |_, window, cx| {
-                                    view_open.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
-                                }),
+                            MotionSurface::new("motion-context-open-scenes", move |_| {
+                                div()
+                                    .id("context-open-scenes")
+                                    .role(Role::Button)
+                                    .relative()
+                                    .w_full()
+                                    .h(px(32.))
+                                    .px_3()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(12.5))
+                                    .text_color(menu_foreground)
+                                    .child(icon(ICON_SCENES, 14., menu_primary))
+                                    .child("打开场景页")
+                                    .on_click(move |_, window, cx| {
+                                        view_open.update(cx, |this, cx| this.jump_gesture_to_scene(raw_index, window, cx));
+                                    })
+                                    .into_any_element()
+                            })
+                            .radius(px(6.))
+                            .hover_bg(Some(crate::theme::hover(dark)))
+                            .ring(Some(menu_primary))
+                            .press_tint(Some(menu_foreground)),
                         ));
                     }
                     _ => {}
@@ -3802,26 +4267,32 @@ impl AppShell {
                 let scene_index = *index;
                 menu_card = menu_card.child(self.probed(
                     "context-goto-gestures",
-                    div()
-                        .id("context-goto-gestures")
-                        .role(Role::Button)
-                        .relative()
-                        .w_full()
-                        .h(px(32.))
-                        .px_3()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(12.5))
-                        .text_color(theme.foreground)
-                        .hover(move |style| style.bg(crate::theme::hover(dark)))
-                        .child(icon(ICON_GESTURES, 14., theme.primary))
-                        .child(div().min_w(px(0.)).truncate().child("在手势页查看此场景"))
-                        .on_click(move |_, window, cx| {
-                            view_jump.update(cx, |this, cx| this.jump_scene_to_gestures(scene_index, window, cx));
-                        }),
+                    MotionSurface::new("motion-context-goto-gestures", move |_| {
+                        div()
+                            .id("context-goto-gestures")
+                            .role(Role::Button)
+                            .relative()
+                            .w_full()
+                            .h(px(32.))
+                            .px_3()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .text_color(menu_foreground)
+                            .child(icon(ICON_GESTURES, 14., menu_primary))
+                            .child(div().min_w(px(0.)).truncate().child("在手势页查看此场景"))
+                            .on_click(move |_, window, cx| {
+                                view_jump.update(cx, |this, cx| this.jump_scene_to_gestures(scene_index, window, cx));
+                            })
+                            .into_any_element()
+                    })
+                    .radius(px(6.))
+                    .hover_bg(Some(crate::theme::hover(dark)))
+                    .ring(Some(menu_primary))
+                    .press_tint(Some(menu_foreground)),
                 ));
                 menu_card = menu_card.child(self.context_menu_disabled(format!("{rules} 条手势"), cx));
             }
@@ -5462,6 +5933,7 @@ impl AppShell {
                 }
                 Ok(settings::Pick::NoWindow) => this.set_status("松手处没有窗口", StatusKind::Warn),
                 Ok(settings::Pick::Timeout) => this.set_status("按住太久，已取消拾取", StatusKind::Info),
+                Ok(settings::Pick::Cancelled) => this.set_status("已取消拾取", StatusKind::Info),
                 Err(error) => this.set_status(format!("拾取失败：{error}"), StatusKind::Error),
             }
             cx.notify();
@@ -7271,7 +7743,6 @@ impl AppShell {
             .items_center()
             .justify_between()
             .gap_2()
-            .hover(move |style| style.bg(crate::theme::hover(dark)))
             .child(
                 div()
                     .min_w(px(0.))
@@ -7308,7 +7779,12 @@ impl AppShell {
                     cx.notify();
                 });
             });
-        let mut wrapper = div().flex().flex_col().w_full().child(trigger);
+        let trigger_motion = MotionSurface::new(format!("motion-{id_prefix}-trigger"), move |_| trigger.into_any_element())
+            .radius(px(8.))
+            .hover_bg(Some(crate::theme::hover(dark)))
+            .ring(Some(theme.primary))
+            .press_tint(Some(theme.foreground));
+        let mut wrapper = div().flex().flex_col().w_full().child(trigger_motion);
         if open {
             let hover_bg = crate::theme::hover(dark);
             let anchor = self.popover_anchors.borrow().get(id_prefix).copied();
@@ -7330,37 +7806,40 @@ impl AppShell {
                 let option = *option;
                 let active = option == current;
                 let view_pick = view.clone();
-                list = list.child(
-                    div()
-                        .id(format!("{id_prefix}-option-{index}"))
-                        .role(Role::Button)
-                        .relative()
-                        .flex_none()
-                        .w_full()
-                        .h(px(30.))
-                        .px_2()
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .cursor_pointer()
-                        .bg(if active { theme.list_active } else { gpui::transparent_black() })
-                        .hover(move |style| style.bg(if active { theme.list_active } else { hover_bg }))
-                        .text_size(px(12.5))
-                        .text_color(if active { theme.accent_foreground } else { theme.foreground })
-                        .child(div().min_w(px(0.)).truncate().child(label(option)))
-                        .when(active, |this| {
-                            this.child(div().flex_none().text_size(px(11.)).text_color(theme.muted_foreground).child("当前"))
-                        })
-                        .child(self.probe_overlay(format!("{id_prefix}-option-{index}")))
-                        .on_click(move |_, window, cx| {
-                            view_pick.update(cx, |this, cx| {
-                                this.open_select = None;
-                                on_pick(this, option, window, cx);
-                            });
-                        }),
-                );
+                let option_id = format!("{id_prefix}-option-{index}");
+                let option_el = div()
+                    .id(option_id.clone())
+                    .role(Role::Button)
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(30.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .bg(if active { theme.list_active } else { gpui::transparent_black() })
+                    .text_size(px(12.5))
+                    .text_color(if active { theme.accent_foreground } else { theme.foreground })
+                    .child(div().min_w(px(0.)).truncate().child(label(option)))
+                    .when(active, |this| {
+                        this.child(div().flex_none().text_size(px(11.)).text_color(theme.muted_foreground).child("当前"))
+                    })
+                    .child(self.probe_overlay(format!("{id_prefix}-option-{index}")))
+                    .on_click(move |_, window, cx| {
+                        view_pick.update(cx, |this, cx| {
+                            this.open_select = None;
+                            on_pick(this, option, window, cx);
+                        });
+                    });
+                let option_motion = MotionSurface::new((ElementId::Name(option_id.into()), "motion"), move |_| option_el.into_any_element())
+                    .radius(px(6.))
+                    .hover_bg(if active { None } else { Some(hover_bg) })
+                    .press_tint(Some(theme.foreground));
+                list = list.child(div().flex_none().w_full().child(option_motion));
             }
             let list: gpui::AnyElement = if anim && open {
                 list.with_animation(format!("{id_prefix}-menu-open"), anim_fast(cx), |el, delta| {
@@ -7471,7 +7950,8 @@ impl AppShell {
         let hover_bg = crate::theme::hover(dark);
         let view = view.clone();
         let click_filter = filter;
-        div()
+        let motion_id = id.clone();
+        let item = div()
             .id(id)
             .role(Role::Button)
             .aria_label(format!("{label}，{count} 条{}", if selected { "，当前筛选" } else { "" }))
@@ -7487,7 +7967,6 @@ impl AppShell {
             .bg(if selected { theme.list_active } else { gpui::transparent_black() })
             .border_1()
             .border_color(if selected { theme.primary.opacity(0.55) } else { gpui::transparent_black() })
-            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
             .when(selected, |this| {
                 this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
             })
@@ -7530,7 +8009,12 @@ impl AppShell {
                     this.scene_menu_open = false;
                     this.set_scene_filter(filter, window, cx);
                 });
-            })
+            });
+        MotionSurface::new(motion_id, move |_| item.into_any_element())
+            .radius(px(7.))
+            .hover_bg(if selected { None } else { Some(hover_bg) })
+            .ring(Some(theme.primary))
+            .press_tint(Some(theme.foreground))
     }
 
     fn gestures_toolbar(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
@@ -7640,7 +8124,7 @@ impl AppShell {
         .left_0()
         .size_full()
         .into_any_element();
-        let scene_filter_button = div()
+        let scene_filter_inner = div()
             .id("scene-filter-button")
             .role(Role::Button)
             .aria_label(format!("按场景筛选，当前 {filter_label}，{filter_count} 条"))
@@ -7655,7 +8139,6 @@ impl AppShell {
             .flex()
             .items_center()
             .gap(px(6.))
-            .hover(move |style| style.bg(crate::theme::hover(dark)))
             .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("场景"))
             .child(div().flex_none().size(px(7.)).rounded_full().bg(filter_dot))
             .child(div().text_size(px(12.5)).font_semibold().text_color(theme.foreground).child(filter_label))
@@ -7666,6 +8149,11 @@ impl AppShell {
             .on_click(move |_, _window, cx| {
                 view_menu.update(cx, |this, cx| this.toggle_scene_menu(cx));
             });
+        let scene_filter_button = MotionSurface::new("motion-scene-filter-button", move |_| scene_filter_inner.into_any_element())
+            .radius(px(8.))
+            .hover_bg(Some(crate::theme::hover(dark)))
+            .ring(Some(theme.primary))
+            .press_tint(Some(theme.foreground));
 
         let mut sort_group = div()
             .flex()
@@ -7935,18 +8423,7 @@ impl AppShell {
                                             .into_any_element()
                                     };
                                     let hover_bg = crate::theme::hover(dark);
-                                    Some(
-                                        div()
-                                            .id(format!("gesture-group-{key}"))
-                                            .role(Role::Button)
-                                            .aria_label(format!("{label_for_aria}，{count} 条，{status}"))
-                                            .h(px(row_height))
-                                            .w_full()
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                div()
+                                    let group_inner = div()
                                                     .id(format!("gesture-group-inner-{key}"))
                                                     .w_full()
                                                     .h(px(42.))
@@ -7960,7 +8437,6 @@ impl AppShell {
                                                     .border_1()
                                                     .border_color(theme.border.opacity(0.8))
                                                     .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
-                                                    .hover(move |style| style.bg(hover_bg))
                                                     .on_click(move |_, _window, cx| {
                                                         view_group.update(cx, |this, cx| this.toggle_group(toggle_key.clone(), cx));
                                                     })
@@ -7995,11 +8471,29 @@ impl AppShell {
                                                             .text_color(theme.warning)
                                                             .child("已停用")
                                                             .into_any_element()
-                                                    }),
-                                            ).into_any_element(),
+                                                    })
+                                                    .into_any_element();
+                                    Some(
+                                        div()
+                                            .id(format!("gesture-group-{key}"))
+                                            .role(Role::Button)
+                                            .aria_label(format!("{label_for_aria}，{count} 条，{status}"))
+                                            .h(px(row_height))
+                                            .w_full()
+                                            .px(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                MotionSurface::new(format!("motion-gesture-group-{key}"), move |_| group_inner)
+                                                    .radius(px(8.))
+                                                    .hover_bg(Some(hover_bg))
+                                                    .ring(Some(theme.primary))
+                                                    .press_tint(Some(theme.foreground)),
+                                            )
+                                            .into_any_element(),
                                     )
-                                }
-                                GestureRow::Rule(raw) => {
+                            }
+                            GestureRow::Rule(raw) => {
                                     let rule = this.draft.config.gestures.get(raw)?;
                                     let active = this.effective_selected() == Some(raw);
                                     let dirty = this.dirty_rules.contains(&raw);
@@ -8061,7 +8555,6 @@ impl AppShell {
                                         .text_color(if enabled { theme.foreground } else { theme.muted_foreground })
                                         .border_b_1()
                                         .border_color(theme.border.opacity(0.55))
-                                        .active(move |style| style.bg(theme.list_active))
                                         .on_hover(move |inside, _window, cx| {
                                             let inside = *inside;
                                             view_hover.update(cx, |this, cx| {
@@ -8128,21 +8621,6 @@ impl AppShell {
                                             );
                                         } else {
                                             row_el = row_el.child(rail.h(px(row_height - 24.)));
-                                        }
-                                    } else if hovered {
-                                        let bg = div()
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .size_full()
-                                            .bg(crate::theme::hover(dark).opacity(0.9));
-                                        if anim {
-                                            row_el = row_el.child(
-                                                bg.with_animation(("row-hover", raw), anim_fast(cx), |el, delta| el.opacity(delta))
-                                                    .into_any_element(),
-                                            );
-                                        } else {
-                                            row_el = row_el.child(bg);
                                         }
                                     }
                                     let has_stroke = !rule.stroke.is_empty();
@@ -8361,6 +8839,53 @@ impl AppShell {
                                         );
                                     let actions = if actions_w > 0. && (active || hovered) {
                                         let export_icon = icon(ICON_COPY, 14., theme.muted_foreground);
+                                        let copy_el = div()
+                                            .id(format!("row-copy-{raw}"))
+                                            .role(Role::Button)
+                                            .aria_label("复制这条规则")
+                                            .size(px(26.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .child(export_icon)
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                view_copy_row.update(cx, |this, cx| {
+                                                    this.commit_inline_rename(window, cx);
+                                                    this.draft.select(Some(raw));
+                                                    this.copy_rule(window, cx);
+                                                });
+                                            });
+                                        let copy_motion = MotionSurface::new(format!("motion-row-copy-{raw}"), move |_| copy_el.into_any_element())
+                                            .radius(px(6.))
+                                            .hover_bg(Some(hover_bg))
+                                            .press_tint(Some(theme.foreground));
+                                        let delete_el = div()
+                                            .id(format!("row-delete-{raw}"))
+                                            .role(Role::Button)
+                                            .aria_label("删除这条规则")
+                                            .size(px(26.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .child(icon(ICON_TRASH, 14., theme.muted_foreground))
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                view_delete_row.update(cx, |this, cx| {
+                                                    this.inline_rename = None;
+                                                    this.draft.select(Some(raw));
+                                                    this.delete_rule(window, cx);
+                                                });
+                                            });
+                                        let delete_motion = MotionSurface::new(format!("motion-row-delete-{raw}"), move |_| delete_el.into_any_element())
+                                            .radius(px(6.))
+                                            .hover_bg(Some(theme.danger.opacity(0.14)))
+                                            .ring(Some(theme.danger))
+                                            .press_tint(Some(theme.danger));
                                         div()
                                             .w(px(actions_w))
                                             .flex_none()
@@ -8368,50 +8893,8 @@ impl AppShell {
                                             .items_center()
                                             .justify_end()
                                             .gap_1()
-                                            .child(
-                                                div()
-                                                    .id(format!("row-copy-{raw}"))
-                                                    .role(Role::Button)
-                                                    .aria_label("复制这条规则")
-                                                    .size(px(26.))
-                                                    .rounded(px(6.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |style| style.bg(hover_bg))
-                                                    .child(export_icon)
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        view_copy_row.update(cx, |this, cx| {
-                                                            this.commit_inline_rename(window, cx);
-                                                            this.draft.select(Some(raw));
-                                                            this.copy_rule(window, cx);
-                                                        });
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(format!("row-delete-{raw}"))
-                                                    .role(Role::Button)
-                                                    .aria_label("删除这条规则")
-                                                    .size(px(26.))
-                                                    .rounded(px(6.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |style| style.bg(theme.danger.opacity(0.14)))
-                                                    .child(icon(ICON_TRASH, 14., theme.muted_foreground))
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        view_delete_row.update(cx, |this, cx| {
-                                                            this.inline_rename = None;
-                                                            this.draft.select(Some(raw));
-                                                            this.delete_rule(window, cx);
-                                                        });
-                                                    }),
-                                            )
+                                            .child(copy_motion)
+                                            .child(delete_motion)
                                     } else {
                                         div().w(px(actions_w)).flex_none()
                                     };
@@ -8437,33 +8920,36 @@ impl AppShell {
                                                 ),
                                         );
                                     let flash_seq = this.row_flash.filter(|(flash_raw, _)| *flash_raw == raw).map(|(_, seq)| seq);
-                                    if let Some(seq) = flash_seq {
+                                    let row_any: gpui::AnyElement = if let Some(seq) = flash_seq {
                                         if anim {
-                                            Some(
-                                                row_el
-                                                    .with_animation(format!("row-flash-{raw}-{seq}"), anim_normal(cx), |el, delta| {
-                                                        el.opacity(0.45 + 0.55 * delta).relative().left(px((1.0 - delta) * 8.0))
-                                                    })
-                                                    .into_any_element(),
-                                            )
+                                            row_el
+                                                .with_animation(format!("row-flash-{raw}-{seq}"), anim_normal(cx), |el, delta| {
+                                                    el.opacity(0.45 + 0.55 * delta).relative().left(px((1.0 - delta) * 8.0))
+                                                })
+                                                .into_any_element()
                                         } else {
-                                            Some(row_el.into_any_element())
+                                            row_el.into_any_element()
                                         }
                                     } else if let Some(version) = group_ver {
                                         if anim {
-                                            Some(
-                                                row_el
-                                                    .with_animation(format!("group-row-enter-{raw}-{version}"), anim_normal(cx), |el, delta| {
-                                                        el.opacity(0.2 + 0.8 * delta).relative().left(px((1.0 - delta) * 8.0))
-                                                    })
-                                                    .into_any_element(),
-                                            )
+                                            row_el
+                                                .with_animation(format!("group-row-enter-{raw}-{version}"), anim_normal(cx), |el, delta| {
+                                                    el.opacity(0.2 + 0.8 * delta).relative().left(px((1.0 - delta) * 8.0))
+                                                })
+                                                .into_any_element()
                                         } else {
-                                            Some(row_el.into_any_element())
+                                            row_el.into_any_element()
                                         }
                                     } else {
-                                        Some(row_el.into_any_element())
-                                    }
+                                        row_el.into_any_element()
+                                    };
+                                    Some(
+                                        MotionSurface::new(format!("motion-gesture-row-{raw}"), move |_| row_any)
+                                            .radius(px(0.))
+                                            .hover_bg(if active { None } else { Some(hover_bg.opacity(0.9)) })
+                                            .press_tint(Some(theme.foreground))
+                                            .into_any_element(),
+                                    )
                                 }
                             }
                         })
@@ -8869,8 +9355,8 @@ impl AppShell {
                             .text_color(theme.foreground)
                             .child(action_value.clone()),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let copy_el = div()
                             .id("detail-copy-action")
                             .role(Role::Button)
                             .aria_label("复制动作文本")
@@ -8880,13 +9366,17 @@ impl AppShell {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|style| style.bg(crate::theme::hover(theme.is_dark())))
                             .child(icon(ICON_COPY, 14., theme.muted_foreground))
                             .on_click(move |_, _window, cx| {
                                 let text = action_for_copy.clone();
                                 view_copy.update(cx, |this, cx| this.copy_to_clipboard(text, "动作文本", cx));
-                            }),
-                    ),
+                            });
+                        MotionSurface::new("motion-detail-copy-action", move |_| copy_el.into_any_element())
+                            .radius(px(6.))
+                            .hover_bg(Some(crate::theme::hover(theme.is_dark())))
+                            .ring(Some(theme.primary))
+                            .press_tint(Some(theme.foreground))
+                    }),
             );
 
 
@@ -9013,7 +9503,6 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .hover(move |style| style.bg(crate::theme::hover(dark)))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(if current_disabled { theme.muted_foreground } else { current_ink }))
                     .child(
                         div()
@@ -9036,7 +9525,12 @@ impl AppShell {
                             cx.notify();
                         });
                     });
-                let mut scene_group = div().flex().flex_col().gap_2().child(picker);
+                let picker_motion = MotionSurface::new("motion-detail-scene-picker", move |_| picker.into_any_element())
+                    .radius(px(8.))
+                    .hover_bg(Some(crate::theme::hover(dark)))
+                    .ring(Some(theme.primary))
+                    .press_tint(Some(theme.foreground));
+                let mut scene_group = div().flex().flex_col().gap_2().child(picker_motion);
                 let picker_anchor = self.popover_anchors.borrow().get("detail-scene-picker").copied();
                 if picker_open {
                     let options_max_h = (popup_max_height(picker_anchor, self.window_height) - 16.0).max(60.0);
@@ -9055,9 +9549,9 @@ impl AppShell {
                         let active = current_scene.as_deref() == Some(scene.id.as_str());
                         let ink = scene_color(&scene.id, cx);
                         let hover_bg = crate::theme::hover(dark);
-                        options = options.child(
-                            div()
-                                .id(format!("detail-scope-scene-{index}"))
+                        let option_id = format!("detail-scope-scene-{index}");
+                        let option_el = div()
+                                .id(option_id.clone())
                                 .role(Role::Button)
                                 .aria_label(format!("场景 {name}{}", if scene.enabled { "" } else { "（停用）" }))
                                 .relative()
@@ -9070,7 +9564,6 @@ impl AppShell {
                                 .items_center()
                                 .gap_2()
                                 .bg(if active { theme.list_active } else { gpui::transparent_black() })
-                                .hover(move |style| style.bg(if active { theme.list_active } else { hover_bg }))
                                 .when(active, |this| {
                                     this.child(div().absolute().left(px(1.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(theme.primary))
                                 })
@@ -9102,8 +9595,13 @@ impl AppShell {
                                         cx.notify();
                                     });
                                     let _ = window;
-                                }),
-                        );
+                                });
+                        let option_motion = MotionSurface::new((ElementId::Name(option_id.into()), "motion"), move |_| option_el.into_any_element())
+                            .radius(px(7.))
+                            .hover_bg(if active { None } else { Some(hover_bg) })
+                            .ring(Some(theme.primary))
+                            .press_tint(Some(theme.foreground));
+                        options = options.child(div().flex_none().w_full().child(option_motion));
                     }
                     let panel = div()
                         .w_full()
@@ -9374,7 +9872,7 @@ impl AppShell {
         let count = self.draft.blacklist().len();
         let view_click = view.clone();
         let hover_bg = crate::theme::hover(dark);
-        div()
+        let row = div()
             .id("scene-blacklist")
             .role(Role::Button)
             .aria_label(format!("黑名单场景（内置），{count} 个进程"))
@@ -9387,7 +9885,6 @@ impl AppShell {
             .border_1()
             .border_color(if selected { theme.primary.opacity(0.45) } else { theme.border.opacity(0.75) })
             .bg(if selected { theme.list_active } else { crate::theme::inset(dark) })
-            .hover(move |style| style.bg(if selected { theme.list_active } else { hover_bg }))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -9413,7 +9910,12 @@ impl AppShell {
             .child(self.probe_overlay("scene-blacklist"))
             .on_click(move |_, _window, cx| {
                 view_click.update(cx, |this, cx| this.select_blacklist_scene(cx));
-            })
+            });
+        MotionSurface::new("motion-scene-blacklist", move |_| row.into_any_element())
+            .radius(px(8.))
+            .hover_bg(if selected { None } else { Some(hover_bg) })
+            .ring(Some(theme.primary))
+            .press_tint(Some(theme.foreground))
             .into_any_element()
     }
 
@@ -9460,7 +9962,6 @@ impl AppShell {
                 .size(px(20.))
                 .rounded(px(4.))
                 .cursor_pointer()
-                .hover(move |style| style.bg(theme.danger.opacity(0.18)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -9471,6 +9972,11 @@ impl AppShell {
                 .on_click(move |_, _window, cx| {
                     view_remove.update(cx, |this, cx| this.remove_blacklist_action(index, cx));
                 });
+            let remove_motion = MotionSurface::new(format!("motion-blacklist-remove-{index}"), move |_| remove.into_any_element())
+                .radius(px(4.))
+                .hover_bg(Some(theme.danger.opacity(0.18)))
+                .ring(Some(theme.danger))
+                .press_tint(Some(theme.danger));
             chips = chips.child(
                 div()
                     .id(format!("scene-blacklist-chip-{index}"))
@@ -9494,7 +10000,7 @@ impl AppShell {
                             .text_color(theme.foreground)
                             .child(name.clone()),
                     )
-                    .child(div().flex_none().child(remove))
+                    .child(div().flex_none().child(remove_motion))
                     .child(self.probe_overlay(format!("scene-blacklist-chip-{index}"))),
             );
         }
@@ -9614,8 +10120,6 @@ impl AppShell {
                 .rounded(px(7.))
                 .cursor_pointer()
                 .bg(if is_selected { theme.list_active } else { gpui::transparent_black() })
-                .hover(move |style| style.bg(if is_selected { theme.list_active } else { hover_bg }))
-                .active(move |style| style.bg(theme.list_active))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -9659,7 +10163,12 @@ impl AppShell {
             } else {
                 row.into_any_element()
             };
-            scene_list = scene_list.child(row);
+            let row_motion = MotionSurface::new(format!("motion-scene-row-{index}"), move |_| row)
+                .radius(px(7.))
+                .hover_bg(if is_selected { None } else { Some(hover_bg) })
+                .ring(Some(theme.primary))
+                .press_tint(Some(theme.foreground));
+            scene_list = scene_list.child(row_motion);
         }
         left = left.child(
             div()
@@ -9783,33 +10292,40 @@ impl AppShell {
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or_else(|| "未填写".to_string());
                 let is_selected = index == self.scene_match_selected.min(scene.matches.len().saturating_sub(1));
-                matches = matches.child(
-                    div()
-                        .id(format!("scene-match-{index}"))
-                        .role(Role::Button)
-                        .aria_label(format!("匹配 {}：{summary}", index + 1))
-                        .relative()
-                        .w_full()
-                        .px_3()
-                        .py(px(7.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .bg(if is_selected { theme.list_active } else { gpui::transparent_black() })
-                        .hover(move |style| style.bg(if is_selected { theme.list_active } else { hover_bg }))
-                        .text_size(px(12.))
-                        .text_color(if is_selected { theme.accent_foreground } else { theme.foreground })
-                        .child(div().min_w(px(0.)).truncate().child(format!("{} · {}", index + 1, summary)))
-                        .child(self.probe_overlay(format!("scene-match-{index}")))
-                        .on_click(move |_, window, cx| {
-                            view_select.update(cx, |this, cx| this.select_scene_match(index, window, cx));
-                        }),
-                );
+                let match_id = format!("scene-match-{index}");
+                let match_el = div()
+                    .id(match_id.clone())
+                    .role(Role::Button)
+                    .aria_label(format!("匹配 {}：{summary}", index + 1))
+                    .relative()
+                    .w_full()
+                    .px_3()
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if is_selected { theme.list_active } else { gpui::transparent_black() })
+                    .text_size(px(12.))
+                    .text_color(if is_selected { theme.accent_foreground } else { theme.foreground })
+                    .child(div().min_w(px(0.)).truncate().child(format!("{} · {}", index + 1, summary)))
+                    .child(self.probe_overlay(format!("scene-match-{index}")))
+                    .on_click(move |_, window, cx| {
+                        view_select.update(cx, |this, cx| this.select_scene_match(index, window, cx));
+                    });
+                let match_motion = MotionSurface::new((ElementId::Name(match_id.into()), "motion"), move |_| match_el.into_any_element())
+                    .radius(px(6.))
+                    .hover_bg(if is_selected { None } else { Some(hover_bg) })
+                    .ring(Some(theme.primary))
+                    .press_tint(Some(theme.foreground));
+                matches = matches.child(match_motion);
             }
             detail = detail.child(self.section_heading("匹配", cx)).child(matches);
             let view_add = view.clone();
             let view_remove = view.clone();
             let view_folder = view.clone();
             let view_copy = view.clone();
+            let view_pick = view.clone();
+            let pick_active = self.scene_pick_active;
+            let pick_icon_ink = if pick_active { theme.accent_foreground } else { theme.secondary_foreground };
             detail = detail.child(
                 div()
                     .flex()
@@ -9844,6 +10360,21 @@ impl AppShell {
                         Button::new("scene-copy-config").small().ghost().label("复制配置").on_click(move |_, window, cx| {
                             view_copy.update(cx, |this, cx| this.copy_scene_action(window, cx));
                         }),
+                    ))
+                    .child(self.probed(
+                        "scene-pick-window",
+                        Button::new("scene-pick-window")
+                            .small()
+                            .custom(soft_variant(pick_active, cx))
+                            .w(px(30.))
+                            .h(px(28.))
+                            .tooltip(SCENE_PICK_TOOLTIP)
+                            .tooltip_show_delay(Duration::from_millis(120))
+                            .child(icon(ICON_CROSSHAIR, 15., pick_icon_ink))
+                            .on_click(move |_, _, _| {})
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                view_pick.update(cx, |this, cx| this.start_scene_match_pick(window, cx));
+                            }),
                     )),
             );
             if !scene.matches.is_empty() {
@@ -10316,16 +10847,21 @@ impl AppShell {
             let inner: gpui::AnyElement = if let Some(view) = view {
                 let view_click = view.clone();
                 let full = screen_slot_full_for(config, pending, slot);
-                inner
+                let slot_el = inner
                     .id(format!("screen-slot-{}", slot.key()))
                     .role(Role::Button)
                     .aria_label(format!("{}：{}", slot.label(), full))
                     .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg))
                     .child(probe_overlay_for(probe, format!("screen-slot-{}", slot.key())))
                     .on_click(move |_, window, cx| {
                         view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
-                    })
+                    });
+                MotionSurface::new(format!("motion-screen-slot-{}", slot.key()), move |_| slot_el.into_any_element())
+                    .radius(px(10.))
+                    .hover_bg(Some(hover_bg))
+                    .ring(Some(theme.primary))
+                    .press_tint(Some(theme.foreground))
+                    .fill()
                     .into_any_element()
             } else {
                 inner.into_any_element()
@@ -10377,16 +10913,21 @@ impl AppShell {
             let inner: gpui::AnyElement = if let Some(view) = view {
                 let view_click = view.clone();
                 let full = screen_slot_full_for(config, pending, slot);
-                inner
+                let slot_el = inner
                     .id(format!("screen-slot-{}", slot.key()))
                     .role(Role::Button)
                     .aria_label(format!("{}：{}", slot.label(), full))
                     .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg))
                     .child(probe_overlay_for(probe, format!("screen-slot-{}", slot.key())))
                     .on_click(move |_, window, cx| {
                         view_click.update(cx, |this, cx| this.select_screen_slot(slot, window, cx));
-                    })
+                    });
+                MotionSurface::new(format!("motion-screen-slot-{}", slot.key()), move |_| slot_el.into_any_element())
+                    .radius(px(10.))
+                    .hover_bg(Some(hover_bg))
+                    .ring(Some(theme.primary))
+                    .press_tint(Some(theme.foreground))
+                    .fill()
                     .into_any_element()
             } else {
                 inner.into_any_element()
@@ -14014,8 +14555,6 @@ impl AppShell {
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .text_color(if active { theme.foreground } else { theme.sidebar_foreground })
-                    .hover(move |style| style.bg(if active { gpui::transparent_black() } else { hover_bg }))
-                    .active(move |style| style.bg(if active { gpui::transparent_black() } else { theme.sidebar_primary }))
                     .when(!compact, |this| this.child(div().w(px(2.)).flex_none()))
                     .child(
                         div().relative().flex_none().w(px(17.)).flex().items_center().justify_center().child(
@@ -14045,7 +14584,12 @@ impl AppShell {
                             window.focus(&focus, cx);
                         });
                     });
-                items = items.child(item);
+                let motion = MotionSurface::new(format!("motion-nav-{}", page.id()), move |_| item.into_any_element())
+                    .radius(px(7.))
+                    .hover_bg(if active { None } else { Some(hover_bg) })
+                    .ring(if active { None } else { Some(theme.primary) })
+                    .press_tint(Some(theme.foreground));
+                items = items.child(motion);
             }
         }
         column.child(items)
@@ -14581,6 +15125,7 @@ pub fn mount(
         scene_selected: 0,
         scene_match_selected: 0,
         scene_blacklist_selected: false,
+        scene_pick_active: false,
         scene_name_input: scene_name_input.clone(),
         scene_inputs: scene_inputs.clone(),
         blacklist_input: blacklist_input.clone(),

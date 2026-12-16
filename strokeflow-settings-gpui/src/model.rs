@@ -1659,6 +1659,7 @@ impl Draft {
                 Pick::OwnWindow => "松手在设置窗口自己上，没取到别的应用".to_string(),
                 Pick::NoWindow => "松手处没有窗口".to_string(),
                 Pick::Timeout => "按住太久，已取消拾取".to_string(),
+                Pick::Cancelled => "已取消拾取".to_string(),
                 Pick::Process { .. } => String::new(),
             };
         };
@@ -1673,6 +1674,36 @@ impl Draft {
         };
         self.set_scope(scope);
         format!("已填入 {name}")
+    }
+
+    /// 场景匹配拾取：默认只按进程名匹配，只填目标匹配的进程名，不改路径、标题或其他匹配。
+    /// 返回 (是否真的填入, 给用户看的一句话)；失败、取消、选到自身或无效目标时原值不动。
+    pub fn apply_scene_pick(&mut self, scene_index: usize, match_index: usize, pick: &Pick) -> (bool, String) {
+        let Pick::Process { name, .. } = pick else {
+            let message = match pick {
+                Pick::OwnWindow => "松手在设置窗口自己上，匹配未改动".to_string(),
+                Pick::NoWindow => "目标处没有可读取的窗口，匹配未改动".to_string(),
+                Pick::Timeout => "按住太久，已取消拾取，匹配未改动".to_string(),
+                Pick::Cancelled => "已取消拾取，匹配未改动".to_string(),
+                Pick::Process { .. } => unreachable!(),
+            };
+            return (false, message);
+        };
+        let name = optional(name);
+        let Some(name) = name else {
+            return (false, "没有读到进程名，匹配未改动".to_string());
+        };
+        let Some(matcher) = self
+            .config
+            .scenes
+            .get_mut(scene_index)
+            .and_then(|scene| scene.matches.get_mut(match_index))
+        else {
+            return (false, "目标场景或匹配已不存在，匹配未改动".to_string());
+        };
+        matcher.process = Some(name.clone());
+        self.refresh();
+        (true, format!("已拾取 {name} 并填入第 {} 条匹配的进程名", match_index + 1))
     }
 
     /// 浏览选中的可执行文件：填路径，进程名跟着填。
@@ -2210,6 +2241,38 @@ action = { type = "window", op = "close" }
 
         assert!(!draft.apply_pick(&Pick::OwnWindow).is_empty());
         assert!(!draft.apply_pick(&Pick::Timeout).is_empty());
+        assert!(!draft.apply_pick(&Pick::Cancelled).is_empty());
+    }
+
+    #[test]
+    fn scene_pick_fills_only_selected_match_process_and_keeps_others_on_failure() {
+        let mut draft = draft();
+        let scene = draft.config.scenes[0].clone();
+        assert!(!scene.matches.is_empty());
+        let first_before = scene.matches[0].clone();
+        let index = if scene.matches.len() > 1 { 1 } else { draft.add_scene_match(0).expect("添加第二条匹配") };
+        let original = draft.config.scenes[0].matches[index].clone();
+
+        let (filled, message) = draft.apply_scene_pick(0, index, &Pick::Process {
+            name: "explorer.exe".to_string(),
+            path: Some("C:\\Windows\\explorer.exe".to_string()),
+        });
+        assert!(filled && message.contains("explorer.exe"), "{message}");
+        let picked = &draft.config.scenes[0].matches[index];
+        assert_eq!(picked.process.as_deref(), Some("explorer.exe"));
+        assert_eq!(picked.path, original.path, "拾取不应自动写路径");
+        assert_eq!(picked.title, original.title, "拾取不应自动写窗口标题");
+        assert_eq!(draft.config.scenes[0].matches[0], first_before, "不能影响第一条匹配");
+
+        let after = draft.config.clone();
+        for pick in [Pick::OwnWindow, Pick::NoWindow, Pick::Timeout, Pick::Cancelled] {
+            let (changed, message) = draft.apply_scene_pick(0, index, &pick);
+            assert!(!changed && message.contains("未改动"), "{pick:?}: {message}");
+            assert_eq!(draft.config, after, "失败/取消不应破坏原值");
+        }
+        let (changed, _) = draft.apply_scene_pick(9, 0, &Pick::Process { name: "x.exe".into(), path: None });
+        assert!(!changed);
+        assert_eq!(draft.config, after);
     }
 
     #[test]
