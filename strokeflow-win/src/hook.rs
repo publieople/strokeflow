@@ -24,8 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WindowFromPoint, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
     WM_XBUTTONUP,
@@ -111,8 +111,14 @@ pub fn pause_epoch() -> u64 {
 
 /// 配置改了：把新配置交给钩子线程；手势进行中的那一笔不受影响。
 pub fn reload(config: &Config) {
+    let next = config_of(config);
+    if let Ok(mut runtime) = RUNTIME.lock() {
+        if let Some(runtime) = runtime.as_mut() {
+            runtime.config = next.clone();
+        }
+    }
     if let Ok(mut pending) = PENDING.lock() {
-        *pending = Some(config_of(config));
+        *pending = Some(next);
     }
     let thread = HOOK_THREAD.load(Ordering::SeqCst);
     if thread != 0 {
@@ -123,6 +129,7 @@ pub fn reload(config: &Config) {
 }
 
 /// 钩子需要的配置。
+#[derive(Clone)]
 pub struct HookConfig {
     /// 要捕获的起手键
     pub triggers: Vec<TriggerKey>,
@@ -257,31 +264,222 @@ static TOTAL_NANOS: AtomicU64 = AtomicU64::new(0);
 static MAX_NANOS: AtomicU64 = AtomicU64::new(0);
 static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 
+/// 钩子的运行状态：托盘据此显示提示与「重试安装」入口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookStatus {
+    /// 还没启动过（隔离测试等不装钩子的模式）
+    Idle,
+    Starting,
+    Running,
+    Failed(String),
+    /// 钩子线程已经退出（消息循环结束或异常退出）
+    Stopped,
+}
+
+impl HookStatus {
+    /// 失败或已退出时用户需要看到提示，并能点重试。
+    pub fn needs_retry(&self) -> bool {
+        matches!(self, HookStatus::Failed(_) | HookStatus::Stopped)
+    }
+}
+
+#[derive(Debug)]
+struct StatusCell {
+    generation: u64,
+    status: HookStatus,
+}
+
+impl Default for StatusCell {
+    fn default() -> Self {
+        Self { generation: 0, status: HookStatus::Idle }
+    }
+}
+
+struct HookRuntime {
+    events: Sender<InputEvent>,
+    config: HookConfig,
+}
+
+/// 安装结果状态机：只接受当前代际的写入，退出不会覆盖安装失败。
+fn record_install_result(cell: &mut StatusCell, generation: u64, result: Result<(), String>) -> HookStatus {
+    if cell.generation == generation {
+        cell.status = match result {
+            Ok(()) => HookStatus::Running,
+            Err(message) => HookStatus::Failed(message),
+        };
+    }
+    cell.status.clone()
+}
+
+/// 钩子线程退出：运行中/启动中变成 Stopped；安装失败保持 Failed；旧代际不覆盖新状态。
+fn record_thread_exit(cell: &mut StatusCell, generation: u64) -> HookStatus {
+    if cell.generation == generation && matches!(cell.status, HookStatus::Starting | HookStatus::Running) {
+        cell.status = HookStatus::Stopped;
+    }
+    cell.status.clone()
+}
+
+static STATUS: Mutex<StatusCell> = Mutex::new(StatusCell { generation: 0, status: HookStatus::Idle });
+/// 最近一次 spawn/reload 的通道与配置：线程失败或退出后重试用。
+static RUNTIME: Mutex<Option<HookRuntime>> = Mutex::new(None);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn lock_status() -> std::sync::MutexGuard<'static, StatusCell> {
+    STATUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 当前钩子状态。
+pub fn status() -> HookStatus {
+    lock_status().status.clone()
+}
+
+fn set_install_result(generation: u64, result: Result<(), String>) -> HookStatus {
+    let status = {
+        let mut cell = lock_status();
+        record_install_result(&mut cell, generation, result)
+    };
+    crate::tray::refresh();
+    status
+}
+
+fn set_thread_exit(generation: u64) -> HookStatus {
+    let status = {
+        let mut cell = lock_status();
+        record_thread_exit(&mut cell, generation)
+    };
+    crate::tray::refresh();
+    status
+}
+
+/// 钩子线程退出时兜底更新状态并清掉线程号：正常结束、取消息失败或 panic 都走这里。
+struct ExitGuard {
+    generation: u64,
+    thread_id: u32,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        // 先清线程号再改状态：状态变成 Stopped 后才会允许重试，不会误清新线程的 ID
+        let _ = HOOK_THREAD.compare_exchange(self.thread_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        set_thread_exit(self.generation);
+    }
+}
+
 /// 装钩子并跑消息循环：低层钩子由装它的线程接收，那个线程必须取消息。
 pub fn spawn(events: Sender<InputEvent>, config: HookConfig) {
-    std::thread::Builder::new()
+    {
+        let mut runtime = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *runtime = Some(HookRuntime { events, config });
+    }
+    start_hook_thread();
+}
+
+/// 托盘菜单的「重试安装钩子」：只在失败或已退出时重新起线程。
+pub fn retry_install() -> bool {
+    if !status().needs_retry() {
+        return false;
+    }
+    start_hook_thread()
+}
+
+fn start_hook_thread() -> bool {
+    let (events, config) = {
+        let runtime = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match runtime.as_ref() {
+            Some(runtime) => (runtime.events.clone(), runtime.config.clone()),
+            None => return false,
+        }
+    };
+    let generation = {
+        let mut cell = lock_status();
+        if matches!(cell.status, HookStatus::Starting | HookStatus::Running) {
+            return false;
+        }
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+        cell.generation = generation;
+        cell.status = HookStatus::Starting;
+        generation
+    };
+    let spawned = std::thread::Builder::new()
         .name("strokeflow-hook".into())
-        .spawn(move || unsafe {
-            STATE.with(|state| *state.borrow_mut() = Some(State::new(events, config)));
-            HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
-            let module = GetModuleHandleW(PCWSTR::null()).expect("取模块句柄失败");
-            let instance = HINSTANCE(module.0);
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0)
-                .expect("安装鼠标钩子失败");
-            HOOK.store(hook.0 as usize, Ordering::SeqCst);
-            // 键盘钩子一直装着：热重载后可能要新设快捷键或打开 Windows 键触发，那时不能再等重启
-            let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0)
-                .expect("安装键盘钩子失败");
-            KEYBOARD_HOOK.store(keyboard.0 as usize, Ordering::SeqCst);
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).as_bool() {
-                if message.message == RELOAD_MESSAGE {
-                    take_pending();
-                }
+        .spawn(move || unsafe { run_hook_thread(events, config, generation) });
+    if let Err(error) = spawned {
+        let message = format!("启动钩子线程失败：{error}");
+        eprintln!("strokeflow: {message}");
+        set_install_result(generation, Err(message));
+        return false;
+    }
+    true
+}
+
+unsafe fn run_hook_thread(events: Sender<InputEvent>, config: HookConfig, generation: u64) {
+    STATE.with(|state| *state.borrow_mut() = Some(State::new(events, config)));
+    let thread_id = GetCurrentThreadId();
+    // 先建好线程消息队列，再公开线程号：之后 reload 的 PostThreadMessage 不会丢
+    let mut message = MSG::default();
+    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    HOOK_THREAD.store(thread_id, Ordering::SeqCst);
+    let _guard = ExitGuard { generation, thread_id };
+    // 线程启动前已经写入 PENDING 的配置先取走并立刻应用，避免重试/启动窗口丢更新
+    take_pending();
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() {
+            state.settle();
+        }
+    });
+    let instance = match GetModuleHandleW(PCWSTR::null()) {
+        Ok(module) => HINSTANCE(module.0),
+        Err(error) => {
+            let message = format!("取模块句柄失败：{error}");
+            eprintln!("strokeflow: {message}");
+            set_install_result(generation, Err(message));
+            return;
+        }
+    };
+    let (mouse, keyboard) = match install_hooks(instance) {
+        Ok(hooks) => hooks,
+        Err(message) => {
+            eprintln!("strokeflow: {message}");
+            set_install_result(generation, Err(message));
+            return;
+        }
+    };
+    HOOK.store(mouse.0 as usize, Ordering::SeqCst);
+    KEYBOARD_HOOK.store(keyboard.0 as usize, Ordering::SeqCst);
+    set_install_result(generation, Ok(()));
+    while GetMessageW(&mut message, None, 0, 0).as_bool() {
+        if message.message == RELOAD_MESSAGE {
+            take_pending();
+        }
+    }
+    uninstall();
+}
+
+/// 先装鼠标钩子再装键盘钩子；键盘失败时把已装的鼠标钩子卸掉。
+fn install_pair<M, K, E>(install_mouse: M, install_keyboard: K) -> Result<(HHOOK, HHOOK), String>
+where
+    M: FnOnce() -> Result<HHOOK, E>,
+    K: FnOnce() -> Result<HHOOK, E>,
+    E: std::fmt::Display,
+{
+    let mouse = install_mouse().map_err(|error| format!("安装鼠标钩子失败：{error}"))?;
+    match install_keyboard() {
+        Ok(keyboard) => Ok((mouse, keyboard)),
+        Err(error) => {
+            unsafe {
+                let _ = UnhookWindowsHookEx(mouse);
             }
-            uninstall();
-        })
-        .expect("启动钩子线程失败");
+            Err(format!("安装键盘钩子失败：{error}"))
+        }
+    }
+}
+
+unsafe fn install_hooks(instance: HINSTANCE) -> Result<(HHOOK, HHOOK), String> {
+    install_pair(
+        || SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0),
+        // 键盘钩子一直装着：热重载后可能要新设快捷键或打开 Windows 键触发，那时不能再等重启
+        || SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0),
+    )
 }
 
 /// 钩子线程收到重载消息：把新配置存进状态；手势进行中就等这一笔结束再换。
@@ -843,6 +1041,65 @@ mod tests {
         assert!(!begins_drag(true, 4.0, at(100.0, 100.0), at(102.0, 100.0)));
         // 超时后又移动：还原成普通拖拽
         assert!(begins_drag(true, 4.0, at(100.0, 100.0), at(200.0, 100.0)));
+    }
+
+    #[test]
+    fn a_failed_install_is_recorded_and_can_be_retried() {
+        let mut cell = StatusCell::default();
+        assert_eq!(cell.status, HookStatus::Idle);
+        assert!(!cell.status.needs_retry());
+
+        cell.generation = 1;
+        cell.status = HookStatus::Starting;
+        let message = "安装鼠标钩子失败：拒绝访问".to_string();
+        assert_eq!(
+            record_install_result(&mut cell, 1, Err(message.clone())),
+            HookStatus::Failed(message.clone())
+        );
+        assert!(cell.status.needs_retry());
+        // 失败后线程退出不会把 Failed 改写成 Stopped
+        assert_eq!(record_thread_exit(&mut cell, 1), HookStatus::Failed(message));
+
+        // 重试：新代际安装成功进入运行中
+        cell.generation = 2;
+        cell.status = HookStatus::Starting;
+        assert_eq!(record_install_result(&mut cell, 2, Ok(())), HookStatus::Running);
+        assert!(!cell.status.needs_retry());
+    }
+
+    #[test]
+    fn an_exited_hook_thread_is_noticed_and_old_generations_cannot_overwrite_it() {
+        let mut cell = StatusCell { generation: 3, status: HookStatus::Running };
+        assert_eq!(record_thread_exit(&mut cell, 3), HookStatus::Stopped);
+        assert!(cell.status.needs_retry());
+
+        // 旧代际的退出不能覆盖新代际的运行状态
+        cell.generation = 4;
+        cell.status = HookStatus::Running;
+        assert_eq!(record_thread_exit(&mut cell, 3), HookStatus::Running);
+    }
+
+    #[test]
+    fn install_failure_names_the_hook_and_unhooks_the_other() {
+        use std::cell::Cell;
+
+        let keyboard_called = Cell::new(false);
+        let mouse_failed = install_pair(
+            || -> Result<HHOOK, &str> { Err("拒绝访问") },
+            || {
+                keyboard_called.set(true);
+                Ok(HHOOK(std::ptr::null_mut()))
+            },
+        );
+        assert_eq!(mouse_failed.unwrap_err(), "安装鼠标钩子失败：拒绝访问");
+        assert!(!keyboard_called.get(), "鼠标钩子失败后不应再装键盘钩子");
+
+        let mouse = HHOOK(std::ptr::null_mut());
+        let keyboard_failed = install_pair(
+            || Ok::<HHOOK, &str>(mouse),
+            || -> Result<HHOOK, &str> { Err("键盘被占用") },
+        );
+        assert_eq!(keyboard_failed.unwrap_err(), "安装键盘钩子失败：键盘被占用");
     }
 
     #[test]

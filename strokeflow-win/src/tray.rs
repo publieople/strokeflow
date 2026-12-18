@@ -3,22 +3,23 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Duration;
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE,
-    IDI_APPLICATION, IMAGE_ICON, CS_DBLCLKS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WNDCLASSEXW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadIconW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON, CS_DBLCLKS,
+    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSEXW,
     WS_POPUP,
 };
 
@@ -36,6 +37,8 @@ const ID_PAUSE: usize = 1;
 const ID_SETTINGS: usize = 2;
 const ID_QUICK_START: usize = 3;
 const ID_EXIT: usize = 4;
+/// 钩子失败或线程退出后，菜单里多出来的重试入口。
+const ID_RETRY_HOOK: usize = 5;
 /// 设置界面要求提权：托盘线程自己弹 UAC 重新拉起，拉起成功才退出。
 const ELEVATE_MESSAGE: u32 = WM_APP + 3;
 /// 托盘「退出」/测试定时退出：先在后台和设置界面确认草稿，再决定是否真的退出。
@@ -54,6 +57,75 @@ pub enum TrayExit {
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOTKEY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Explorer 重启后广播的 TaskbarCreated 消息号；注册失败为 0。
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+/// 托盘图标添加失败后的重试定时器；同一个窗口上只用一个 ID。
+const RETRY_TIMER_ID: usize = 1;
+/// 首次添加图标失败后的有限次退避：1s / 3s / 10s，之后不再重试。
+const RETRY_DELAYS_MS: [u32; 3] = [1_000, 3_000, 10_000];
+static RETRY_STATE: Mutex<AddRetryState> = Mutex::new(AddRetryState { failures: 0 });
+
+/// 一次 NIM_ADD 的结果要怎么接着做。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddResult {
+    Added,
+    RetryIn(u32),
+    GaveUp,
+}
+
+/// 托盘图标添加的重试状态：成功清零，失败按固定间隔重试，超过上限就停。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AddRetryState {
+    failures: usize,
+}
+
+impl AddRetryState {
+    fn attempt<F: FnOnce() -> bool>(&mut self, add: F) -> AddResult {
+        if add() {
+            self.failures = 0;
+            return AddResult::Added;
+        }
+        match RETRY_DELAYS_MS.get(self.failures) {
+            Some(&delay) => {
+                self.failures += 1;
+                AddResult::RetryIn(delay)
+            }
+            None => AddResult::GaveUp,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// 收到 TaskbarCreated：重置重试计数并立即重加图标（带上当前提示）。
+fn on_taskbar_created<F: FnOnce() -> bool>(state: &mut AddRetryState, add: F) -> AddResult {
+    state.reset();
+    state.attempt(add)
+}
+
+/// 只有消息号和已注册的 TaskbarCreated 一致时才重加图标；注册失败（0）或其他消息不处理。
+fn handle_taskbar_created<F: FnOnce() -> bool>(
+    state: &mut AddRetryState,
+    message: u32,
+    registered: u32,
+    add: F,
+) -> Option<AddResult> {
+    if registered == 0 || message != registered {
+        return None;
+    }
+    Some(on_taskbar_created(state, add))
+}
+
+/// 窗口关闭/会话结束消息统一走正常退出流程；返回对消息的应答值。
+fn shutdown_reply(msg: u32) -> Option<isize> {
+    match msg {
+        WM_CLOSE => Some(0),
+        WM_QUERYENDSESSION => Some(1),
+        _ => None,
+    }
+}
 
 /// 菜单里的一项：文字加命令，或者一条分隔线。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,16 +134,22 @@ pub enum Item {
     Command { id: usize, label: String },
 }
 
-/// 托盘菜单的内容：四项，顺序与分隔线照 WGestures。
-pub fn items(paused: bool, hotkey: &[String]) -> Vec<Item> {
-    vec![
+/// 托盘菜单的内容：正常运行是四项，顺序与分隔线照 WGestures；钩子未运行时最上面多重试入口。
+pub fn items(paused: bool, hotkey: &[String], needs_hook_retry: bool) -> Vec<Item> {
+    let mut menu = Vec::new();
+    if needs_hook_retry {
+        menu.push(Item::Command { id: ID_RETRY_HOOK, label: "重试安装钩子".into() });
+        menu.push(Item::Separator);
+    }
+    menu.extend([
         Item::Command { id: ID_PAUSE, label: pause_label(paused, hotkey) },
         Item::Separator,
         Item::Command { id: ID_SETTINGS, label: "设置".into() },
         Item::Command { id: ID_QUICK_START, label: "快速入门".into() },
         Item::Separator,
         Item::Command { id: ID_EXIT, label: "退出".into() },
-    ]
+    ]);
+    menu
 }
 
 /// 暂停/继续那一项的文字：运行中显示「暂停」，暂停后显示「继续」，括号里是当前配置的快捷键。
@@ -124,15 +202,21 @@ pub fn on_event(event: u32) -> TrayAction {
     }
 }
 
-/// 悬停提示：暂停与否、是不是正在录手势一眼能看出来。
-fn tip_text(paused: bool) -> String {
-    if crate::record::recording() {
+/// 悬停提示：钩子没运行时优先提醒，其次录制中，再次暂停状态。
+fn tip_text_for(paused: bool, recording: bool, hook_needs_retry: bool) -> String {
+    if hook_needs_retry {
+        "strokeflow（钩子未运行，右键可重试）".into()
+    } else if recording {
         "strokeflow（录制中，手势已暂停）".into()
     } else if paused {
         "strokeflow（已暂停）".into()
     } else {
         "strokeflow".into()
     }
+}
+
+fn tip_text(paused: bool) -> String {
+    tip_text_for(paused, crate::record::recording(), hook::status().needs_retry())
 }
 
 /// 暂停状态变了：让托盘线程把悬停提示改成当前状态。快捷键与菜单都走这里。
@@ -180,7 +264,14 @@ pub fn run() -> TrayExit {
             ..Default::default()
         };
         RegisterClassExW(&class_info);
-        // 消息专用窗口：不显示、不进任务栏，只用来收托盘图标的消息
+        // 注册 TaskbarCreated：Explorer 重启后会广播它，托盘据此重加图标。
+        // 只有顶层窗口收得到广播，消息专用窗口（HWND_MESSAGE）收不到。
+        let taskbar_created_name = wide("TaskbarCreated");
+        TASKBAR_CREATED_MESSAGE.store(
+            RegisterWindowMessageW(PCWSTR(taskbar_created_name.as_ptr())),
+            Ordering::Relaxed,
+        );
+        // 不显示的顶层窗口：不进任务栏，只用来收托盘图标消息与系统广播
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class.as_ptr()),
@@ -190,7 +281,7 @@ pub fn run() -> TrayExit {
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(instance),
             None,
@@ -202,28 +293,7 @@ pub fn run() -> TrayExit {
         listen_for_elevate();
 
         // 托盘图标取自 exe 资源；进程按 PerMonitorV2 感知，SM_CXSMICON 已随系统 DPI 缩放。
-        let size = GetSystemMetrics(SM_CXSMICON);
-        // 资源里的托盘图标取不到时（图标没嵌进这个 exe）退回系统图标，不能因此不启动。
-        let icon = LoadImageW(
-            Some(instance),
-            PCWSTR(ICON_RESOURCE_ID as *const u16),
-            IMAGE_ICON,
-            size,
-            size,
-            LR_DEFAULTCOLOR,
-        )
-        .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).map(|icon| HANDLE(icon.0)).unwrap_or_default());
-        let data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: TRAY_MESSAGE,
-            hIcon: HICON(icon.0),
-            szTip: tip(&tip_text(hook::is_paused())),
-            ..Default::default()
-        };
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        attempt_add(hwnd);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -233,6 +303,7 @@ pub fn run() -> TrayExit {
 
         TRAY_WINDOW.store(0, Ordering::Relaxed);
         TRAY_THREAD.store(0, Ordering::SeqCst);
+        let data = icon_data(hwnd, HICON::default(), hook::is_paused());
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
     if TAKEOVER_EXIT.swap(false, Ordering::SeqCst) {
@@ -250,6 +321,26 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             TrayAction::Nothing => {}
         }
         return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == RETRY_TIMER_ID {
+        attempt_add(hwnd);
+        return LRESULT(0);
+    }
+    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        if let Ok(mut state) = lock_retry_state() {
+            if let Some(outcome) = handle_taskbar_created(&mut state, msg, taskbar_created, || add_icon(hwnd)) {
+                drop(state);
+                schedule_retry(hwnd, outcome);
+            }
+        }
+        return LRESULT(0);
+    }
+    if let Some(reply) = shutdown_reply(msg) {
+        // 安装器 CloseApplications / 关机用 WM_CLOSE / WM_QUERYENDSESSION 结束进程：
+        // 不能落到 DefWindowProc 只销毁窗口不退出消息循环，否则留下僵尸进程锁住 exe。
+        let _ = request_exit();
+        return LRESULT(reply);
     }
     if msg == REFRESH_MESSAGE {
         refresh_tip(hwnd);
@@ -326,7 +417,7 @@ fn listen_for_elevate() {
 unsafe fn show_menu(hwnd: HWND) {
     let hotkey = HOTKEY.lock().map(|slot| slot.clone()).unwrap_or_default();
     let menu: HMENU = CreatePopupMenu().expect("创建菜单失败");
-    for item in items(hook::is_paused(), &hotkey) {
+    for item in items(hook::is_paused(), &hotkey, hook::status().needs_retry()) {
         let added = match item {
             Item::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             Item::Command { id, label } => {
@@ -348,6 +439,9 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_SETTINGS => open_settings(false),
         ID_QUICK_START => open_settings(true),
+        ID_RETRY_HOOK => {
+            let _ = hook::retry_install();
+        }
         ID_EXIT => {
             let _ = request_exit();
         }
@@ -388,6 +482,70 @@ pub(crate) fn open_settings(quick_start: bool) {
     }
 }
 
+/// 托盘图标的完整数据：图标、回调消息与当前悬停提示。
+fn icon_data(hwnd: HWND, icon: HICON, paused: bool) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY_MESSAGE,
+        hIcon: icon,
+        szTip: tip(&tip_text(paused)),
+        ..Default::default()
+    }
+}
+
+/// 从 exe 资源取托盘图标；取不到时退回系统图标，不能因此不启动。
+unsafe fn load_tray_icon() -> HICON {
+    let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).map(|module| module.0).unwrap_or_default());
+    let size = GetSystemMetrics(SM_CXSMICON);
+    LoadImageW(
+        Some(instance),
+        PCWSTR(ICON_RESOURCE_ID as *const u16),
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR,
+    )
+    .map(|icon| HICON(icon.0))
+    .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
+}
+
+/// 添加托盘图标；返回 Shell_NotifyIconW 是否成功。
+unsafe fn add_icon(hwnd: HWND) -> bool {
+    let data = icon_data(hwnd, load_tray_icon(), hook::is_paused());
+    Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+}
+
+fn lock_retry_state() -> Result<std::sync::MutexGuard<'static, AddRetryState>, ()> {
+    RETRY_STATE.lock().map_err(|_| ())
+}
+
+/// 按结果安排下一次重试，或结束重试。
+unsafe fn schedule_retry(hwnd: HWND, outcome: AddResult) {
+    match outcome {
+        AddResult::RetryIn(delay) => {
+            SetTimer(Some(hwnd), RETRY_TIMER_ID, delay, None);
+        }
+        AddResult::Added => {
+            let _ = KillTimer(Some(hwnd), RETRY_TIMER_ID);
+        }
+        AddResult::GaveUp => {
+            let _ = KillTimer(Some(hwnd), RETRY_TIMER_ID);
+            eprintln!("strokeflow: 托盘图标添加失败，已停止重试");
+        }
+    }
+}
+
+/// 尝试添加托盘图标，失败时按退避计划安排重试。
+unsafe fn attempt_add(hwnd: HWND) {
+    let outcome = lock_retry_state()
+        .map(|mut state| state.attempt(|| add_icon(hwnd)))
+        .unwrap_or(AddResult::GaveUp);
+    schedule_retry(hwnd, outcome);
+}
+
 unsafe fn refresh_tip(hwnd: HWND) {
     let data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -397,7 +555,10 @@ unsafe fn refresh_tip(hwnd: HWND) {
         szTip: tip(&tip_text(hook::is_paused())),
         ..Default::default()
     };
-    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    // 提示刷新失败通常说明图标随 Explorer 重启丢了，直接走重加与重试
+    if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+        attempt_add(hwnd);
+    }
 }
 
 fn tip(text: &str) -> [u16; 128] {
@@ -426,7 +587,7 @@ mod tests {
     fn the_menu_has_the_four_wgestures_items_in_order() {
         let hotkey = names(&["ctrl", "shift", "alt", "w"]);
         assert_eq!(
-            items(false, &hotkey),
+            items(false, &hotkey, false),
             vec![
                 Item::Command { id: ID_PAUSE, label: "暂停 (Ctrl-Shift-Alt + W)".into() },
                 Item::Separator,
@@ -461,5 +622,71 @@ mod tests {
     fn the_tip_shows_the_pause_state() {
         assert_eq!(tip_text(false), "strokeflow");
         assert_eq!(tip_text(true), "strokeflow（已暂停）");
+    }
+
+    #[test]
+    fn a_stopped_hook_adds_a_retry_item_and_shows_the_warning_tip() {
+        let hotkey = names(&["ctrl", "alt", "w"]);
+        let menu = items(false, &hotkey, true);
+        assert_eq!(menu[0], Item::Command { id: ID_RETRY_HOOK, label: "重试安装钩子".into() });
+        assert_eq!(menu[1], Item::Separator);
+        assert!(menu.contains(&Item::Command { id: ID_PAUSE, label: "暂停 (Ctrl-Alt + W)".into() }));
+        assert!(menu.contains(&Item::Command { id: ID_SETTINGS, label: "设置".into() }));
+        assert!(menu.contains(&Item::Command { id: ID_EXIT, label: "退出".into() }));
+
+        assert_eq!(tip_text_for(false, false, true), "strokeflow（钩子未运行，右键可重试）");
+        assert_eq!(tip_text_for(true, true, true), "strokeflow（钩子未运行，右键可重试）");
+        assert_eq!(tip_text_for(false, true, false), "strokeflow（录制中，手势已暂停）");
+    }
+
+    #[test]
+    fn failed_adds_retry_with_backoff_and_stop_at_the_limit() {
+        let mut state = AddRetryState::default();
+        assert_eq!(state.attempt(|| false), AddResult::RetryIn(1_000));
+        assert_eq!(state.attempt(|| false), AddResult::RetryIn(3_000));
+        assert_eq!(state.attempt(|| false), AddResult::RetryIn(10_000));
+        assert_eq!(state.attempt(|| false), AddResult::GaveUp);
+        assert_eq!(state.attempt(|| false), AddResult::GaveUp);
+    }
+
+    #[test]
+    fn a_successful_add_resets_the_retry_budget() {
+        let mut state = AddRetryState::default();
+        assert_eq!(state.attempt(|| false), AddResult::RetryIn(1_000));
+        assert_eq!(state.attempt(|| true), AddResult::Added);
+        assert_eq!(state.attempt(|| false), AddResult::RetryIn(1_000));
+    }
+
+    #[test]
+    fn taskbar_created_only_reagrees_on_the_registered_broadcast_and_readds_with_current_tip() {
+        let mut state = AddRetryState::default();
+        for _ in 0..4 {
+            state.attempt(|| false);
+        }
+        // 注册失败（0）或消息号不匹配时不能误重加
+        assert_eq!(handle_taskbar_created(&mut state, 0xC001, 0, || true), None);
+        assert_eq!(handle_taskbar_created(&mut state, 0xC001, 0xC002, || true), None);
+        // 真实广播：重置失败计数并立即重加；重加仍失败则从 1s 重新退避
+        assert_eq!(
+            handle_taskbar_created(&mut state, 0xC001, 0xC001, || false),
+            Some(AddResult::RetryIn(1_000))
+        );
+        assert_eq!(
+            handle_taskbar_created(&mut state, 0xC001, 0xC001, || true),
+            Some(AddResult::Added)
+        );
+        assert_eq!(state, AddRetryState::default());
+
+        // 重加时使用当时的提示文本，而不是启动时的旧内容
+        let data = icon_data(HWND(std::ptr::null_mut()), HICON(std::ptr::null_mut()), true);
+        let len = data.szTip.iter().position(|&unit| unit == 0).unwrap_or(data.szTip.len());
+        assert_eq!(String::from_utf16_lossy(&data.szTip[..len]), tip_text(true));
+    }
+
+    #[test]
+    fn window_close_and_session_end_request_a_graceful_exit_without_destroying_the_window() {
+        assert_eq!(shutdown_reply(WM_CLOSE), Some(0));
+        assert_eq!(shutdown_reply(WM_QUERYENDSESSION), Some(1));
+        assert_eq!(shutdown_reply(WM_APP), None);
     }
 }
