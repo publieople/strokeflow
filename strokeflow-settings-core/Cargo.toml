@@ -9,7 +9,7 @@ description = "strokeflow 设置逻辑：读写配置、校验、备份、重启
 gesture-core = { path = "../gesture-core" }
 strokeflow-win = { path = "../strokeflow-win" }
 serde = { version = "1.0.230", features = ["derive"] }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
     "Win32_System_Com",
