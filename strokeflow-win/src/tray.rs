@@ -8,7 +8,7 @@ use std::time::Duration;
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -36,6 +36,8 @@ const ID_PAUSE: usize = 1;
 const ID_SETTINGS: usize = 2;
 const ID_QUICK_START: usize = 3;
 const ID_EXIT: usize = 4;
+/// 钩子失败或线程退出后，菜单里多出来的重试入口。
+const ID_RETRY_HOOK: usize = 5;
 /// 设置界面要求提权：托盘线程自己弹 UAC 重新拉起，拉起成功才退出。
 const ELEVATE_MESSAGE: u32 = WM_APP + 3;
 /// 托盘「退出」/测试定时退出：先在后台和设置界面确认草稿，再决定是否真的退出。
@@ -109,16 +111,22 @@ pub enum Item {
     Command { id: usize, label: String },
 }
 
-/// 托盘菜单的内容：四项，顺序与分隔线照 WGestures。
-pub fn items(paused: bool, hotkey: &[String]) -> Vec<Item> {
-    vec![
+/// 托盘菜单的内容：正常运行是四项，顺序与分隔线照 WGestures；钩子未运行时最上面多重试入口。
+pub fn items(paused: bool, hotkey: &[String], needs_hook_retry: bool) -> Vec<Item> {
+    let mut menu = Vec::new();
+    if needs_hook_retry {
+        menu.push(Item::Command { id: ID_RETRY_HOOK, label: "重试安装钩子".into() });
+        menu.push(Item::Separator);
+    }
+    menu.extend([
         Item::Command { id: ID_PAUSE, label: pause_label(paused, hotkey) },
         Item::Separator,
         Item::Command { id: ID_SETTINGS, label: "设置".into() },
         Item::Command { id: ID_QUICK_START, label: "快速入门".into() },
         Item::Separator,
         Item::Command { id: ID_EXIT, label: "退出".into() },
-    ]
+    ]);
+    menu
 }
 
 /// 暂停/继续那一项的文字：运行中显示「暂停」，暂停后显示「继续」，括号里是当前配置的快捷键。
@@ -171,15 +179,21 @@ pub fn on_event(event: u32) -> TrayAction {
     }
 }
 
-/// 悬停提示：暂停与否、是不是正在录手势一眼能看出来。
-fn tip_text(paused: bool) -> String {
-    if crate::record::recording() {
+/// 悬停提示：钩子没运行时优先提醒，其次录制中，再次暂停状态。
+fn tip_text_for(paused: bool, recording: bool, hook_needs_retry: bool) -> String {
+    if hook_needs_retry {
+        "strokeflow（钩子未运行，右键可重试）".into()
+    } else if recording {
         "strokeflow（录制中，手势已暂停）".into()
     } else if paused {
         "strokeflow（已暂停）".into()
     } else {
         "strokeflow".into()
     }
+}
+
+fn tip_text(paused: bool) -> String {
+    tip_text_for(paused, crate::record::recording(), hook::status().needs_retry())
 }
 
 /// 暂停状态变了：让托盘线程把悬停提示改成当前状态。快捷键与菜单都走这里。
@@ -373,7 +387,7 @@ fn listen_for_elevate() {
 unsafe fn show_menu(hwnd: HWND) {
     let hotkey = HOTKEY.lock().map(|slot| slot.clone()).unwrap_or_default();
     let menu: HMENU = CreatePopupMenu().expect("创建菜单失败");
-    for item in items(hook::is_paused(), &hotkey) {
+    for item in items(hook::is_paused(), &hotkey, hook::status().needs_retry()) {
         let added = match item {
             Item::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             Item::Command { id, label } => {
@@ -395,6 +409,9 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_SETTINGS => open_settings(false),
         ID_QUICK_START => open_settings(true),
+        ID_RETRY_HOOK => {
+            let _ = hook::retry_install();
+        }
         ID_EXIT => {
             let _ = request_exit();
         }
@@ -540,7 +557,7 @@ mod tests {
     fn the_menu_has_the_four_wgestures_items_in_order() {
         let hotkey = names(&["ctrl", "shift", "alt", "w"]);
         assert_eq!(
-            items(false, &hotkey),
+            items(false, &hotkey, false),
             vec![
                 Item::Command { id: ID_PAUSE, label: "暂停 (Ctrl-Shift-Alt + W)".into() },
                 Item::Separator,
@@ -575,6 +592,21 @@ mod tests {
     fn the_tip_shows_the_pause_state() {
         assert_eq!(tip_text(false), "strokeflow");
         assert_eq!(tip_text(true), "strokeflow（已暂停）");
+    }
+
+    #[test]
+    fn a_stopped_hook_adds_a_retry_item_and_shows_the_warning_tip() {
+        let hotkey = names(&["ctrl", "alt", "w"]);
+        let menu = items(false, &hotkey, true);
+        assert_eq!(menu[0], Item::Command { id: ID_RETRY_HOOK, label: "重试安装钩子".into() });
+        assert_eq!(menu[1], Item::Separator);
+        assert!(menu.contains(&Item::Command { id: ID_PAUSE, label: "暂停 (Ctrl-Alt + W)".into() }));
+        assert!(menu.contains(&Item::Command { id: ID_SETTINGS, label: "设置".into() }));
+        assert!(menu.contains(&Item::Command { id: ID_EXIT, label: "退出".into() }));
+
+        assert_eq!(tip_text_for(false, false, true), "strokeflow（钩子未运行，右键可重试）");
+        assert_eq!(tip_text_for(true, true, true), "strokeflow（钩子未运行，右键可重试）");
+        assert_eq!(tip_text_for(false, true, false), "strokeflow（录制中，手势已暂停）");
     }
 
     #[test]

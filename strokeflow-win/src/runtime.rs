@@ -88,6 +88,9 @@ pub fn run() -> ExitCode {
 
     hook::uninstall();
     hook::print_stats();
+    if let hook::HookStatus::Failed(message) = hook::status() {
+        eprintln!("strokeflow: 退出时钩子仍未安装成功：{message}");
+    }
     // 普通退出/重启：通知并等待设置窗口关闭、通道释放；
     // 提权接管时设置窗口必须留活，由新管理员进程发 reveal 重新显示。
     if should_shutdown_settings_ui(exit) {
