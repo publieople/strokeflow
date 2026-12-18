@@ -860,7 +860,6 @@ pub fn browse_exe() -> Result<Option<String>, String> {
 
 /// 「选择目录…」：用系统原生文件夹选择框选一个目录；用户取消返回 None。
 pub fn browse_folder() -> Result<Option<String>, String> {
-    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_CANCELLED;
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
@@ -886,7 +885,7 @@ pub fn browse_folder() -> Result<Option<String>, String> {
             .map_err(|error| format!("设置目录选择框标题失败（{error}）"))?;
     }
     if let Err(error) = unsafe { dialog.Show(Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())) } {
-        if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+        if error.code() == ERROR_CANCELLED.to_hresult() {
             return Ok(None);
         }
         return Err(format!("目录选择框失败（{error}）"));
