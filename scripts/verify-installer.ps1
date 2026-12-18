@@ -1,6 +1,7 @@
 #!/usr/bin/env pwsh
 # 隔离静默安装、升级覆盖、卸载保留配置的端到端验证。
-# 只在临时目录安装与卸载，不碰用户已安装实例；%APPDATA% 也重定向到临时目录。
+# 只在临时目录安装与卸载，不碰用户已安装实例；配置保留断言使用系统已知的 %APPDATA% 路径
+# （Inno 的 {userappdata} 走已知文件夹 API，不受 $env:APPDATA 影响），测试结束会清理本次写入的哨兵文件。
 # 用法：pwsh -File scripts/verify-installer.ps1 -SetupPath dist/strokeflow-gpui-setup-v0.1.1-x64.exe [-ExpectedVersion 0.1.1]
 
 param(
@@ -24,10 +25,15 @@ if (Test-Path -LiteralPath $workFull) { Remove-Item -LiteralPath $workFull -Recu
 New-Item -ItemType Directory -Path $workFull -Force | Out-Null
 
 $installDir = Join-Path $workFull 'install'
-$appDataRoot = Join-Path $workFull 'appdata'
-$sentinelDir = Join-Path $appDataRoot 'strokeflow'
+$userAppData = [Environment]::GetFolderPath('ApplicationData')
+if (-not $userAppData) { throw '无法取得当前用户的 %APPDATA% 目录' }
+$sentinelDir = Join-Path $userAppData 'strokeflow'
 $sentinel = Join-Path $sentinelDir 'config.toml'
 $sentinelText = '# sentinel config kept by uninstall test'
+if (Test-Path -LiteralPath $sentinel) {
+    throw "检测到现有用户配置 $sentinel，隔离安装验证要求干净环境，拒绝覆盖；请在干净的 CI runner 中运行"
+}
+$sentinelDirExisted = Test-Path -LiteralPath $sentinelDir
 New-Item -ItemType Directory -Path $sentinelDir -Force | Out-Null
 Set-Content -LiteralPath $sentinel -Value $sentinelText -Encoding utf8
 
@@ -87,17 +93,21 @@ function Assert-InstalledFiles {
 function Assert-UninstallEntry {
     $entry = Get-UninstallEntry
     if (-not $entry) { throw "缺少卸载注册项 $uninstallKeyName" }
-    if ($entry.DisplayName -ne 'strokeflow') { throw "卸载项 DisplayName 异常：$($entry.DisplayName)" }
+    # Inno Setup 未设置 UninstallDisplayName 时默认显示 `AppName version AppVersion`
+    $expectedDisplayName = if ($ExpectedVersion) { "strokeflow version $ExpectedVersion" } else { 'strokeflow version ' }
+    if ($ExpectedVersion) {
+        if ($entry.DisplayName -ne $expectedDisplayName) {
+            throw "卸载项 DisplayName 异常：$($entry.DisplayName)，期望 $expectedDisplayName"
+        }
+    } elseif (-not ([string]$entry.DisplayName).StartsWith($expectedDisplayName, [System.StringComparison]::Ordinal)) {
+        throw "卸载项 DisplayName 异常：$($entry.DisplayName)，期望以 '$expectedDisplayName' 开头"
+    }
     if ($ExpectedVersion -and $entry.DisplayVersion -ne $ExpectedVersion) {
         throw "卸载项 DisplayVersion 是 $($entry.DisplayVersion)，期望 $ExpectedVersion"
     }
 }
 
-$originalAppData = $env:APPDATA
 try {
-    # 安装器与卸载器都看不到真实的 %APPDATA%，配置保留断言只作用于临时目录
-    $env:APPDATA = $appDataRoot
-
     Install-Strokeflow '首次安装'
     Assert-InstalledFiles
     Assert-UninstallEntry
@@ -149,5 +159,10 @@ try {
 
     Write-Host "installer verification ok: $setup"
 } finally {
-    $env:APPDATA = $originalAppData
+    if (Test-Path -LiteralPath $sentinel) { Remove-Item -LiteralPath $sentinel -Force }
+    if (-not $sentinelDirExisted -and (Test-Path -LiteralPath $sentinelDir)) {
+        if (@(Get-ChildItem -LiteralPath $sentinelDir -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $sentinelDir -Force
+        }
+    }
 }

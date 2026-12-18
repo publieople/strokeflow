@@ -19,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON, CS_DBLCLKS,
     LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+    WM_CLOSE, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSEXW,
+    WS_POPUP,
 };
 
 use crate::hook;
@@ -102,6 +103,28 @@ impl AddRetryState {
 fn on_taskbar_created<F: FnOnce() -> bool>(state: &mut AddRetryState, add: F) -> AddResult {
     state.reset();
     state.attempt(add)
+}
+
+/// 只有消息号和已注册的 TaskbarCreated 一致时才重加图标；注册失败（0）或其他消息不处理。
+fn handle_taskbar_created<F: FnOnce() -> bool>(
+    state: &mut AddRetryState,
+    message: u32,
+    registered: u32,
+    add: F,
+) -> Option<AddResult> {
+    if registered == 0 || message != registered {
+        return None;
+    }
+    Some(on_taskbar_created(state, add))
+}
+
+/// 窗口关闭/会话结束消息统一走正常退出流程；返回对消息的应答值。
+fn shutdown_reply(msg: u32) -> Option<isize> {
+    match msg {
+        WM_CLOSE => Some(0),
+        WM_QUERYENDSESSION => Some(1),
+        _ => None,
+    }
 }
 
 /// 菜单里的一项：文字加命令，或者一条分隔线。
@@ -306,11 +329,18 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
     if taskbar_created != 0 && msg == taskbar_created {
         if let Ok(mut state) = lock_retry_state() {
-            let outcome = on_taskbar_created(&mut state, || add_icon(hwnd));
-            drop(state);
-            schedule_retry(hwnd, outcome);
+            if let Some(outcome) = handle_taskbar_created(&mut state, msg, taskbar_created, || add_icon(hwnd)) {
+                drop(state);
+                schedule_retry(hwnd, outcome);
+            }
         }
         return LRESULT(0);
+    }
+    if let Some(reply) = shutdown_reply(msg) {
+        // 安装器 CloseApplications / 关机用 WM_CLOSE / WM_QUERYENDSESSION 结束进程：
+        // 不能落到 DefWindowProc 只销毁窗口不退出消息循环，否则留下僵尸进程锁住 exe。
+        let _ = request_exit();
+        return LRESULT(reply);
     }
     if msg == REFRESH_MESSAGE {
         refresh_tip(hwnd);
@@ -628,18 +658,35 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_created_resets_retries_and_readds_the_icon_with_the_current_tip() {
+    fn taskbar_created_only_reagrees_on_the_registered_broadcast_and_readds_with_current_tip() {
         let mut state = AddRetryState::default();
         for _ in 0..4 {
             state.attempt(|| false);
         }
-        assert_eq!(on_taskbar_created(&mut state, || false), AddResult::RetryIn(1_000));
-        assert_eq!(on_taskbar_created(&mut state, || true), AddResult::Added);
+        // 注册失败（0）或消息号不匹配时不能误重加
+        assert_eq!(handle_taskbar_created(&mut state, 0xC001, 0, || true), None);
+        assert_eq!(handle_taskbar_created(&mut state, 0xC001, 0xC002, || true), None);
+        // 真实广播：重置失败计数并立即重加；重加仍失败则从 1s 重新退避
+        assert_eq!(
+            handle_taskbar_created(&mut state, 0xC001, 0xC001, || false),
+            Some(AddResult::RetryIn(1_000))
+        );
+        assert_eq!(
+            handle_taskbar_created(&mut state, 0xC001, 0xC001, || true),
+            Some(AddResult::Added)
+        );
         assert_eq!(state, AddRetryState::default());
 
         // 重加时使用当时的提示文本，而不是启动时的旧内容
         let data = icon_data(HWND(std::ptr::null_mut()), HICON(std::ptr::null_mut()), true);
         let len = data.szTip.iter().position(|&unit| unit == 0).unwrap_or(data.szTip.len());
         assert_eq!(String::from_utf16_lossy(&data.szTip[..len]), tip_text(true));
+    }
+
+    #[test]
+    fn window_close_and_session_end_request_a_graceful_exit_without_destroying_the_window() {
+        assert_eq!(shutdown_reply(WM_CLOSE), Some(0));
+        assert_eq!(shutdown_reply(WM_QUERYENDSESSION), Some(1));
+        assert_eq!(shutdown_reply(WM_APP), None);
     }
 }

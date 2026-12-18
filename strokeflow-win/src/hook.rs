@@ -24,8 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WindowFromPoint, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
     WM_XBUTTONUP,
@@ -351,13 +351,16 @@ fn set_thread_exit(generation: u64) -> HookStatus {
     status
 }
 
-/// 钩子线程退出时兜底更新状态：正常结束、取消息失败或 panic 都走这里。
+/// 钩子线程退出时兜底更新状态并清掉线程号：正常结束、取消息失败或 panic 都走这里。
 struct ExitGuard {
     generation: u64,
+    thread_id: u32,
 }
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
+        // 先清线程号再改状态：状态变成 Stopped 后才会允许重试，不会误清新线程的 ID
+        let _ = HOOK_THREAD.compare_exchange(self.thread_id, 0, Ordering::SeqCst, Ordering::SeqCst);
         set_thread_exit(self.generation);
     }
 }
@@ -411,8 +414,19 @@ fn start_hook_thread() -> bool {
 
 unsafe fn run_hook_thread(events: Sender<InputEvent>, config: HookConfig, generation: u64) {
     STATE.with(|state| *state.borrow_mut() = Some(State::new(events, config)));
-    HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
-    let _guard = ExitGuard { generation };
+    let thread_id = GetCurrentThreadId();
+    // 先建好线程消息队列，再公开线程号：之后 reload 的 PostThreadMessage 不会丢
+    let mut message = MSG::default();
+    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    HOOK_THREAD.store(thread_id, Ordering::SeqCst);
+    let _guard = ExitGuard { generation, thread_id };
+    // 线程启动前已经写入 PENDING 的配置先取走并立刻应用，避免重试/启动窗口丢更新
+    take_pending();
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() {
+            state.settle();
+        }
+    });
     let instance = match GetModuleHandleW(PCWSTR::null()) {
         Ok(module) => HINSTANCE(module.0),
         Err(error) => {
@@ -433,7 +447,6 @@ unsafe fn run_hook_thread(events: Sender<InputEvent>, config: HookConfig, genera
     HOOK.store(mouse.0 as usize, Ordering::SeqCst);
     KEYBOARD_HOOK.store(keyboard.0 as usize, Ordering::SeqCst);
     set_install_result(generation, Ok(()));
-    let mut message = MSG::default();
     while GetMessageW(&mut message, None, 0, 0).as_bool() {
         if message.message == RELOAD_MESSAGE {
             take_pending();
