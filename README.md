@@ -22,6 +22,16 @@
 - **轨迹与 DPI**：嵌入 PerMonitorV2 DPI 清单，轨迹线宽按每笔起手所在显示器的有效 DPI 缩放，白边总宽始终比彩线宽 4 物理像素。
 - **自动更新检查**：关于页只查询公开仓库的正式 GitHub Release，不发送本地数据，不静默下载或安装；离线、超时或限流时只显示提示。
 
+## 界面预览
+
+> 以下截图取自 v0.1.2 发行构建，使用隔离的默认配置在独立设置窗口中截取，不包含个人配置与数据。
+
+| 手势（列表与规则编辑） | 触发角与摩擦边 |
+| --- | --- |
+| ![手势页](docs/images/readme/gestures.png) | ![触发角与摩擦边页](docs/images/readme/screen-edges.png) |
+| **快速入门** | **测试页（只匹配，不执行动作）** |
+| ![快速入门页](docs/images/readme/quickstart.png) | ![测试页](docs/images/readme/test.png) |
+
 ## 快速开始
 
 ### 下载
@@ -109,7 +119,7 @@ CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含�
 | `installer` | Inno Setup 安装脚本 |
 | `scripts` | 打包、版本检查、PE 导入检查与安装器验证脚本 |
 | `icons` | 原创矢量图标与导出的 PNG/ICO |
-| `docs` | 真人复测清单 |
+| `docs` | 真人复测清单与 README 截图 |
 | `vendor` | 本地 vendored 的 `gpui_platform_windows` 平台层（经 workspace patch 覆盖） |
 
 ## 许可与致谢
