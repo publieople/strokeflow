@@ -1,73 +1,119 @@
-# strokeflow
+# <img src="icons/png/strokeflow-128.png" alt="" width="44" align="absmiddle"> strokeflow
 
-Windows 上的全局鼠标手势软件：按住鼠标键拖出一段轨迹，松开就执行对应的动作（复制、粘贴、前进后退、窗口操作、跑命令行……）。当前只实现了 Windows 后端。
+**Windows 上的全局鼠标手势工具**：按住鼠标键划出一段方向轨迹，松开即执行对应动作（复制、粘贴、前进后退、窗口操作、命令行等）。
 
-发行包包含两个程序（放在同一目录）：`strokeflow.exe` 常驻托盘并处理手势，`strokeflow-gpui.exe` 是 GPUI 原生设置窗口（`--quick-start` 直接打开快速入门页），不依赖 WebView2。常驻进程启动时会预热一个隐藏的 GPUI 设置窗口（`--resident`），托盘右键四项（暂停/继续、设置、快速入门、退出）、左键双击与再次启动程序都经本地 IPC 显隐同一扇窗口并切换页面；引擎预热的常驻窗口关闭只隐藏，用户直接打开且没有常驻引擎时关窗正常退出进程。常驻进程退出或重启时设置窗口与通道一起优雅关闭；隐藏窗口里有未保存草稿时，退出/重启/提权/关窗都会先显示窗口确认（保存/放弃/取消），所有取消、保存失败、重复关闭等路径都会结束或恢复握手，干净退出不弹窗不额外等待。选项「以管理员身份运行」等待 UAC 时窗口保持打开并显示进度，批准后新管理员进程接管并自动恢复原页面显示「已提权」，不再静默关窗。
+<p>
+  <a href="https://github.com/publieople/strokeflow/actions/workflows/ci.yml"><img src="https://github.com/publieople/strokeflow/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="https://github.com/publieople/strokeflow/releases/latest"><img src="https://img.shields.io/github/v/release/publieople/strokeflow?label=release&color=2f6feb" alt="GitHub release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/publieople/strokeflow?label=license&color=blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4" alt="Platform: Windows x64">
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1"></a>
+</p>
 
-## 功能
+当前版本 **v0.1.2**，仅提供 Windows（x64）后端。设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
-- 全局手势识别：方向序列 + 修饰键 + 作用范围（全局 / 指定应用 / 场景）。
-- 触发角与摩擦边：按 WGestures 1.8.x 行为独立重写；出厂默认 4 个触发角（左下开始、左上切换任务、右上任务视图、右下显示桌面）与 2 条摩擦边（左控制面板、右任务管理器），上/下摩擦边安全默认为「什么也不做」（不自动锁屏/关机），可逐项改动作/停用/恢复默认，已有配置不会被改写；暂停、全屏自动禁用、命中固定黑名单场景、录制中以及任意鼠标键（含 X1/X2）按下时均隔离，旧配置或旧代际的边角事件会被引擎丢弃；按光标所在显示器的有效 DPI 与屏幕矩形处理多显示器。
-- 动作类型 8 种：按键序列、发送文本、命令行、窗口操作、启动应用、网页搜索、音量、任务切换。
-- GPUI 设置界面包含手势、场景、触发角与摩擦边、选项、测试、导入导出、关于、快速入门八页：
-  - 触发角与摩擦边页可设置两个总开关，在屏外四边直线与四角圆弧轮廓上点选槽位并在下方编辑 8 类动作或「什么也不做」，可恢复默认（确认后只进草稿），并遵循暂停/全屏禁用/黑名单场景/录制隔离；
-  - 手势页按场景分组折叠，可搜索名称/方向/起手键/修饰键/场景/动作，支持排序、场景筛选、同组拖动调序（顺序模式且无搜索时，单场景筛选下仍可组内拖动）、行内改名、复制删除、恢复默认（确认后进草稿可放弃）与完整规则编辑；
-  - 场景页独立管理全部自定义场景，并固定显示内置「黑名单场景」（可查看、增删多个进程名并随配置保存，旧名单无损迁移）：改名、拖动行或用上移/下移调序（保存重开保留顺序，黑名单固定项不参与）、单独启停、删除（确认后连同名下规则只进草稿）、多匹配增删（进程名/完整路径/窗口标题）、打开程序文件夹、复制配置、冲突内联；
-  - 录制改为「正在录制手势」弹窗：点击「新增 / 重录这条」即进入，松开只预览、可连续画、最后一笔为准、不超时，点「保存录制」才写入草稿；取消/关窗/聚焦窗口按 Esc 作废；
-  - 首次真实启动自动弹出 7 步新手引导（可跳过/上一步/下一步/完成，Esc 跳过，之后可从快速入门或选项重看）；完成/跳过状态存配置旁 `onboarding.state`，不进 config.toml、导入导出不影响；副本/自检/测试/不抢焦点启动不弹；
-  - 手势页与场景页支持右键跨页跳转：手势右键定位到场景页对应场景/匹配，场景右键跳到手势页按该场景筛选并定位首条或保留选中；空场景/全局手势/搜索隐藏有明确提示，跳转保留草稿、搜索与选择；
-  - 动效统一：侧栏选中指示条滑动、页面转场、弹窗进出场、下拉展开、开关弹簧、列表悬停/按下/新增删除反馈、状态条与向导转场，遵循系统减少动态效果；
-  - 测试页只匹配不执行动作，试画按实际命中取色；
-  - 导入配置先预览再确认，保留本机开机自启两项；导出为 .toml；写盘前先备份；
-  - 选项页含一次性提权四类反馈、开机自启提权（默认关）、参数与显示设置；
-  - 统一视觉系统：深蓝灰分层底色 + 钴蓝强调（浅/深两套），侧栏与关于页使用仓库原钴蓝彗尾剪影，全站统一线性描边图标、排版、留白与按钮层级；手势列表固定列宽，操作按钮始终占位、仅悬停/选中显示，选中不再挤动内容；方向手势用连续折线（起点圈 + 终点箭头）显示轨迹并保留完整方向序列，无方向手势直接显示「右键 + 滚轮前 / 左键按下」等真实组合；场景筛选为可展开的完整场景菜单，动作类型色标与值分开显示；宽/中/窄窗口自适应（窄窗单栏列表/详情），长文本截断并保留全文查看与复制；深/浅两套配色均校对正常、选中与停用态；
-  - 连贯动效：换页、侧栏选中、列表悬停/选中与详情联动、分组展开、搜索/场景筛选计数、场景页详情、录制弹窗预览与呼吸指示、开关高亮、弹窗与状态条反馈，快速连续操作可中断不闪烁，闲置不持续重绘，并跟随系统「减少动态效果」设置（不新增配置项）；
-  - 指定应用规则保存重开保持原有作用范围，热重载失败在窗口顶部显示错误横幅；
-  - 配置读取失败时以安全空配置打开可见恢复界面（重新读取 / 从有效备份恢复 / 用默认配置覆盖 / 打开配置文件夹），不覆盖损坏文件且不按空配置改写系统开机自启；恢复时保留已有良好 `.bak`，损坏原件另存为不重名的 `config.toml.conflict-*`，读失败或确认期间外部变化会阻止覆盖并要求重新读取；写入草稿与磁盘基线取自同一版本，普通保存、退出保存与导入写盘前都会即时核实磁盘，覆盖确认后磁盘再次变化会要求重新确认；导入后同步清理边角待处理状态并更新基线；弹窗支持 Enter 确认 / Esc 取消。
-  - 关于页显示版本与更新状态，可手动检查或关闭启动时自动检查；只查询公开仓库 `publieople/strokeflow` 的正式 GitHub Release，不发送本地数据、不静默下载或安装，离线/超时/未发布均有准确提示；副本、隔离或自检模式不自动联网。
-- 配置在 `%APPDATA%\strokeflow\config.toml`，常驻进程热重载，保存后立即生效；失败原因写入 `config.toml.reload-error` 并在设置窗口顶部提示。
-- 常驻程序嵌入 PerMonitorV2 DPI 清单，轨迹覆盖层彩色线宽按每笔起手所在显示器的有效 DPI 缩放，白边总宽始终比彩线宽 4 物理像素（左右各 2 像素，与 WGestures 实际画笔参数一致；混合 DPI 多显示器实机效果尚待复测）。
-- 托盘菜单：暂停/继续（含当前快捷键）、设置、快速入门、退出；左键双击打开设置。
-- 支持以管理员身份运行、开机自启（可开机即提权）、按应用禁用。
+## 功能概览
 
-## 构建与运行
+- **全局手势**：方向序列 + 修饰键 + 作用范围（全局 / 指定应用 / 场景），内置 66 条默认手势（全局 52 条 + 应用场景 14 条），支持 8 类动作：按键序列、发送文本、命令行、窗口操作、启动应用、网页搜索、音量、任务切换。
+- **触发角与摩擦边**：默认 4 个触发角（左下开始、左上切换任务、右上任务视图、右下显示桌面）与左/右摩擦边（控制面板、任务管理器）；上/下摩擦边默认「什么也不做」，不会自动锁屏或关机。按 WGestures 1.8.x 行为独立重写，未复用其 GPL 源码或结构。
+- **原生设置界面**：手势、场景、触发角与摩擦边、选项、测试、导入导出、关于、快速入门共八页；支持草稿保存/放弃、录制弹窗、搜索排序、拖动调序、行内改名、跨页右键跳转、7 步新手引导与统一动效。
+- **常驻与托盘**：托盘提供暂停/继续、设置、快速入门、退出，左键双击打开设置；设置窗口由常驻进程预热，经本地 IPC 热开且单实例，有未保存草稿时退出/重启/提权/关窗先确认。
+- **配置与数据保护**：配置位于 `%APPDATA%\strokeflow\config.toml`；写盘前备份为 `config.toml.bak` 并原子替换；导入先预览再确认，保留本机开机自启两项；配置损坏时以安全空配置打开恢复界面，不覆盖损坏文件。
+- **轨迹与 DPI**：嵌入 PerMonitorV2 DPI 清单，轨迹线宽按每笔起手所在显示器的有效 DPI 缩放，白边总宽始终比彩线宽 4 物理像素。
+- **自动更新检查**：关于页只查询公开仓库的正式 GitHub Release，不发送本地数据，不静默下载或安装；离线、超时或限流时只显示提示。
 
-工具链固定在 `rust-toolchain.toml` 的 `1.100.1`（CI 用同一版本）；PowerShell 脚本要求 PowerShell 7。
+## 快速开始
+
+### 下载
+
+正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.1.2 提供：
+
+| 方式 | 文件 | 说明 |
+| --- | --- | --- |
+| 安装版 | [strokeflow-gpui-setup-v0.1.2-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.1.2/strokeflow-gpui-setup-v0.1.2-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
+| 便携版 | [strokeflow-gpui-v0.1.2-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.1.2/strokeflow-gpui-v0.1.2-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
+| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.1.2/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
+
+### 运行
+
+发行版包含两个同目录程序：
+
+| 程序 | 作用 |
+| --- | --- |
+| `strokeflow.exe` | 常驻托盘，负责全局手势、触发角与摩擦边、动作执行 |
+| `strokeflow-gpui.exe` | GPUI 设置窗口；`--quick-start` 直接打开快速入门页 |
+
+1. 安装版按向导完成安装（开始菜单有 **strokeflow** 与 **strokeflow 设置**）；便携版解压到任意目录。
+2. 运行 `strokeflow.exe`，任务栏右下角出现托盘图标。
+3. 托盘菜单「设置」或左键双击托盘图标打开设置窗口；也可直接运行 `strokeflow-gpui.exe` 编辑配置。
+4. 首次运行在 `%APPDATA%\strokeflow\config.toml` 生成默认配置；已有配置不会被自动改写。
+5. 卸载安装版或删除便携目录不会删除 `%APPDATA%\strokeflow` 里的个人配置。
+
+更多操作说明（录制、快捷键录入、导入导出、提权与开机自启等）见 [USAGE.md](USAGE.md)。
+
+## 设置界面
+
+| 页面 | 主要能力 |
+| --- | --- |
+| **手势** | 按场景分组折叠，搜索名称/方向/起手键/修饰键/场景/动作，排序、场景筛选、同组拖动调序、行内改名、复制删除、恢复默认与完整规则编辑 |
+| **场景** | 管理自定义场景与固定「黑名单场景」，增删进程名/完整路径/窗口标题匹配，启停、调序、复制配置、打开程序目录与冲突检查 |
+| **触发角与摩擦边** | 在屏外四边直线与四角圆弧轮廓上点选槽位，编辑 8 类动作或「什么也不做」，两个总开关与恢复默认 |
+| **选项** | 管理员身份运行与 UAC 反馈、开机自启（含提权自启）、暂停快捷键、识别/显示参数、新手引导 |
+| **测试** | 只匹配不执行动作；试画一笔、点击方向按钮或模拟进程/路径/窗口标题，查看命中或并列冲突 |
+| **导入导出** | 导入 .toml 先预览摘要与校验问题再确认，保留本机开机自启两项；导出当前草稿，写盘前备份 |
+| **关于** | 显示版本与更新状态，手动检查或关闭启动时自动检查，前往官方发布页 |
+| **快速入门** | 图文速查与默认手势说明，可重新打开 7 步新手引导 |
+
+## 构建与测试
+
+工具链固定在 `rust-toolchain.toml` 的 **Rust 1.100.1**（CI 使用同一版本）；PowerShell 脚本要求 PowerShell 7。
 
 ```powershell
-cargo build --workspace                 # 全量构建
-cargo test --workspace                  # 全量测试
-cargo run -p strokeflow-win             # 开发用常驻进程（托盘 + 手势）
-cargo run -p strokeflow-settings-gpui -- --settings  # 打开 GPUI 设置窗口
+cargo build --workspace                         # 全量构建
+cargo test --workspace                          # 全量测试
+cargo test -p strokeflow-settings-gpui headless # 无窗口界面回归
+cargo run -p strokeflow-win                     # 开发用常驻进程（托盘 + 手势）
+cargo run -p strokeflow-settings-gpui -- --settings # 打开 GPUI 设置窗口
 ```
 
-打包：
+打包与发布：
 
-- 便携版：`pwsh -File scripts/package-gpui.ps1`，产出含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` 的 zip（`dist/` 下）。
-- 安装版：用 Inno Setup 6 编译 `installer/strokeflow-gpui.iss`（本地/CI 固定官方 6.7.4、隔离解压，不全局安装），产出 `strokeflow-gpui-setup-v<版本>-x64.exe`；安装器沿用旧版单 exe 安装包的 AppId，设计为可覆盖升级并清理旧双 exe 残留文件（`strokeflow-win.exe`、`strokeflow-settings.exe`），不递归删除安装目录里的其他文件，卸载不碰 `%APPDATA%\strokeflow`。真实安装/升级/卸载流程尚未自动化验证。
+- 便携版：`pwsh -File scripts/package-gpui.ps1`，在 `dist/` 下产出含两个 exe、`USAGE.md`、`LICENSE` 的 zip。
+- 安装版：用 Inno Setup 6.7.4 编译 `installer/strokeflow-gpui.iss`（CI 隔离下载固定版本，不全局安装），产出 `strokeflow-gpui-setup-v<版本>-x64.exe`。
+- 版本一致性检查：`pwsh -File scripts/check-versions.ps1`；推 `v*` 标签触发 Release 工作流，自动测试、打包、校验产物并创建 GitHub Release。
+
+CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含工作流静态检查、发布路径四个 crate 的测试、打包与隔离静默安装/升级/卸载验证；发布流程见 [`.github/workflows/release.yml`](.github/workflows/release.yml)。
 
 ## 已知边界
 
-- 触发角与摩擦边按 WGestures 1.8.x 行为独立实现，未搬用其 GPL 源码或结构；底边摩擦距离修复了原实现混用绝对坐标的缺陷。
-- 真实鼠标回调手感、物理托盘点击、真实键鼠、真机混合 DPI 多显示器、真实安装/升级/卸载及 UAC 提权流程尚未自动验证，需要按 [USAGE.md](USAGE.md) 人工复测；更新检查依赖 GitHub 公开 API，离线或限流时仅提示。
+- **平台**：目前仅实现 Windows（x64）后端；识别、动作与配置模型在 `gesture-core` 中与平台解耦。
+- **真人交互尚未全部验证**：真实鼠标回调手感、物理托盘点击与 Explorer 重启自愈、钩子安装失败与重试、真实键鼠操作、UAC 提权、真实安装/升级/卸载流程仍需实机确认；自动测试覆盖逻辑、隔离配置与无窗口界面回归。复测步骤见 [docs/manual-checklist.md](docs/manual-checklist.md)。
+- **多显示器与混合 DPI**：已做单显示器验证与单元测试；不同缩放比例屏幕之间跨屏画手势、提示框与边角触发位置、以及混合 DPI 下的轨迹线宽/白边效果尚待真机复测。
+- **位置相关兼容边界**：触发角与摩擦边按 WGestures 1.8.x 行为独立重写；修复了原实现底边摩擦距离混用绝对坐标的缺陷。边缘厚度按逻辑像素 × 所在显示器 DPI 缩放，换向位移、离开距离、角落排除与触发角阈值按物理像素计算。上/下摩擦边默认「什么也不做」是有意的安全差异；WGestures 本身无可调热区/灵敏度配置，本版也不新增。
+- **更新检查**：依赖 GitHub 公开 API；离线、超时、限流或正式版本不可查时只显示提示，不自动重试、下载或安装；使用配置副本、隔离或自检模式时不自动联网。
+- **安装与升级**：安装器设计为覆盖升级并清理旧双 exe 残留文件，不递归删除安装目录中的其他文件；真实安装/升级/卸载流程尚未经过完整的真人验证。
+- **配置恢复**：配置损坏或无法读取时不覆盖原文件，损坏原件另存为不重名的 `config.toml.conflict-*`，已有 `config.toml.bak` 保持原样。
 
-用户使用说明见 [USAGE.md](USAGE.md)，版本说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
+历史变更见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
 ## 目录结构
 
 | 目录 | 作用 |
-|---|---|
+| --- | --- |
 | `gesture-core` | 手势、动作、配置的数据模型与识别逻辑，不依赖平台 |
-| `strokeflow-win` | Windows 后端：鼠标钩子、轨迹覆盖层、动作执行、托盘、提权与开机自启 |
+| `strokeflow-win` | Windows 后端：鼠标/键盘钩子、轨迹覆盖层、动作执行、托盘、提权与开机自启 |
 | `strokeflow-settings-core` | 设置界面共用逻辑：读写配置、校验、录制会话、导入导出、权限查询 |
 | `strokeflow-settings-gpui` | GPUI 设置界面（当前发行版使用） |
-| `strokeflow-settings-iced` | 旧版 Iced 设置界面，仅留作开发对照，发行包不再包含 |
-| `strokeflow-settings` | 旧的 Tauri 2 设置界面，**仅供开发期对照**，发行包不再包含 |
-| `installer` | Inno Setup 脚本 |
-| `scripts` | 打包脚本 |
+| `strokeflow-settings-iced` | 旧版 Iced 设置界面，仅留作开发对照，发行包不包含 |
+| `strokeflow-settings` | 旧的 Tauri 2 设置界面，仅供开发期对照，发行包不包含 |
+| `installer` | Inno Setup 安装脚本 |
+| `scripts` | 打包、版本检查、PE 导入检查与安装器验证脚本 |
+| `icons` | 原创矢量图标与导出的 PNG/ICO |
+| `docs` | 真人复测清单 |
+| `vendor` | 本地 vendored 的 `gpui_platform_windows` 平台层（经 workspace patch 覆盖） |
 
-## 许可
+## 许可与致谢
 
-Apache-2.0，见 [LICENSE](LICENSE)。
-
-参考过的项目与依赖的许可证见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。
+- 本项目以 **Apache-2.0** 许可发布，见 [LICENSE](LICENSE)。
+- 参考过的项目、依赖及其许可证（包括以行为参考、未复用代码的 [WGestures](https://github.com/yingDev/WGestures)）见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。
+- 图标为项目原创矢量图，说明见 [icons/README.md](icons/README.md)。
