@@ -1,4 +1,33 @@
-# strokeflow v0.1.1 发布说明
+# strokeflow v0.1.2 发布说明
+
+strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包。
+
+## 下载文件
+
+- `strokeflow-gpui-v0.1.2-x64.zip`：便携包，解压后含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE`。
+- `strokeflow-gpui-setup-v0.1.2-x64.exe`：Inno Setup 安装包，沿用旧版单 exe 安装包的 AppId，设计为可覆盖升级。
+- `SHA256SUMS`：两个产物的 SHA-256 校验和。
+
+## 0.1.2 更新
+
+- 托盘：检查 `Shell_NotifyIconW` 返回值，首次添加失败按 1s / 3s / 10s 有限重试；注册 `TaskbarCreated` 广播，Explorer 重启后自动恢复托盘图标与悬停提示。
+- 钩子：鼠标/键盘钩子安装失败不再 panic，托盘提示「钩子未运行，右键可重试」并增加「重试安装钩子」入口，重试沿用最新配置；退出时保留回调统计日志。
+- 兼容性：`windows` crate 由 0.62 升级到 0.101，目录选择框取消判断改为等价的 `WIN32_ERROR::to_hresult()` 映射。
+- 发布链路：新增版本一致性检查脚本、隔离静默安装/升级/卸载验证、发布工作流标签版本校验，以及真人复测清单 `docs/manual-checklist.md`。
+- 依赖：旧版 Tauri 设置界面的传递依赖更新到 2.13.1 系列。
+
+## 兼容性说明
+
+- 配置文件位于 `%APPDATA%\strokeflow\config.toml`；安装、升级和卸载不删除个人配置。
+
+## 已知限制
+
+- 真实托盘点击与 Explorer 重启自愈、钩子安装失败与重试、真实键鼠手感、混合 DPI 多显示器、UAC 提权以及真实安装/升级/卸载仍建议按 `docs/manual-checklist.md` 实机确认。
+- 更新检查依赖 GitHub 公开 API；离线、超时、限流或仓库尚未发布时只显示提示，不自动重试或下载。
+
+---
+
+# 历史版本说明：v0.1.1
 
 strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包。
 

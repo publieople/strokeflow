@@ -1,11 +1,11 @@
 ; strokeflow GPUI 候选版安装包（Inno Setup 6）。
 ; 安装目标目录里放两个文件：strokeflow.exe（常驻/托盘）与 strokeflow-gpui.exe（GPUI 设置）。
 ; 构建：cargo build --release -p strokeflow-win -p strokeflow-settings-gpui
-; 编译：ISCC.exe /DMyAppVersion=0.1.1 strokeflow-gpui.iss
+; 编译：ISCC.exe /DMyAppVersion=0.1.2 strokeflow-gpui.iss
 ; 与旧版单 exe 安装器共用同一个 AppId，装过旧版的机器可以直接升级覆盖，卸载项不会出现两条。
 
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #endif
 
 #define MyAppName "strokeflow"
