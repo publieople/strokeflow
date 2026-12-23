@@ -124,6 +124,8 @@ const HINT_BOX_ALPHA: u32 = 215;
 const HINT_LINGER: Duration = Duration::from_millis(900);
 /// 淡出要多久。
 const FADE: Duration = Duration::from_millis(250);
+/// 轨迹合并重绘的帧间隔（约 60 帧/秒）：UpdateLayeredWindow 每次都是整窗位图，不能每个路点都贴一次。
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 pub fn spawn(commands: Receiver<DrawCmd>, display: DisplayConfig) {
     std::thread::Builder::new()
@@ -143,86 +145,104 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
     let mut trail_fade: Option<Instant> = None;
     let mut hint_until: Option<(Instant, bool)> = None;
     let mut hint_fade: Option<Instant> = None;
+    // 轨迹按帧合并：每个路点都整窗 UpdateLayeredWindow 会把覆盖层线程打满、轨迹越画越落后
+    let mut dirty = false;
+    let mut drawn_points = 0usize;
+    let mut last_frame = Instant::now() - FRAME_INTERVAL;
     loop {
-        match commands.recv_timeout(Duration::from_millis(50)) {
-            Ok(DrawCmd::Begin(point)) => {
-                trail.clear();
-                cursor = (point.x as i32, point.y as i32);
-                scale = dpi_scale_at(point.x, point.y);
-                trail.push(cursor);
-                layer = None;
-                trail_fade = None;
-                hint_until = None;
-                hint_fade = None;
-                let _ = ShowWindow(trail_window, SW_HIDE);
-                hint.show(None, cursor);
-            }
-            Ok(DrawCmd::Point(point)) => {
-                let current = (point.x as i32, point.y as i32);
-                cursor = current;
-                if let Some(previous) = append_trail_point(&mut trail, current) {
-                    if let Some(color) = color {
-                        let bounds = bounds_scaled(&trail, scale);
-                        // 位图装不下新的包围盒就重建并整条重画，否则只重画新增的这一段
-                        let updated = match layer.take() {
-                            Some(mut existing) if existing.covers(bounds) && existing.scale == scale => {
-                                existing.draw_segment(&trail, previous, current);
-                                existing
-                            }
-                            _ => {
-                                let mut fresh = Layer::new_scaled(trail_window, bounds, color, scale);
-                                let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
-                                fresh.draw_all(&trail);
-                                fresh
-                            }
-                        };
-                        updated.present(255);
-                        layer = Some(updated);
-                    }
-                }
-            }
-            Ok(DrawCmd::Color(next)) => {
-                if next != color {
-                    color = next;
-                    // 颜色变了：整条重画；不画了就收起来
-                    layer = None;
-                    match color {
-                        Some(color) if trail.len() > 1 => {
-                            let mut fresh = Layer::new_scaled(trail_window, bounds_scaled(&trail, scale), color, scale);
-                            let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
-                            fresh.draw_all(&trail);
-                            fresh.present(255);
-                            layer = Some(fresh);
-                        }
-                        _ => {
-                            let _ = ShowWindow(trail_window, SW_HIDE);
-                        }
-                    }
-                }
-            }
-            Ok(DrawCmd::Label(name)) => {
-                hint.show(name.as_deref(), cursor);
-                hint_until = None;
-                hint_fade = None;
-            }
-            Ok(DrawCmd::End { fade }) => {
-                trail.clear();
-                if fade {
-                    // 命中执行：轨迹淡出，提示留够了再淡出
-                    trail_fade = layer.as_ref().map(|_| Instant::now());
-                    hint_until = Some((Instant::now() + HINT_LINGER, true));
-                } else {
+        // 有没画完的轨迹时按帧间隔醒来，否则等新命令或 50ms 超时
+        let wait = if dirty {
+            FRAME_INTERVAL.saturating_sub(last_frame.elapsed())
+        } else {
+            Duration::from_millis(50)
+        };
+        let mut next = match commands.recv_timeout(wait) {
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        // 一轮取出所有已排队的命令，轨迹只在这一轮结束时画一次
+        while let Some(command) = next {
+            match command {
+                DrawCmd::Begin(point) => {
+                    trail.clear();
+                    cursor = (point.x as i32, point.y as i32);
+                    scale = dpi_scale_at(point.x, point.y);
+                    trail.push(cursor);
                     layer = None;
                     trail_fade = None;
                     hint_until = None;
                     hint_fade = None;
+                    dirty = false;
+                    drawn_points = 1;
                     let _ = ShowWindow(trail_window, SW_HIDE);
                     hint.show(None, cursor);
                 }
+                DrawCmd::Point(point) => {
+                    let current = (point.x as i32, point.y as i32);
+                    cursor = current;
+                    if append_trail_point(&mut trail, current).is_some() {
+                        dirty = true;
+                    }
+                }
+                DrawCmd::Color(next) => {
+                    if next != color {
+                        color = next;
+                        // 颜色变了：整条重画；不画了就收起来
+                        layer = None;
+                        dirty = false;
+                        drawn_points = trail.len();
+                        match color {
+                            Some(color) if trail.len() > 1 => {
+                                let mut fresh =
+                                    Layer::new_scaled(trail_window, bounds_scaled(&trail, scale), color, scale);
+                                let _ = ShowWindow(trail_window, SW_SHOWNOACTIVATE);
+                                fresh.draw_all(&trail);
+                                fresh.present(255);
+                                layer = Some(fresh);
+                                last_frame = Instant::now();
+                            }
+                            _ => {
+                                let _ = ShowWindow(trail_window, SW_HIDE);
+                            }
+                        }
+                    }
+                }
+                DrawCmd::Label(name) => {
+                    hint.show(name.as_deref(), cursor);
+                    hint_until = None;
+                    hint_fade = None;
+                }
+                DrawCmd::End { fade } => {
+                    // 命中执行要淡出：先把还没画进位图的最后一段补上
+                    if fade && dirty {
+                        render_trail(trail_window, &trail, &mut layer, color, scale, &mut drawn_points);
+                        last_frame = Instant::now();
+                    }
+                    dirty = false;
+                    trail.clear();
+                    drawn_points = 0;
+                    if fade {
+                        // 命中执行：轨迹淡出，提示留够了再淡出
+                        trail_fade = layer.as_ref().map(|_| Instant::now());
+                        hint_until = Some((Instant::now() + HINT_LINGER, true));
+                    } else {
+                        layer = None;
+                        trail_fade = None;
+                        hint_until = None;
+                        hint_fade = None;
+                        let _ = ShowWindow(trail_window, SW_HIDE);
+                        hint.show(None, cursor);
+                    }
+                }
+                DrawCmd::Display(display) => hint.apply(&display),
             }
-            Ok(DrawCmd::Display(display)) => hint.apply(&display),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            next = commands.try_recv().ok();
+        }
+        if dirty && last_frame.elapsed() >= FRAME_INTERVAL {
+            render_trail(trail_window, &trail, &mut layer, color, scale, &mut drawn_points);
+            last_frame = Instant::now();
+            dirty = false;
         }
         let now = Instant::now();
         if let Some(start) = trail_fade {
@@ -260,6 +280,40 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
         }
         drain_messages();
     }
+}
+
+/// 把自上次绘制以来新增的轨迹画进位图并整窗贴一次；位图装不下新包围盒就重建并整条重画。
+unsafe fn render_trail(
+    hwnd: HWND,
+    trail: &[(i32, i32)],
+    layer: &mut Option<Layer>,
+    color: Option<Rgba>,
+    scale: f64,
+    drawn_points: &mut usize,
+) {
+    let Some(color) = color else {
+        *drawn_points = trail.len();
+        return;
+    };
+    if trail.len() < 2 || *drawn_points >= trail.len() {
+        return;
+    }
+    let bounds = bounds_scaled(trail, scale);
+    let updated = match layer.take() {
+        Some(mut existing) if existing.covers(bounds) && existing.scale == scale => {
+            existing.draw_added(trail, *drawn_points);
+            existing
+        }
+        _ => {
+            let mut fresh = Layer::new_scaled(hwnd, bounds, color, scale);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            fresh.draw_all(trail);
+            fresh
+        }
+    };
+    updated.present(255);
+    *layer = Some(updated);
+    *drawn_points = trail.len();
 }
 
 /// 淡出这一帧的不透明度；淡完了返回 None。
@@ -396,12 +450,40 @@ impl Layer {
     }
 
     /// 接着画新增的一段：轨迹只有这一段盖住的地方会变，其余像素原样留着。
+    #[cfg(test)]
     unsafe fn draw_segment(&mut self, trail: &[(i32, i32)], from: (i32, i32), to: (i32, i32)) {
         let reach = trail_metrics(self.scale).2;
         let x0 = (from.0.min(to.0) - reach - self.left).max(0);
         let y0 = (from.1.min(to.1) - reach - self.top).max(0);
         let x1 = (from.0.max(to.0) + reach - self.left).min(self.width - 1);
         let y1 = (from.1.max(to.1) + reach - self.top).min(self.height - 1);
+        if x1 < x0 || y1 < y0 {
+            return;
+        }
+        self.redraw(trail, (x0, y0, x1 - x0 + 1, y1 - y0 + 1));
+    }
+
+    /// 接着画自 `since` 起新增的路点：只重画这些新线段盖住的区域。
+    unsafe fn draw_added(&mut self, trail: &[(i32, i32)], since: usize) {
+        if since >= trail.len() {
+            return;
+        }
+        let start = since.saturating_sub(1);
+        let reach = trail_metrics(self.scale).2;
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &(x, y) in &trail[start..] {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let x0 = (min_x - reach - self.left).max(0);
+        let y0 = (min_y - reach - self.top).max(0);
+        let x1 = (max_x + reach - self.left).min(self.width - 1);
+        let y1 = (max_y + reach - self.top).min(self.height - 1);
         if x1 < x0 || y1 < y0 {
             return;
         }
@@ -903,6 +985,34 @@ mod tests {
             for shift in [0, 8, 16] {
                 assert!((pixel >> shift) & 0xff <= pixel >> 24, "{pixel:08X} 不是预乘像素");
             }
+        }
+    }
+
+    #[test]
+    fn a_trail_drawn_in_frame_batches_matches_one_drawn_whole() {
+        // 帧合并一次补多个路点，画面必须和整条一次画出来完全一致
+        let trail: Vec<(i32, i32)> = (0..96).map(|i| (10 + i, 40 + (i * i) / 96 + (i % 5))).collect();
+        let color = [47, 91, 255, 255];
+        let mut whole = unsafe { Layer::new_scaled(HWND::default(), bounds_scaled(&trail, 1.0), color, 1.0) };
+        unsafe { whole.draw_all(&trail) };
+        let mut batched = unsafe { Layer::new_scaled(HWND::default(), bounds_scaled(&trail, 1.0), color, 1.0) };
+        unsafe { batched.draw_all(&trail[..1]) };
+        let mut drawn = 1usize;
+        let batches = [4usize, 1, 7, 2, 9, 3, 5];
+        let mut round = 0usize;
+        while drawn < trail.len() {
+            let end = (drawn + batches[round % batches.len()]).min(trail.len());
+            unsafe { batched.draw_added(&trail[..end], drawn) };
+            drawn = end;
+            round += 1;
+        }
+        assert_eq!(drawn, trail.len());
+        for index in 0..(whole.width * whole.height) as usize {
+            assert_eq!(
+                unsafe { *batched.bits.add(index) },
+                unsafe { *whole.bits.add(index) },
+                "第 {index} 个像素与整条重画不一致"
+            );
         }
     }
 
