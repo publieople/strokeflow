@@ -2813,3 +2813,70 @@ async fn interactive_controls_use_spring_transitions_for_hover_press_release_and
     let samples = drive(&mut h, "scene-pick-window", 0.0);
     assert_transition(&samples, 0.0, "准星移出");
 }
+
+#[gpui::test]
+async fn about_page_renders_update_notes_progress_ready_and_failed_states(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.click("nav-about").expect("切到关于页");
+    h.draw(2);
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.update_state = UpdateUiState::Result(settings::update::UpdateStatus::UpdateAvailable {
+                current: "0.1.2".into(),
+                latest: "0.2.0".into(),
+                notes: "修复若干问题".into(),
+                assets: vec![
+                    gesture_core::update::ReleaseAsset { name: "SHA256SUMS".into(), size: 202 },
+                    gesture_core::update::ReleaseAsset {
+                        name: "strokeflow-gpui-setup-v0.2.0-x64.exe".into(),
+                        size: 9_588_592,
+                    },
+                ],
+            });
+            this.update_install = UpdateInstallState::Idle;
+            cx.notify();
+        });
+    });
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("about-download-update").is_some(), "发现新版本应显示下载按钮");
+
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.update_install = UpdateInstallState::Downloading {
+                version: "0.2.0".into(),
+                total: 100,
+                done: Arc::new(AtomicU64::new(50)),
+            };
+            cx.notify();
+        });
+    });
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("about-download-update").is_none(), "下载中不显示重复下载按钮");
+
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.update_install = UpdateInstallState::Ready {
+                version: "0.2.0".into(),
+                kind: settings::update::InstallKind::Installed,
+                path: PathBuf::from("setup.exe"),
+                sha256: "f8a519638a00eb905563c05e4618d546ffc219c65b162df2c8983ff2e23858c3".into(),
+            };
+            cx.notify();
+        });
+    });
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("about-run-update").is_some(), "校验完成后应显示安装按钮");
+
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.update_install = UpdateInstallState::Failed("SHA-256 校验失败".into());
+            cx.notify();
+        });
+    });
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("about-download-update").is_some(), "失败后应允许重试下载");
+}

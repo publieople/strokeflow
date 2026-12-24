@@ -1134,6 +1134,26 @@ pub fn restart() -> Result<String, String> {
     }
 }
 
+/// 更新前确认可替换的常驻进程：本目录的返回 PID，没有在跑返回 None，别的目录/旧版返回错误。
+pub fn resident_pid_for_update() -> Result<Option<u32>, String> {
+    match resident_state() {
+        ResidentState::Ours { pid } => Ok(Some(pid)),
+        ResidentState::Foreign => Err(
+            "另一个 strokeflow 常驻进程正在运行（不是这份程序，或是旧版本）：请先退出它再更新".to_string(),
+        ),
+        ResidentState::None => Ok(None),
+    }
+}
+
+/// 便携版更新助手启动前由设置界面调用：结束本目录的常驻进程，释放将被替换的 exe。
+pub fn stop_resident_for_update() -> Result<Option<u32>, String> {
+    let pid = resident_pid_for_update()?;
+    if let Some(pid) = pid {
+        terminate(pid)?;
+    }
+    Ok(pid)
+}
+
 /// 正在运行的 strokeflow：进程号与可执行文件完整路径。
 pub(crate) fn running_instances() -> Vec<(u32, PathBuf)> {
     our_resident_process().map(|(pid, path)| vec![(pid, path)]).unwrap_or_default()

@@ -7556,6 +7556,7 @@ version = "0.1.0"
 dependencies = [
  "gesture-core",
  "serde",
+ "sha2",
  "strokeflow-win",
  "windows 0.101.0",
 ]

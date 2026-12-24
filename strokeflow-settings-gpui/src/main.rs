@@ -141,6 +141,29 @@ fn hold_until(deadline: Instant, window: &mut gpui::Window, cx: &mut App) {
 fn main() -> ExitCode {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 便携版更新助手：由旧程序复制到更新缓存后以隐藏模式启动，不初始化 GPUI。
+    if args.first().map(String::as_str) == Some("--apply-update") {
+        let helper = std::env::current_exe()
+            .map_err(|error| format!("找不到当前程序路径（{error}）"))
+            .and_then(|path| strokeflow_settings_core::update::is_update_helper_exe(&path));
+        return match helper {
+            Ok(true) => match strokeflow_settings_core::update::run_update_helper(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("应用更新失败：{error}");
+                    ExitCode::from(1)
+                }
+            },
+            Ok(false) => {
+                eprintln!("只有更新缓存里的更新助手才能使用 --apply-update");
+                ExitCode::from(2)
+            }
+            Err(error) => {
+                eprintln!("无法确认更新助手身份：{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let options = match parse_args(&args) {
         Ok(options) => options,
         Err(message) if message.is_empty() => {

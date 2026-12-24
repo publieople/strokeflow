@@ -8,16 +8,91 @@ use serde::Deserialize;
 pub const PUBLIC_REPO: &str = "publieople/strokeflow";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/publieople/strokeflow/releases/latest";
 pub const LATEST_RELEASE_API_PATH: &str = "/repos/publieople/strokeflow/releases/latest";
+pub const DOWNLOAD_BASE_URL: &str = "https://github.com/publieople/strokeflow/releases/download";
+pub const CHECKSUMS_ASSET: &str = "SHA256SUMS";
+/// 发布说明最多保留的字符数，避免异常大的响应拖慢关于页。
+pub const MAX_RELEASE_NOTES_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatestRelease {
     /// 去掉前导 v/V 后的版本显示文本
     pub version: String,
+    /// 正式发布说明（GitHub Release body）
+    pub notes: String,
+    /// 发布资产清单（只信任名称与大小，下载地址由仓库约定自行拼出）
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind {
+    Installer,
+    Portable,
+}
+
+/// 按仓库发布约定得到资产文件名：
+/// 安装版 strokeflow-gpui-setup-v{version}-{arch}.exe，便携版 strokeflow-gpui-v{version}-{arch}.zip。
+pub fn release_asset_name(version: &str, kind: AssetKind, arch: &str) -> Result<String, String> {
+    let normalized = normalize_version(version)?;
+    if arch.is_empty() || !arch.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return Err(format!("无法识别的平台架构：{arch}"));
+    }
+    let name = match kind {
+        AssetKind::Installer => format!("strokeflow-gpui-setup-v{normalized}-{arch}.exe"),
+        AssetKind::Portable => format!("strokeflow-gpui-v{normalized}-{arch}.zip"),
+    };
+    Ok(name)
+}
+
+/// 只用仓库约定拼下载地址，不直接使用响应里任意 URL。
+pub fn release_download_url(version: &str, asset_name: &str) -> Result<String, String> {
+    let normalized = normalize_version(version)?;
+    if asset_name.is_empty()
+        || asset_name.contains(['/', '\\', '?', '#', '%'])
+        || !asset_name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return Err(format!("资产名不合法：{asset_name}"));
+    }
+    Ok(format!("{DOWNLOAD_BASE_URL}/v{normalized}/{asset_name}"))
+}
+
+/// 在发布资产里按精确文件名选出一项；缺失、空大小或重复同名都判为失败。
+pub fn select_asset<'a>(assets: &'a [ReleaseAsset], name: &str) -> Result<&'a ReleaseAsset, String> {
+    let mut found: Option<&ReleaseAsset> = None;
+    for asset in assets {
+        if asset.name == name {
+            if found.is_some() {
+                return Err(format!("发布资产里有多个同名文件：{name}"));
+            }
+            found = Some(asset);
+        }
+    }
+    let asset = found.ok_or_else(|| format!("该版本缺少发布资产：{name}"))?;
+    if asset.size == 0 {
+        return Err(format!("发布资产大小异常：{name}"));
+    }
+    Ok(asset)
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAssetJson {
+    name: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ReleaseJson {
     tag_name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<ReleaseAssetJson>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -35,7 +110,28 @@ pub fn parse_latest_release(json: &str) -> Result<LatestRelease, String> {
     }
     let tag = release.tag_name.ok_or_else(|| "发布信息缺少 tag_name".to_string())?;
     let version = normalize_version(&tag)?;
-    Ok(LatestRelease { version })
+    let notes: String = release
+        .body
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(MAX_RELEASE_NOTES_CHARS)
+        .collect();
+    let mut assets: Vec<ReleaseAsset> = Vec::new();
+    for asset in release.assets {
+        let name = asset.name.unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        if name.contains(['/', '\\']) || name.contains("..") {
+            return Err(format!("发布资产名不合法：{name}"));
+        }
+        if assets.iter().any(|existing| existing.name == name) {
+            return Err(format!("发布资产里有多个同名文件：{name}"));
+        }
+        assets.push(ReleaseAsset { name, size: asset.size });
+    }
+    Ok(LatestRelease { version, notes, assets })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +150,8 @@ fn normalize_version(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
     let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
     parse_version(trimmed)?;
-    Ok(stripped.to_string())
+    // 构建元数据不参与比较，也不允许进入下载地址或缓存目录名。
+    Ok(stripped.split('+').next().unwrap_or(stripped).to_string())
 }
 
 fn parse_version(text: &str) -> Result<Version, String> {
@@ -192,5 +289,54 @@ mod tests {
         assert!(evaluate_json("0.1.0", r#"{"tag_name":"v0.2.0","prerelease":true}"#).is_err());
         assert!(evaluate_json("0.1.0", r#"{"missing":"tag"}"#).is_err());
         assert!(evaluate_json("0.1.0", "not json").is_err());
+    }
+
+    #[test]
+    fn release_metadata_assets_and_notes_are_parsed_and_selected_strictly() {
+        let json = r#"{
+            "tag_name":"v0.2.0",
+            "body":"更新说明\r\n- 修复 A",
+            "assets":[
+                {"name":"SHA256SUMS","size":202},
+                {"name":"strokeflow-gpui-setup-v0.2.0-x64.exe","size":9588592},
+                {"name":"strokeflow-gpui-v0.2.0-x64.zip","size":12153760}
+            ]
+        }"#;
+        let release = parse_latest_release(json).unwrap();
+        assert_eq!(release.version, "0.2.0");
+        assert!(release.notes.contains("修复 A"));
+        assert_eq!(release.assets.len(), 3);
+
+        assert_eq!(
+            release_asset_name("0.2.0", AssetKind::Installer, "x64").unwrap(),
+            "strokeflow-gpui-setup-v0.2.0-x64.exe"
+        );
+        assert_eq!(
+            release_asset_name("v0.2.0", AssetKind::Portable, "x64").unwrap(),
+            "strokeflow-gpui-v0.2.0-x64.zip"
+        );
+        assert!(release_asset_name("0.2.0", AssetKind::Portable, "../x").is_err());
+        let selected = select_asset(&release.assets, "SHA256SUMS").unwrap();
+        assert_eq!(selected.size, 202);
+        assert!(select_asset(&release.assets, "missing.exe").is_err());
+        let duplicated = vec![
+            ReleaseAsset { name: "SHA256SUMS".into(), size: 1 },
+            ReleaseAsset { name: "SHA256SUMS".into(), size: 1 },
+        ];
+        assert!(select_asset(&duplicated, "SHA256SUMS").is_err());
+        assert!(select_asset(&[ReleaseAsset { name: "a".into(), size: 0 }], "a").is_err());
+
+        assert_eq!(
+            release_download_url("0.2.0", "SHA256SUMS").unwrap(),
+            "https://github.com/publieople/strokeflow/releases/download/v0.2.0/SHA256SUMS"
+        );
+        assert_eq!(
+            release_download_url("0.2.0+meta", "SHA256SUMS").unwrap(),
+            "https://github.com/publieople/strokeflow/releases/download/v0.2.0/SHA256SUMS"
+        );
+        assert!(release_download_url("0.2.0", "../evil.exe").is_err());
+        assert!(release_download_url("0.2.0", "https://evil.example/x").is_err());
+        let bad = r#"{"tag_name":"v0.2.0","assets":[{"name":"../evil","size":1}]}"#;
+        assert!(parse_latest_release(bad).is_err());
     }
 }
