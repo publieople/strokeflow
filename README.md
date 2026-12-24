@@ -10,7 +10,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1"></a>
 </p>
 
-当前版本 **v0.1.2**，仅提供 Windows（x64）后端。设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
+当前版本 **v0.1.3**，仅提供 Windows（x64）后端。设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
 ## 功能概览
 
@@ -36,13 +36,13 @@
 
 ### 下载
 
-正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.1.2 提供：
+正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.1.3 提供：
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 安装版 | [strokeflow-gpui-setup-v0.1.2-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.1.2/strokeflow-gpui-setup-v0.1.2-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
-| 便携版 | [strokeflow-gpui-v0.1.2-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.1.2/strokeflow-gpui-v0.1.2-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
-| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.1.2/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
+| 安装版 | [strokeflow-gpui-setup-v0.1.3-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.1.3/strokeflow-gpui-setup-v0.1.3-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
+| 便携版 | [strokeflow-gpui-v0.1.3-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.1.3/strokeflow-gpui-v0.1.3-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
+| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.1.3/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
 
 ### 运行
 
