@@ -1672,6 +1672,16 @@ impl UpdateUiState {
     }
 }
 
+/// 关于页更新下载与安装状态。
+#[derive(Debug, Clone)]
+enum UpdateInstallState {
+    Idle,
+    Downloading { version: String, total: u64, done: Arc<AtomicU64> },
+    Ready { version: String, kind: settings::update::InstallKind, path: PathBuf, sha256: String },
+    Starting { message: String },
+    Failed(String),
+}
+
 /// 当前展开的紧凑下拉选择器；同一时间只开一个。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectMenu {
@@ -1938,6 +1948,7 @@ pub struct AppShell {
     elevation_feedback: Option<ElevationFeedback>,
     restarting: bool,
     update_state: UpdateUiState,
+    update_install: UpdateInstallState,
     update_auto_checked: bool,
     update_last_finished: Option<Instant>,
     brand_logo_small: Option<Arc<gpui::RenderImage>>,
@@ -5906,6 +5917,11 @@ impl AppShell {
             cx.notify();
             return;
         }
+        if self.update_install_busy() {
+            self.set_status("正在下载或安装更新，请稍候", StatusKind::Info);
+            cx.notify();
+            return;
+        }
         if self.update_last_finished.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
             self.set_status("刚刚检查过更新，请稍后再试", StatusKind::Info);
             cx.notify();
@@ -5935,6 +5951,14 @@ impl AppShell {
                         settings::update::UpdateStatus::Skipped { .. } => StatusKind::Info,
                         _ => StatusKind::Error,
                     };
+                    let new_version = match &outcome {
+                        settings::update::UpdateStatus::UpdateAvailable { latest, .. } => Some(latest.clone()),
+                        _ => None,
+                    };
+                    let old_version = this.available_update().map(|(version, _, _)| version);
+                    if new_version != old_version {
+                        this.update_install = UpdateInstallState::Idle;
+                    }
                     this.update_state = UpdateUiState::Result(outcome);
                     if manual || this.page == Page::About {
                         this.set_status(summary, kind);
@@ -5952,6 +5976,222 @@ impl AppShell {
             Err(error) => self.set_status(format!("打开发布页失败：{error}"), StatusKind::Error),
         }
         cx.notify();
+    }
+
+    fn available_update(&self) -> Option<(String, Vec<gesture_core::update::ReleaseAsset>, String)> {
+        match &self.update_state {
+            UpdateUiState::Result(settings::update::UpdateStatus::UpdateAvailable {
+                latest, notes, assets, ..
+            }) => Some((latest.clone(), assets.clone(), notes.clone())),
+            _ => None,
+        }
+    }
+
+    fn update_install_busy(&self) -> bool {
+        matches!(
+            self.update_install,
+            UpdateInstallState::Downloading { .. } | UpdateInstallState::Starting { .. }
+        )
+    }
+
+    fn fail_update_install(&mut self, error: String, cx: &mut Context<Self>) {
+        self.update_install = UpdateInstallState::Failed(error.clone());
+        self.set_status(format!("更新失败：{error}"), StatusKind::Error);
+        cx.notify();
+    }
+
+    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        if self.copy_mode() || self.self_test {
+            self.set_status("配置副本/自检模式不下载或安装更新", StatusKind::Info);
+            cx.notify();
+            return;
+        }
+        if self.update_install_busy() {
+            return;
+        }
+        let Some((version, assets, _notes)) = self.available_update() else {
+            self.set_status("请先检查更新", StatusKind::Info);
+            cx.notify();
+            return;
+        };
+        if std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some() {
+            self.fail_update_install("隔离测试模式不下载更新".to_string(), cx);
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.fail_update_install(format!("找不到当前程序路径（{error}）"), cx);
+                return;
+            }
+        };
+        let Some(exe_dir) = exe.parent() else {
+            self.fail_update_install("找不到当前程序所在目录".to_string(), cx);
+            return;
+        };
+        let kind = settings::update::detect_install_kind(exe_dir);
+        let arch = match settings::update::host_arch() {
+            Ok(arch) => arch,
+            Err(error) => {
+                self.fail_update_install(error, cx);
+                return;
+            }
+        };
+        let plan = match settings::update::plan_download_for(&version, &assets, arch, kind) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.fail_update_install(error, cx);
+                return;
+            }
+        };
+        let total = plan.asset_size;
+        let done = Arc::new(AtomicU64::new(0));
+        self.update_install = UpdateInstallState::Downloading {
+            version: version.clone(),
+            total,
+            done: done.clone(),
+        };
+        self.set_status(format!("正在下载并校验 v{version}…"), StatusKind::Info);
+        cx.notify();
+        let done_task = done.clone();
+        let version_task = version.clone();
+        let assets_task = assets.clone();
+        let task = cx.background_executor().spawn(async move {
+            let progress = |bytes: u64| {
+                done_task.store(bytes, Ordering::Relaxed);
+            };
+            settings::update::download_update(&version_task, &assets_task, kind, arch, &progress)
+        });
+        let entity = cx.entity();
+        cx.spawn(async move |_weak, async_cx| {
+            loop {
+                async_cx.background_executor().timer(Duration::from_millis(200)).await;
+                let keep = async_cx.update(|cx| {
+                    entity.update(cx, |this, cx| {
+                        if matches!(this.update_install, UpdateInstallState::Downloading { .. }) {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let entity = cx.entity();
+        cx.spawn(async move |_weak, async_cx| {
+            let result = task.await;
+            let _ = async_cx.update(|cx| {
+                entity.update(cx, |this, cx| {
+                    match result {
+                        Ok(prepared) => {
+                            let message = match prepared.kind {
+                                settings::update::InstallKind::Installed => {
+                                    format!("已下载并校验 v{}，可运行安装程序", prepared.version)
+                                }
+                                settings::update::InstallKind::Portable => {
+                                    format!("已下载、校验并解压 v{}，可替换并重启", prepared.version)
+                                }
+                            };
+                            this.update_install = UpdateInstallState::Ready {
+                                version: prepared.version,
+                                kind: prepared.kind,
+                                path: prepared.path,
+                                sha256: prepared.sha256,
+                            };
+                            this.set_status(message, StatusKind::Ok);
+                        }
+                        Err(error) => {
+                            this.update_install = UpdateInstallState::Failed(error.clone());
+                            this.set_status(format!("更新失败：{error}"), StatusKind::Error);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn run_ready_update(&mut self, cx: &mut Context<Self>) {
+        let (version, kind, path, sha256) = match &self.update_install {
+            UpdateInstallState::Ready { version, kind, path, sha256 } => {
+                (version.clone(), *kind, path.clone(), sha256.clone())
+            }
+            _ => return,
+        };
+        if self.copy_mode() || self.self_test {
+            self.set_status("配置副本/自检模式不安装更新", StatusKind::Info);
+            cx.notify();
+            return;
+        }
+        if self.is_dirty() || self.record_locked() {
+            self.set_status("有未保存的改动或正在录制：请先保存、放弃或完成录制，再安装更新", StatusKind::Warn);
+            cx.notify();
+            return;
+        }
+        match kind {
+            settings::update::InstallKind::Installed => {
+                match settings::update::run_installer(&path, &sha256) {
+                    Ok(()) => {
+                        self.update_install = UpdateInstallState::Starting {
+                            message: "已启动安装程序，strokeflow 即将退出".to_string(),
+                        };
+                        self.set_status(
+                            "已启动安装程序，请按向导完成；安装程序会关闭正在运行的 strokeflow",
+                            StatusKind::Info,
+                        );
+                        cx.notify();
+                        cx.quit();
+                    }
+                    Err(error) => self.fail_update_install(error, cx),
+                }
+            }
+            settings::update::InstallKind::Portable => {
+                let exe = match std::env::current_exe() {
+                    Ok(exe) => exe,
+                    Err(error) => {
+                        self.fail_update_install(format!("找不到当前程序路径（{error}）"), cx);
+                        return;
+                    }
+                };
+                // 先停常驻进程再启动助手：失败时不会留下孤儿助手，助手启动失败也能恢复旧常驻。
+                let stopped_pid = match settings::stop_resident_for_update() {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        self.fail_update_install(format!("停止常驻进程失败：{error}"), cx);
+                        return;
+                    }
+                };
+                let mut wait_pids = vec![std::process::id()];
+                if let Some(pid) = stopped_pid {
+                    wait_pids.push(pid);
+                }
+                if let Err(error) =
+                    settings::update::launch_portable_install(&exe, &version, &path, &sha256, &wait_pids)
+                {
+                    let detail = match stopped_pid {
+                        Some(_) => match settings::restart() {
+                            Ok(message) => format!("{error}；已恢复常驻进程（{message}）"),
+                            Err(restore) => format!("{error}；恢复常驻进程失败：{restore}"),
+                        },
+                        None => error,
+                    };
+                    self.fail_update_install(detail, cx);
+                    return;
+                }
+                self.update_install = UpdateInstallState::Starting {
+                    message: "正在退出并替换文件，随后会自动重启 strokeflow".to_string(),
+                };
+                self.set_status("正在退出并替换文件，随后自动重启 strokeflow", StatusKind::Info);
+                cx.notify();
+                cx.quit();
+            }
+        }
     }
 
     fn open_config_folder(&mut self, cx: &mut Context<Self>) {
@@ -11787,11 +12027,13 @@ impl AppShell {
             state => state.summary(),
         };
         let checking = matches!(self.update_state, UpdateUiState::Checking);
+        let busy = checking || self.update_install_busy();
+        let can_install = !self.copy_mode() && !self.self_test;
         let view_check = view.clone();
         let check_button = Button::new("about-check-update")
             .small()
             .label(if checking { "正在检查…" } else { "检查更新" })
-            .disabled(checking)
+            .disabled(busy)
             .on_click(move |_, _window, cx| {
                 view_check.update(cx, |this, cx| this.request_manual_update_check(cx));
             });
@@ -11812,11 +12054,127 @@ impl AppShell {
                 view_toggle.update(cx, |this, cx| this.set_switch_field(SwitchField::CheckUpdates, checked, cx));
             },
         );
-        let update_card = self
+        let available = self.available_update();
+        let mut update_card = self
             .page_card(cx)
-            .child(self.card_heading("检查更新", "仅查询 GitHub 正式 Release；不发送本地数据，不自动下载或安装。", cx))
-            .child(self.about_field("更新状态", update_summary, None, cx))
-            .child(div().flex().flex_wrap().items_center().gap_2().child(check_button).child(release_button))
+            .child(self.card_heading("检查更新", "只查询 GitHub 正式 Release；不发送本地数据，仅在你点击后下载并校验。", cx))
+            .child(self.about_field("更新状态", update_summary, None, cx));
+        if let Some((_, _, notes)) = &available {
+            if !notes.trim().is_empty() {
+                let theme = cx.theme();
+                update_card = update_card.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child("更新说明"),
+                        )
+                        .child(
+                            div()
+                                .id("about-update-notes")
+                                .w_full()
+                                .min_w(px(0.))
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.8))
+                                .bg(theme.background)
+                                .p_2()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.foreground)
+                                        .whitespace_normal()
+                                        .child(notes.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(check_button)
+            .child(release_button);
+        match &self.update_install {
+            UpdateInstallState::Idle | UpdateInstallState::Failed(_) => {
+                if let Some((latest, _, _)) = &available {
+                    let view_download = view.clone();
+                    let label = format!("下载并安装 v{latest}");
+                    actions = actions.child(self.probed(
+                        "about-download-update",
+                        Button::new("about-download-update")
+                            .small()
+                            .label(label)
+                            .disabled(busy || !can_install)
+                            .on_click(move |_, _window, cx| {
+                                view_download.update(cx, |this, cx| this.start_update_download(cx));
+                            }),
+                    ));
+                }
+            }
+            UpdateInstallState::Downloading { version, total, done } => {
+                let done_bytes = done.load(Ordering::Relaxed);
+                let percent = if *total > 0 {
+                    (done_bytes.min(*total) * 100 / *total) as u32
+                } else {
+                    0
+                };
+                let progress = format!(
+                    "正在下载并校验 v{version}：{percent}%（{:.1} / {:.1} MB）",
+                    done_bytes as f64 / 1_048_576.0,
+                    *total as f64 / 1_048_576.0
+                );
+                update_card = update_card.child(self.about_field("下载进度", progress, None, cx));
+            }
+            UpdateInstallState::Ready { version, kind, .. } => {
+                let view_run = view.clone();
+                let label = match kind {
+                    settings::update::InstallKind::Installed => "运行安装程序".to_string(),
+                    settings::update::InstallKind::Portable => "替换并重启".to_string(),
+                };
+                actions = actions.child(self.probed(
+                    "about-run-update",
+                    Button::new("about-run-update")
+                        .small()
+                        .primary()
+                        .label(label)
+                        .disabled(!can_install)
+                        .on_click(move |_, _window, cx| {
+                            view_run.update(cx, |this, cx| this.run_ready_update(cx));
+                        }),
+                ));
+                let hint = match kind {
+                    settings::update::InstallKind::Installed => {
+                        format!("v{version} 已下载并通过 SHA-256 校验。点击后会启动安装程序（需要管理员授权），安装程序将关闭正在运行的 strokeflow，设置窗口随后退出。")
+                    }
+                    settings::update::InstallKind::Portable => {
+                        format!("v{version} 已下载、通过 SHA-256 校验并解压。点击后设置窗口与常驻进程会退出，用新文件替换当前便携目录并重新启动；个人配置不受影响。")
+                    }
+                };
+                update_card = update_card.child(self.hint_line(&hint, cx));
+            }
+            UpdateInstallState::Starting { message } => {
+                update_card = update_card.child(self.about_field("安装进度", message.clone(), None, cx));
+            }
+        }
+        if let UpdateInstallState::Failed(error) = &self.update_install {
+            update_card = update_card.child(self.notice_box(format!("更新失败：{error}"), cx.theme().danger, cx));
+        }
+        if !can_install {
+            update_card = update_card.child(self.hint_line("配置副本或自检模式不会下载或安装更新。", cx));
+        }
+        let update_card = update_card
+            .child(actions)
             .child(self.setting_row(
                 "启动时自动检查更新",
                 update_switch,
@@ -15451,6 +15809,7 @@ pub fn mount(
         elevation_feedback: None,
         restarting: false,
         update_state: UpdateUiState::Idle,
+        update_install: UpdateInstallState::Idle,
         update_auto_checked: false,
         update_last_finished: None,
         brand_logo_small,
