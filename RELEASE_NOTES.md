@@ -1,4 +1,33 @@
-# strokeflow v0.1.2 发布说明
+# strokeflow v0.1.3 发布说明
+
+strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包。
+
+## 下载文件
+
+- `strokeflow-gpui-v0.1.3-x64.zip`：便携包，解压后含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE`。
+- `strokeflow-gpui-setup-v0.1.3-x64.exe`：Inno Setup 安装包，沿用旧版单 exe 安装包的 AppId，设计为可覆盖升级。
+- `SHA256SUMS`：两个产物的 SHA-256 校验和。
+
+## 0.1.3 更新
+
+- 性能：轨迹覆盖层把排队中的路点按帧合并（16 ms，约 60 fps）统一重绘一次，不再每加一个路点就整窗贴图；新增区域增量重画，只有位图装不下新包围盒时才重建并整条重画。release 测试（251 个路点）present 次数由 250 降到 23，总耗时由 258–358 ms 降到约 61 ms；`End { fade: true }` 前补画最后一段，淡出不缺截。
+- 自动更新：关于页发现新版本后由用户确认下载，拼 GitHub Release 资产地址（HTTPS + 官方下载主机白名单，限制重定向跳数与大小），按 `SHA256SUMS` 做 SHA-256 校验，校验失败删除下载文件并在安装前再次复核。
+- 安装方式：安装版（目录含 `unins000.exe`）启动 Inno Setup 安装程序并等待；便携版先停止常驻进程，再由更新助手重新校验、解压、备份并替换当前目录后重启，失败回滚并恢复启动。未保存草稿或正在录制时拒绝退出安装；配置副本、自检与隔离模式不联网不安装。
+
+## 兼容性说明
+
+- 配置文件位于 `%APPDATA%\strokeflow\config.toml`；安装、升级和卸载不删除个人配置。
+
+## 已知限制
+
+- 真实 UAC 提权/取消、便携版替换与重启的端到端流程尚未完整实机复测，需按 `docs/manual-checklist.md` H1–H6 实机确认；轨迹跟手与淡出手感也需实机复测。
+- 发布资产无代码签名；`SHA256SUMS` 与资产同源，只能发现传输损坏或中途替换，不能替代发布账号与 CI 安全。
+- 当前仅提供 Windows（x64）构建目标。
+
+---
+
+# 历史版本说明：v0.1.2
+
 
 strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包。
 
