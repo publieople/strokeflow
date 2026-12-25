@@ -374,25 +374,15 @@ pub struct VirtualMouse {
 impl VirtualMouse {
     pub fn new() -> io::Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
-        for code in [
-            KeyCode::BTN_LEFT,
-            KeyCode::BTN_RIGHT,
-            KeyCode::BTN_MIDDLE,
-            KeyCode::BTN_SIDE,
-            KeyCode::BTN_EXTRA,
-        ] {
-            keys.insert(code);
+        // 覆盖全部鼠标/扩展按键码（0x100..=0x11f：BTN_MISC 到 BTN_TASK 及以上），
+        // 避免某些鼠标上报 BTN_BACK(278)/BTN_FORWARD(277)/BTN_TASK(279) 时被 uinput 静默丢弃
+        for raw in 0x100u16..=0x11f {
+            keys.insert(KeyCode(raw));
         }
         let mut axes = AttributeSet::<RelativeAxisCode>::new();
-        for code in [
-            RelativeAxisCode::REL_X,
-            RelativeAxisCode::REL_Y,
-            RelativeAxisCode::REL_WHEEL,
-            RelativeAxisCode::REL_HWHEEL,
-            RelativeAxisCode::REL_WHEEL_HI_RES,
-            RelativeAxisCode::REL_HWHEEL_HI_RES,
-        ] {
-            axes.insert(code);
+        // 覆盖全部相对轴（0..=0x0f：REL_X/Y/Z、RX/RY/RZ、滚轮及高分辨率滚轮）
+        for raw in 0u16..=0x0f {
+            axes.insert(RelativeAxisCode(raw));
         }
         let device = VirtualDevice::builder()?
             .name(VIRTUAL_MOUSE_NAME)

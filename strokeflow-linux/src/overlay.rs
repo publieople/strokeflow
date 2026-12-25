@@ -176,6 +176,10 @@ fn run_overlay(
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(0, 0);
+        // 永久空输入区域：覆盖层只负责画，绝不接收指针事件
+        let region = state.compositor.wl_compositor().create_region(&state.qh, ());
+        layer.wl_surface().set_input_region(Some(&region));
+        region.destroy();
         layer.commit();
 
         state.surfaces.push(OutputSurface {
@@ -186,6 +190,7 @@ fn run_overlay(
             scale: scale as i32,
             pool,
             configured: false,
+            mapped: false,
             frame_pending: false,
             dirty: false,
         });
@@ -249,6 +254,7 @@ struct OutputSurface {
     scale: i32,
     pool: SlotPool,
     configured: bool,
+    mapped: bool,
     frame_pending: bool,
     dirty: bool,
 }
@@ -300,6 +306,19 @@ impl OverlayState {
         let phys_w = (width as i64 * scale as i64) as i32;
         let phys_h = (height as i64 * scale as i64) as i32;
         let stride = phys_w * 4;
+
+        let wl_surface = surface.layer.wl_surface();
+        if self.frame.is_empty() {
+            // 没有轨迹也没有手势名时直接解映射（attach NULL），不留下全屏透明窗口
+            // 注：layer-shell 初次 commit 即使无 buffer 也会被合成器登记为 layer 窗口，这里一律 attach(NULL) 解映射
+            wl_surface.attach(None, 0, 0);
+            surface.layer.commit();
+            surface.mapped = false;
+            surface.frame_pending = false;
+            surface.dirty = false;
+            return;
+        }
+
         let offset = self
             .output_state
             .info(&surface.output)
@@ -348,11 +367,16 @@ impl OverlayState {
             }
         }
 
-        let wl_surface = surface.layer.wl_surface();
+        // 每次提交都重申空输入区域，确保映射状态下依然完全穿透
+        let region = self.compositor.wl_compositor().create_region(&self.qh, ());
+        wl_surface.set_input_region(Some(&region));
+        region.destroy();
+        wl_surface.set_buffer_scale(scale);
         let _ = buffer.attach_to(wl_surface);
         wl_surface.damage_buffer(0, 0, phys_w, phys_h);
         wl_surface.frame(&self.qh, wl_surface.clone());
         surface.layer.commit();
+        surface.mapped = true;
         surface.frame_pending = true;
         surface.dirty = false;
     }
@@ -631,3 +655,20 @@ delegate_output!(OverlayState);
 delegate_shm!(OverlayState);
 delegate_layer!(OverlayState);
 delegate_registry!(OverlayState);
+wayland_client::delegate_noop!(OverlayState: ignore wayland_client::protocol::wl_region::WlRegion);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_frame_criterion_only_holds_without_trail_or_label() {
+        let mut frame = TrailFrame::default();
+        assert!(frame.is_empty(), "默认空帧必须解映射，不能留下全屏透明窗口");
+        frame.label = Some("复制".to_string());
+        assert!(!frame.is_empty(), "只有手势名时也要画标签");
+        frame.label = None;
+        frame.points.push((10.0, 20.0));
+        assert!(!frame.is_empty(), "有轨迹点时要画线");
+    }
+}

@@ -93,7 +93,11 @@ systemctl --user enable --now strokeflow-linux.service
 ## 已实现
 
 - 鼠标手势识别（起手键：右键/中键/X1/X2；方向识别、手势名称、已识别/未识别轨迹配色）
+- 按住起手键时**光标照常移动**（与 Windows 钩子一致，手势中只吞起手按键与手势消费的修饰键/滚轮）；
+  原地点击（位移 ≤ `initial_move_px`）松开时补发一次完整点击，右键单击/侧键原功能照常可用
 - 轨迹与手势名覆盖层（跟随 `[display]` 的配色、名称位置与透明度设置）
+- 覆盖层永久使用**空输入区域**（`set_input_region`）与 `KeyboardInteractivity::None`，无轨迹时立即
+  `attach(NULL)` 解映射，绝不会变成挡住鼠标点击/滚轮的隐形全屏窗口
 - 动作执行：按键序列、热键、发送文本、运行程序、网页搜索（取选中文字）、窗口操作（经 `niri msg action`）、音量（`wpctl` 调 OSD）、任务切换
 - 修饰键组合（手势进行中按鼠标键/滚轮作为 Modifier；Takeover 类动作如音量/任务切换在按住期间接管并实时触发）
 - 按应用禁用（`disabled_apps` 匹配 niri 焦点窗口的 `process` / `app_id` / 可执行文件名）与按应用场景匹配（`app_id` + `process`）
@@ -135,7 +139,7 @@ systemctl --user enable --now strokeflow-linux.service
 2. `strokeflow-linux run`，按住右键划出「下」再松开，确认触发对应动作。
 3. 按住右键划出一段未配置的方向，确认轨迹仍显示（`show_path_unrecognized = true`）。
 4. 按住右键后不划动松开，确认在原位置产生一次右键点击。
-5. 按住右键时再按左键，确认左键事件被放行到应用（或按配置触发修饰键动作）。
+5. 按住右键划过一段再松开，确认光标跟着手势走、松手触发动作；划出未配置方向松手后确认正常点击页面不会卡键。
 6. 在应用里选中文字后做「复制/粘贴」手势，确认剪贴板正确；用网页搜索手势确认 `wl-paste` 能取到选中文字。
 7. 打开一个 `disabled_apps` 里的应用，确认手势不触发且右键正常透传。
 8. 修改 `config.toml` 保存，确认日志出现「已重新加载配置」，新手势无需重启即可生效。

@@ -1,7 +1,8 @@
 //! 手势主循环：evdev 物理鼠标抓取 → gesture-core 会话 → 覆盖层与动作执行。
 //!
-//! 抓到的物理鼠标事件全部经由 uinput 虚拟鼠标转发；手势进行中的事件被吞掉，
-//! 手势结束后恢复转发。光标位置只能由相对位移累加估算（Wayland 不暴露全局指针坐标），
+//! 抓到的物理鼠标移动事件始终经 uinput 虚拟鼠标照常转发（手势中光标也不冻结，
+//! 与 Windows 钩子行为一致）；只有手势消费的按键与滚轮事件被吞掉。
+//! 光标位置只能由相对位移累加估算（Wayland 不暴露全局指针坐标），
 //! 初始位置取当前焦点输出（`niri msg --json focused-output`）的中心。
 
 use std::path::PathBuf;
@@ -59,6 +60,27 @@ fn trigger_for_code(code: u16) -> Option<TriggerKey> {
         BTN_EXTRA => Some(TriggerKey::X2),
         _ => None,
     }
+}
+
+/// 相对位移对估算坐标的影响（任何状态下都照常累加并转发，光标不会冻结）。
+fn motion_delta(code: u16, value: i32) -> (f64, f64) {
+    match code {
+        REL_X => (value as f64, 0.0),
+        REL_Y => (0.0, value as f64),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// 应用一条相对位移：同时更新估算坐标与转发队列（手势中也不吞移动，与 Windows 钩子一致）。
+fn apply_motion_event(pointer: &mut Point, forward: &mut Vec<RawEvent>, event: &RawEvent) -> bool {
+    let (dx, dy) = motion_delta(event.code, event.value);
+    if dx == 0.0 && dy == 0.0 {
+        return false;
+    }
+    pointer.x += dx;
+    pointer.y += dy;
+    forward.push(*event);
+    true
 }
 
 /// 手势名在屏幕上的左上角坐标。覆盖层拿不到文字实际宽度，这里按字符估算。
@@ -284,14 +306,8 @@ impl Engine {
         for event in packet {
             match (event.type_, event.code) {
                 (EV_REL, REL_X) | (EV_REL, REL_Y) => {
-                    if event.code == REL_X {
-                        self.pointer.x += event.value as f64;
-                    } else {
-                        self.pointer.y += event.value as f64;
-                    }
-                    moved = true;
-                    if self.current.is_none() {
-                        forward.push(*event);
+                    if apply_motion_event(&mut self.pointer, &mut forward, event) {
+                        moved = true;
                     }
                 }
                 (EV_KEY, code) => {
@@ -704,5 +720,34 @@ mod tests {
         assert_eq!(output_at(&outputs, Point { x: 2000.0, y: 100.0 }).unwrap().name, "right");
         assert_eq!(output_at(&outputs, Point { x: -500.0, y: 100.0 }).unwrap().name, "left");
         assert_eq!(output_at(&outputs, Point { x: 5000.0, y: 100.0 }).unwrap().name, "right");
+    }
+
+    #[test]
+    fn upward_motion_above_start_gives_north_stroke() {
+        let mut pointer = Point { x: 500.0, y: 500.0 };
+        let start = pointer;
+        let config = gesture_core::config::RecognizerConfig {
+            min_segment_px: 24.0,
+            ..Default::default()
+        };
+        let mut session = Session::new(
+            &config,
+            start,
+            TriggerKey::Right,
+            Vec::new(),
+            WindowInfo::default(),
+            None,
+        );
+        // 向上走 100 像素：移动全部照常转发，同时识别器收到北向笔画
+        let mut forward = Vec::new();
+        for _step in 1..=10 {
+            let event = RawEvent { type_: EV_REL, code: REL_Y, value: -10 };
+            assert!(apply_motion_event(&mut pointer, &mut forward, &event));
+            session.push(pointer);
+        }
+        assert_eq!(pointer.y, 400.0);
+        assert_eq!(forward.len(), 10, "手势期间移动事件必须全部转发给虚拟鼠标");
+        assert_eq!(session.stroke(), &[gesture_core::direction::Direction::N]);
+        assert!(motion_delta(REL_WHEEL, 1) == (0.0, 0.0));
     }
 }
