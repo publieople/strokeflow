@@ -96,8 +96,8 @@ systemctl --user enable --now strokeflow-linux.service
 - 按住起手键时**光标照常移动**（与 Windows 钩子一致，手势中只吞起手按键与手势消费的修饰键/滚轮）；
   原地点击（位移 ≤ `initial_move_px`）松开时补发一次完整点击，右键单击/侧键原功能照常可用
 - 轨迹与手势名覆盖层（跟随 `[display]` 的配色、名称位置与透明度设置）
-- 覆盖层永久使用**空输入区域**（`set_input_region`）与 `KeyboardInteractivity::None`，无轨迹时立即
-  `attach(NULL)` 解映射，绝不会变成挡住鼠标点击/滚轮的隐形全屏窗口
+- 覆盖层永久使用**空输入区域**（`set_input_region`）与 `KeyboardInteractivity::None`，layer surface 常驻、
+  无轨迹时只画全透明缓冲（不做 `attach(NULL)` 解映射，避开 niri 解映射后的重置与 ack 竞态），绝不会挡住鼠标点击/滚轮
 - 动作执行：按键序列、热键、发送文本、运行程序、网页搜索（取选中文字）、窗口操作（经 `niri msg action`）、音量（`wpctl` 调 OSD）、任务切换
 - 修饰键组合（手势进行中按鼠标键/滚轮作为 Modifier；Takeover 类动作如音量/任务切换在按住期间接管并实时触发）
 - 按应用禁用（`disabled_apps` 匹配 niri 焦点窗口的 `process` / `app_id` / 可执行文件名）与按应用场景匹配（`app_id` + `process`）

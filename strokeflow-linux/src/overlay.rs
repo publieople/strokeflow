@@ -2,6 +2,11 @@
 //!
 //! 覆盖层跑在独立线程里，用 calloop 同时处理 Wayland 事件和绘制命令；
 //! 主线程通过 [`Overlay`] 句柄异步提交画面，不会阻塞输入抓取。
+//!
+//! 注意：layer surface 一旦建立就常驻，空闲时只画全透明帧，绝不用 `attach(None)` 解映射。
+//! niri 在解映射后会重置 anchor/size 并要求重新 ack `Configure`，与 channel 命令交错时极易触发
+//! `width 0 requested without setting left and right anchors` 或 `must ack the initial configure`；
+//! 只要输入区域恒为空区域，常驻全透明表面不会接收任何鼠标/键盘事件。
 
 use std::sync::mpsc;
 use std::thread;
@@ -190,7 +195,6 @@ fn run_overlay(
             scale: scale as i32,
             pool,
             configured: false,
-            mapped: false,
             frame_pending: false,
             dirty: false,
         });
@@ -254,7 +258,6 @@ struct OutputSurface {
     scale: i32,
     pool: SlotPool,
     configured: bool,
-    mapped: bool,
     frame_pending: bool,
     dirty: bool,
 }
@@ -286,7 +289,8 @@ impl OverlayState {
         if !surface.configured {
             return;
         }
-        if surface.frame_pending {
+        // 动画帧按 frame 回调节流；空闲清屏立即提交，不被未完成的 frame 回调卡住
+        if !self.frame.is_empty() && surface.frame_pending {
             surface.dirty = true;
             return;
         }
@@ -308,16 +312,7 @@ impl OverlayState {
         let stride = phys_w * 4;
 
         let wl_surface = surface.layer.wl_surface();
-        if self.frame.is_empty() {
-            // 没有轨迹也没有手势名时直接解映射（attach NULL），不留下全屏透明窗口
-            // 注：layer-shell 初次 commit 即使无 buffer 也会被合成器登记为 layer 窗口，这里一律 attach(NULL) 解映射
-            wl_surface.attach(None, 0, 0);
-            surface.layer.commit();
-            surface.mapped = false;
-            surface.frame_pending = false;
-            surface.dirty = false;
-            return;
-        }
+        let idle = self.frame.is_empty();
 
         let offset = self
             .output_state
@@ -371,13 +366,21 @@ impl OverlayState {
         let region = self.compositor.wl_compositor().create_region(&self.qh, ());
         wl_surface.set_input_region(Some(&region));
         region.destroy();
+        // 每次 commit 重申 anchor 与 size：即使合成器重置内部状态也不会出现
+        // "width 0 requested without setting left and right anchors"
+        surface
+            .layer
+            .set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        surface.layer.set_size(0, 0);
+        surface.layer.set_exclusive_zone(-1);
         wl_surface.set_buffer_scale(scale);
         let _ = buffer.attach_to(wl_surface);
         wl_surface.damage_buffer(0, 0, phys_w, phys_h);
-        wl_surface.frame(&self.qh, wl_surface.clone());
+        if !idle {
+            wl_surface.frame(&self.qh, wl_surface.clone());
+        }
         surface.layer.commit();
-        surface.mapped = true;
-        surface.frame_pending = true;
+        surface.frame_pending = !idle;
         surface.dirty = false;
     }
 }
@@ -633,6 +636,7 @@ impl LayerShellHandler for OverlayState {
             self.surfaces[idx].height = new_h;
         }
         self.surfaces[idx].configured = true;
+        self.surfaces[idx].frame_pending = false;
         self.surface_changed(idx);
     }
 }
@@ -664,11 +668,20 @@ mod tests {
     #[test]
     fn empty_frame_criterion_only_holds_without_trail_or_label() {
         let mut frame = TrailFrame::default();
-        assert!(frame.is_empty(), "默认空帧必须解映射，不能留下全屏透明窗口");
+        assert!(frame.is_empty(), "默认帧应为空帧（画成全透明）");
         frame.label = Some("复制".to_string());
         assert!(!frame.is_empty(), "只有手势名时也要画标签");
         frame.label = None;
         frame.points.push((10.0, 20.0));
         assert!(!frame.is_empty(), "有轨迹点时要画线");
+    }
+
+    #[test]
+    fn empty_frame_renders_fully_transparent_pixels() {
+        let frame = TrailFrame::default();
+        let mut image = render_frame(64.0, 32.0, 1.0, (0, 0), &frame, &Theme::default());
+        let data = image.data().expect("读取图像缓冲");
+        assert!(!data.is_empty());
+        assert!(data.iter().all(|&byte| byte == 0), "空闲帧的每个像素 alpha 必须为 0");
     }
 }
