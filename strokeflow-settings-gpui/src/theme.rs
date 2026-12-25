@@ -327,7 +327,7 @@ mod tests {
             for (ink, bg) in [(p.text_muted, p.surface), (p.text_muted, p.canvas),
                 (p.text_muted, p.selection), (p.accent_soft_fg, p.selection),
                 (s.foreground, s.background), (s.muted, s.background), (s.active_foreground, s.active),
-                (s.accent, s.active), (p.accent, p.surface)] {
+                (s.accent, s.active), (p.accent, p.surface), (p.success, p.surface_alt)] {
                 let (a, b) = (luminance(ink), luminance(bg));
                 assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{ink:?} on {bg:?}");
             }

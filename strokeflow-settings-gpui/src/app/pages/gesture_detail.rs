@@ -1,16 +1,33 @@
 use super::*;
 
-// 纯装饰只需一个绘制节点，不为每个点创建布局和命中区域。
-fn gesture_detail_dots() -> impl IntoElement {
+// 从画布中心向两边铺开，缩放时保持方格等宽、余量对称。
+fn grid_lines(span: f32) -> impl Iterator<Item = f32> {
+    let half = span / 2.;
+    let count = (half / 16.).floor() as i32;
+    (-count..=count)
+        .map(move |i| half + i as f32 * 16.)
+        .filter(move |x| *x > 0. && *x < span)
+}
+
+#[cfg(test)]
+#[test]
+fn plot_grid_keeps_its_center_and_pitch() {
+    assert_eq!(grid_lines(0.).count(), 0);
+    assert_eq!(grid_lines(64.).collect::<Vec<_>>(), [16., 32., 48.]);
+    assert_eq!(grid_lines(51.).collect::<Vec<_>>(), [9.5, 25.5, 41.5]);
+}
+
+fn plot_grid(ink: gpui::Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        |bounds, _, window, _| {
-            let step = size((bounds.size.width - px(26.)) / 13., (bounds.size.height - px(26.)) / 4.);
-            for row in 0..5 {
-                for col in 0..14 {
-                    let origin = bounds.origin + point(px(12.) + step.width * col as f32, px(12.) + step.height * row as f32);
-                    window.paint_quad(gpui::fill(Bounds::new(origin, size(px(2.), px(2.))), rgba(0xFFFFFF2B)).corner_radii(px(1.)));
-                }
+        move |bounds, _, window, _| {
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            for x in grid_lines(w.as_f32()) {
+                window.paint_quad(gpui::fill(Bounds::new(bounds.origin + point(px(x), px(0.)), size(px(1.), h)), ink));
+            }
+            for y in grid_lines(h.as_f32()) {
+                window.paint_quad(gpui::fill(Bounds::new(bounds.origin + point(px(0.), px(y)), size(w, px(1.))), ink));
             }
         },
     )
@@ -128,13 +145,7 @@ impl AppShell {
         let view_copy = view.clone();
         let rerecord = Button::new("detail-rerecord")
             .small()
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(rgba(0xFFFFFF80).into())
-                    .foreground(rgba(0xFFFFFFF2).into())
-                    .hover(rgba(0xFFFFFF32).into())
-                    .active(rgba(0xFFFFFF49).into()),
-            )
+            .custom(soft_variant(true, cx))
             .label("重录这条")
             .disabled(self.record_locked())
             .on_click(move |_, window, cx| {
@@ -249,188 +260,90 @@ impl AppShell {
                     .child(Input::new(&self.name).cleanable(true).w_full()),
             );
 
-        // 轨迹预览：蓝紫渐变 + 微点阵，让手势本身成为详情页的视觉中心。
-        let gradient = if dark {
-            gpui::linear_gradient(
-                135.,
-                gpui::linear_color_stop(rgb(0x47328F), 0.),
-                gpui::linear_color_stop(rgb(0x1B4685), 1.),
-            )
-        } else {
-            gpui::linear_gradient(
-                135.,
-                gpui::linear_color_stop(rgb(0x6150CF), 0.),
-                gpui::linear_color_stop(rgb(0x2D6EB7), 1.),
-            )
-        };
-        let mods = {
-            let kbd = rule_keyboard_mods(&rule);
-            let event = rule_event_mods(&rule);
-            let mut parts: Vec<String> = Vec::new();
-            if !kbd.is_empty() {
-                parts.push(kbd);
-            }
-            if !event.is_empty() {
-                parts.push(event);
-            }
-            parts.join(" + ")
-        };
-        let preview_art: gpui::AnyElement = if has_stroke {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .w_full()
-                .h(px(104.))
-                .when(!rule.enabled, |this| this.opacity(0.62))
-                .child(
-                    trajectory_view(&rule.stroke, 208., 104., rgb(0xFFFFFF).into())
-                        .map(|trajectory| trajectory.into_any_element())
-                        .unwrap_or_else(|| div().into_any_element()),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .w_full()
-                .h(px(104.))
-                .when(!rule.enabled, |this| this.opacity(0.62))
-                .child(icon(rule_event_icon(&rule), 30., rgb(0xFFFFFF).into()))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_semibold()
-                        .text_color(rgb(0xFFFFFF))
-                        .child("滚轮 / 按键组合"),
-                )
-                .child(div().text_size(px(10.5)).text_color(rgba(0xFFFFFFB8)).child("由输入事件直接触发"))
-                .into_any_element()
-        };
+        // 操作与读数在绘图区外，避免遮住长轨迹。无方向的手势直接展示输入事件。
+        let mut trigger = model::trigger_text(rule.trigger).to_string();
+        if has_stroke && !rule.modifiers.is_empty() {
+            trigger.push_str(" + ");
+            trigger.push_str(&rule_event_text(&rule));
+        }
+        let ink = if !rule.enabled { theme.muted_foreground } else { theme.success };
         let preview_card = div()
-            .relative()
             .w_full()
-            .rounded(px(14.))
+            .rounded(px(crate::ui::TILE_RADIUS))
             .border_1()
-            .border_color(rgba(if dark { 0xFFFFFF2B } else { 0xFFFFFF66 }))
-            .bg(gradient)
+            .border_color(theme.border)
             .overflow_hidden()
-            .shadow_sm()
-            .child(gesture_detail_dots())
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .absolute()
-                    .top(px(18.))
-                    .right(px(22.))
-                    .size(px(76.))
-                    .rounded_full()
-                    .bg(rgba(0xFFFFFF0C)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(48.))
-                    .left(px(18.))
-                    .size(px(44.))
-                    .rounded_full()
-                    .bg(rgba(0xFFFFFF0A)),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .whitespace_normal()
+                            .child(trigger),
+                    )
+                    .child(rerecord),
             )
             .child(
                 div()
                     .relative()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p(px(13.))
                     .w_full()
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .h(px(26.))
-                                            .px(px(9.))
-                                            .rounded(px(7.))
-                                            .border_1()
-                                            .border_color(rgba(0xFFFFFF33))
-                                            .bg(rgba(0xFFFFFF1C))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(div().size(px(6.)).rounded_full().bg(rgb(0xFFFFFF)))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .font_semibold()
-                                                    .text_color(rgb(0xFFFFFF))
-                                                    .child(model::trigger_text(rule.trigger)),
-                                            ),
-                                    )
-                                    .when(!mods.is_empty(), |this| {
-                                        this.child(
-                                            div()
-                                                .min_w(px(0.))
-                                                .whitespace_normal()
-                                                .text_size(px(12.))
-                                                .font_semibold()
-                                                .text_color(rgba(0xFFFFFFE8))
-                                                .child(mods),
-                                        )
-                                    }),
-                            )
-                            .child(rerecord),
-                    )
-                    .child(preview_art)
-                    .when(has_stroke, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .min_h(px(36.))
-                                .px(px(10.))
-                                .py(px(5.))
-                                .rounded(px(9.))
-                                .bg(rgba(0x00000024))
-                                .border_1()
-                                .border_color(rgba(0xFFFFFF1F))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(10.))
-                                        .text_color(rgba(0xFFFFFFB8))
-                                        .child("方向序列 · 起 → 终"),
-                                )
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .whitespace_normal()
-                                        .text_size(px(15.))
-                                        .font_semibold()
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(direction_glyphs(&rule.stroke)),
-                                ),
-                        )
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(crate::theme::surface_alt(dark))
+                    .when(has_stroke, |el| {
+                        el.h(px(128.))
+                            .child(plot_grid(theme.muted_foreground.opacity(0.12)))
+                            .children(trajectory_view(&rule.stroke, 208., 104., ink))
+                    })
+                    .when(!has_stroke, |el| {
+                        el.gap_2()
+                            .p_4()
+                            .child(icon(rule_event_icon(&rule), 22., ink))
+                            .child(div().text_size(px(13.)).text_color(theme.foreground).child(rule_event_text(&rule)))
                     }),
-            );
+            )
+            .when(has_stroke, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("方向 · {} 段", rule.stroke.len())),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .whitespace_normal()
+                                .text_size(px(16.))
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(direction_glyphs(&rule.stroke)),
+                        ),
+                )
+            });
 
         // 动作摘要保持紧凑，只展示类型色标与可复制的动作值。
         let action_summary = div()
