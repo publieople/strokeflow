@@ -133,6 +133,22 @@ fn send_chord(chord: &[String]) {
                 volume_toggle();
                 return;
             }
+            "media_play_pause" | "media_playpause" | "play_pause" => {
+                media_control("toggle", keys::keysym(&name));
+                return;
+            }
+            "media_next_track" | "media_next" => {
+                media_control("next", keys::keysym(&name));
+                return;
+            }
+            "media_prev_track" | "media_prev" => {
+                media_control("previous", keys::keysym(&name));
+                return;
+            }
+            "media_stop" => {
+                media_control("stop", keys::keysym(&name));
+                return;
+            }
             _ => {}
         }
     }
@@ -144,6 +160,27 @@ fn send_chord(chord: &[String]) {
         Ok(status) if status.success() => {}
         Ok(status) => eprintln!("strokeflow: wtype 失败（{status}）：{args:?}"),
         Err(error) => eprintln!("strokeflow: 启动 wtype 失败（{error}）"),
+    }
+}
+
+/// 媒体键优先交给 Noctalia 走 MPRIS 控制正在播放的应用（不依赖前台焦点和合成器 XF86 绑定），
+/// 失败时再退回 wtype 发 XF86Audio* 按键。
+fn media_control(subcommand: &str, fallback_keysym: String) {
+    let ok = Command::new("noctalia")
+        .args(["msg", "media", subcommand])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if ok {
+        return;
+    }
+    let args = vec!["-k".to_string(), fallback_keysym];
+    match Command::new("wtype").args(&args).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("strokeflow: 媒体键兜底 wtype 失败（{status}）"),
+        Err(error) => eprintln!("strokeflow: 媒体键执行失败（{error}）"),
     }
 }
 
@@ -174,6 +211,10 @@ fn run_shell(
     window_id: Option<u64>,
 ) {
     let pid = window_id.and_then(niri::window_pid);
+    if !shell_env_ready(command, pid, window_id) {
+        eprintln!("strokeflow: 目标窗口不可用（pid/window_id 缺失），为安全起见跳过 shell 命令：{command}");
+        return;
+    }
     let Some(command) = substitute_proc_id(command, pid) else {
         eprintln!("strokeflow: 找不到目标窗口 PID，为安全起见跳过命令：{command}");
         return;
@@ -195,6 +236,9 @@ fn run_shell(
     };
     if let Some(pid) = pid {
         process.env("WG_PROCID", pid.to_string());
+    }
+    if let Some(window_id) = window_id {
+        process.env("WG_WINDOW_ID", window_id.to_string());
     }
     let dir = working_dir.map(|d| d.to_string()).or_else(|| {
         if auto_working_dir {
@@ -222,6 +266,24 @@ fn substitute_proc_id(command: &str, pid: Option<u32>) -> Option<String> {
         return Some(command.to_string());
     }
     pid.map(|pid| command.replace("%WG_PROCID%", &pid.to_string()))
+}
+
+/// shell 命令只要引用了 `$WG_PROCID` / `%WG_PROCID%` 或 `$WG_WINDOW_ID` / `%WG_WINDOW_ID%`，
+/// 对应变量拿不到值就必须整条跳过：否则 `kill -9 $WG_PROCID` 会找不到 pid 失败。
+fn shell_env_ready(command: &str, pid: Option<u32>, window_id: Option<u64>) -> bool {
+    let needs_pid = ["%WG_PROCID%", "$WG_PROCID", "${WG_PROCID}"]
+        .iter()
+        .any(|k| command.contains(k));
+    let needs_wid = ["%WG_WINDOW_ID%", "$WG_WINDOW_ID", "${WG_WINDOW_ID}"]
+        .iter()
+        .any(|k| command.contains(k));
+    if needs_pid && pid.is_none() {
+        return false;
+    }
+    if needs_wid && window_id.is_none() {
+        return false;
+    }
+    true
 }
 
 fn command_in_path(name: &str) -> bool {
@@ -521,5 +583,22 @@ mod tests {
             Some(vec!["ghostty", "-e"])
         );
         assert_eq!(terminal_launch_args(|_| false), None);
+    }
+
+    #[test]
+    fn shell_env_guard_blocks_unexpanded_kill_targets() {
+        assert!(shell_env_ready("echo hi", None, None));
+        assert!(!shell_env_ready("kill -9 $WG_PROCID", None, None));
+        assert!(shell_env_ready("kill -9 $WG_PROCID", Some(123), None));
+        assert!(!shell_env_ready(
+            "niri msg action close-window --id \"$WG_WINDOW_ID\"",
+            Some(123),
+            None
+        ));
+        assert!(shell_env_ready(
+            "niri msg action close-window --id \"$WG_WINDOW_ID\"",
+            Some(123),
+            Some(42)
+        ));
     }
 }

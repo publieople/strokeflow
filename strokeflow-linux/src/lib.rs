@@ -7,6 +7,7 @@
 //! - [`niri`]：调用 `niri msg --json` 获取焦点窗口、输出几何；
 //! - [`engine`]：把以上部件接成常驻主循环。
 
+pub mod adapt;
 pub mod config_file;
 pub mod default_config;
 pub mod engine;

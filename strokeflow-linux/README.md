@@ -41,6 +41,7 @@ sudo udevadm trigger --action=add --subsystem-match=input
 cargo build -p strokeflow-linux --release
 ./target/release/strokeflow-linux devices        # 自检：设备、uinput、niri、wtype 是否就绪
 ./target/release/strokeflow-linux check-config   # 自检：配置能否加载
+./target/release/strokeflow-linux adapt            # 将 Windows 导出的配置适配为 CachyOS/niri（自动备份原文件）
 ./target/release/strokeflow-linux run            # 启动常驻手势服务
 ```
 

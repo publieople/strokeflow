@@ -43,9 +43,10 @@ pub fn keysym(name: &str) -> String {
         "volume_up" | "volumeup" => "XF86AudioRaiseVolume",
         "volume_down" | "volumedown" => "XF86AudioLowerVolume",
         "volume_mute" | "volumemute" | "mute" => "XF86AudioMute",
-        "media_play" | "play_pause" => "XF86AudioPlay",
-        "media_next" => "XF86AudioNext",
-        "media_prev" => "XF86AudioPrev",
+        "media_play" | "media_play_pause" | "play_pause" => "XF86AudioPlay",
+        "media_next" | "media_next_track" => "XF86AudioNext",
+        "media_prev" | "media_prev_track" => "XF86AudioPrev",
+        "media_stop" => "XF86AudioStop",
         "win" | "super" | "meta" | "logo" => "Super_L",
         "ctrl" | "control" => "Control_L",
         "alt" => "Alt_L",
@@ -54,16 +55,26 @@ pub fn keysym(name: &str) -> String {
         "oem_plus" | "equal" | "equals" | "=" => "equal",
         "minus" | "oem_minus" | "-" => "minus",
         "+" => "plus",
-        "comma" => "comma",
-        "period" | "dot" => "period",
-        "slash" => "slash",
-        "backslash" => "backslash",
-        "semicolon" => "semicolon",
-        "apostrophe" | "quote" => "apostrophe",
-        "grave" | "backtick" => "grave",
-        "bracketleft" => "bracketleft",
-        "bracketright" => "bracketright",
+        "comma" | "oem_comma" | "," => "comma",
+        "period" | "dot" | "oem_period" | "." => "period",
+        "slash" | "oem_2" | "/" => "slash",
+        "backslash" | "oem_5" | "\\" => "backslash",
+        "semicolon" | "oem_1" | ";" => "semicolon",
+        "apostrophe" | "quote" | "oem_7" | "'" => "apostrophe",
+        "grave" | "backtick" | "oem_3" | "`" => "grave",
+        "bracketleft" | "oem_4" | "[" => "bracketleft",
+        "bracketright" | "oem_6" | "]" => "bracketright",
+        "less" | "<" => "less",
+        "greater" | ">" => "greater",
         _ => {
+            // Windows 小键盘键名 numpad0..numpad9 → xkb KP_0..KP_9
+            if let Some(rest) = lower.strip_prefix("numpad") {
+                if rest.len() == 1 {
+                    if let Some(digit) = rest.chars().next().filter(|c| c.is_ascii_digit()) {
+                        return format!("KP_{digit}");
+                    }
+                }
+            }
             // f1..f24 统一成大写 F1..F24
             if let Some(rest) = lower.strip_prefix('f') {
                 if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
@@ -149,5 +160,29 @@ mod tests {
         let minus = chord_args(&["ctrl".into(), "oem_minus".into()]);
         assert_eq!(minus, vec!["-M", "ctrl", "-k", "minus", "-m", "ctrl"]);
         assert!(!minus.iter().any(|arg| arg == "-"));
+    }
+
+    #[test]
+    fn windows_oem_punctuation_numpad_and_media_names_resolve() {
+        for (input, expected) in [
+            ("oem_4", "bracketleft"),
+            ("oem_6", "bracketright"),
+            ("oem_5", "backslash"),
+            ("oem_7", "apostrophe"),
+            ("oem_1", "semicolon"),
+            ("oem_2", "slash"),
+            ("oem_3", "grave"),
+            ("oem_period", "period"),
+            ("<", "less"),
+            (">", "greater"),
+            ("numpad0", "KP_0"),
+            ("numpad7", "KP_7"),
+            ("media_play_pause", "XF86AudioPlay"),
+            ("media_next_track", "XF86AudioNext"),
+            ("media_prev_track", "XF86AudioPrev"),
+            ("media_stop", "XF86AudioStop"),
+        ] {
+            assert_eq!(keysym(input), expected, "{input} 应映射到 {expected}");
+        }
     }
 }

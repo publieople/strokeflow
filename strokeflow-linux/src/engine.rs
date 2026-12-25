@@ -150,6 +150,8 @@ pub struct Engine {
     pointer: Point,
     outputs: Vec<OutputGeometry>,
     last_wheel_modifier: Option<Instant>,
+    paused: bool,
+    pause_combo_latched: bool,
 }
 
 impl Engine {
@@ -180,6 +182,8 @@ impl Engine {
             pointer,
             outputs,
             last_wheel_modifier: None,
+            paused: false,
+            pause_combo_latched: false,
         }
     }
 
@@ -265,6 +269,7 @@ impl Engine {
                     events.clear();
                 }
             }
+            self.check_pause_hotkey();
 
             if self.mice.is_empty() {
                 return Err("所有鼠标设备都已断开".to_string());
@@ -280,6 +285,36 @@ impl Engine {
         modifiers.sort_by_key(|m| modifier_order(*m));
         modifiers.dedup();
         modifiers
+    }
+
+    fn check_pause_hotkey(&mut self) {
+        let groups = match hotkey_evdev_groups(&self.config.general.pause_resume_hotkey) {
+            Some(groups) if !groups.is_empty() => groups,
+            _ => {
+                self.pause_combo_latched = false;
+                return;
+            }
+        };
+        let pressed = hotkey_groups_satisfied(&groups, |code| {
+            self.keyboards.iter().any(|kb| kb.is_key_pressed(code))
+        });
+        if pressed && !self.pause_combo_latched {
+            self.pause_combo_latched = true;
+            self.paused = !self.paused;
+            if self.paused {
+                if let Some(active) = self.current.take() {
+                    let _ = active.session.finish(self.pointer, &active.config);
+                }
+                self.clear_overlay();
+            }
+            eprintln!(
+                "strokeflow: 手势已{}（暂停热键 {:?}）",
+                if self.paused { "暂停，鼠标恢复正常使用" } else { "恢复" },
+                self.config.general.pause_resume_hotkey
+            );
+        } else if !pressed {
+            self.pause_combo_latched = false;
+        }
     }
 
     fn process_mouse_events(&mut self, events: &[RawEvent]) {
@@ -300,6 +335,12 @@ impl Engine {
     }
 
     fn process_mouse_packet(&mut self, packet: &[RawEvent]) {
+        if self.paused {
+            if let Err(error) = self.vm.emit_batch(packet) {
+                eprintln!("strokeflow: 暂停状态下转发鼠标事件失败（{error}）");
+            }
+            return;
+        }
         let mut forward: Vec<RawEvent> = Vec::with_capacity(packet.len());
         let mut moved = false;
 
@@ -376,11 +417,7 @@ impl Engine {
                 }
                 (EV_REL, REL_WHEEL_HI_RES) | (EV_REL, REL_HWHEEL_HI_RES) => {
                     if self.current.is_some() {
-                        let base = if event.code == REL_WHEEL_HI_RES {
-                            Modifier::WheelForward
-                        } else {
-                            Modifier::WheelBackward
-                        };
+                        let base = wheel_modifier(event.code, event.value);
                         let passthrough = self
                             .current
                             .as_ref()
@@ -609,17 +646,65 @@ impl Engine {
 }
 
 fn wheel_modifier(code: u16, value: i32) -> Modifier {
-    if code == REL_HWHEEL {
+    // evdev 约定：垂直滚轮 value < 0 表示上滚（向前），水平滚轮 value > 0 表示向右。
+    if code == REL_HWHEEL || code == REL_HWHEEL_HI_RES {
         if value > 0 {
             Modifier::WheelForward
         } else {
             Modifier::WheelBackward
         }
-    } else if value > 0 {
+    } else if value < 0 {
         Modifier::WheelForward
     } else {
         Modifier::WheelBackward
     }
+}
+
+/// 把 `pause_resume_hotkey` 里的按键名映射成 evdev 键码候选组（左右修饰键互为等价候选）。
+/// 无法识别的按键名返回 None（该热键不生效，宁可不匹配也不误判）。
+fn hotkey_evdev_groups(hotkey: &[String]) -> Option<Vec<Vec<u16>>> {
+    let mut groups = Vec::new();
+    for name in hotkey {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let codes: Vec<u16> = match lower.as_str() {
+            "ctrl" | "control" => vec![29, 97],
+            "shift" => vec![42, 54],
+            "alt" => vec![56, 100],
+            "win" | "super" | "meta" | "logo" => vec![125, 126],
+            "esc" => vec![1],
+            "backspace" => vec![14],
+            "tab" => vec![15],
+            "enter" | "return" => vec![28],
+            "space" => vec![57],
+            other if other.len() == 1 && other.as_bytes()[0].is_ascii_lowercase() => {
+                // Linux 输入子系统字母键码表（按 QWERTY 键盘三行排布，非字母顺序）
+                const ROWS: &[(u16, &str)] = &[
+                    (16, "qwertyuiop"),
+                    (30, "asdfghjkl"),
+                    (44, "zxcvbnm"),
+                ];
+                let b = other.as_bytes()[0];
+                match ROWS.iter().find_map(|(start, row)| row.find(char::from(b)).map(|pos| *start + pos as u16)) {
+                    Some(code) => vec![code],
+                    None => return None,
+                }
+            }
+            other if other.len() == 1 && other.as_bytes()[0].is_ascii_digit() => {
+                let d = (other.as_bytes()[0] - b'0') as u16;
+                vec![if d == 0 { 11 } else { d + 1 }]
+            }
+            _ => return None,
+        };
+        groups.push(codes);
+    }
+    Some(groups)
+}
+
+fn hotkey_groups_satisfied(groups: &[Vec<u16>], mut is_pressed: impl FnMut(u16) -> bool) -> bool {
+    !groups.is_empty() && groups.iter().all(|group| group.iter().any(|&code| is_pressed(code)))
 }
 
 fn modifier_order(modifier: Modifier) -> u8 {
@@ -749,5 +834,26 @@ mod tests {
         assert_eq!(forward.len(), 10, "手势期间移动事件必须全部转发给虚拟鼠标");
         assert_eq!(session.stroke(), &[gesture_core::direction::Direction::N]);
         assert!(motion_delta(REL_WHEEL, 1) == (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_direction_matches_linux_evdev_convention() {
+        assert_eq!(wheel_modifier(REL_WHEEL, -1), Modifier::WheelForward);
+        assert_eq!(wheel_modifier(REL_WHEEL_HI_RES, -120), Modifier::WheelForward);
+        assert_eq!(wheel_modifier(REL_WHEEL, 1), Modifier::WheelBackward);
+        assert_eq!(wheel_modifier(REL_HWHEEL, 1), Modifier::WheelForward);
+        assert_eq!(wheel_modifier(REL_HWHEEL_HI_RES, -120), Modifier::WheelBackward);
+    }
+
+    #[test]
+    fn pause_hotkey_evdev_groups_support_chords_and_unknown_keys() {
+        let keys: Vec<String> = ["ctrl", "alt", "shift", "w"].iter().map(|s| s.to_string()).collect();
+        let groups = hotkey_evdev_groups(&keys).unwrap();
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[3], vec![17], "字母 w 对应 KEY_W=17");
+        assert!(hotkey_groups_satisfied(&groups, |c| [29, 56, 42, 17].contains(&c)));
+        assert!(hotkey_groups_satisfied(&groups, |c| [97, 100, 54, 17].contains(&c)), "右修饰键同样命中");
+        assert!(!hotkey_groups_satisfied(&groups, |c| [29, 56, 17].contains(&c)), "缺 Shift 不命中");
+        assert!(hotkey_evdev_groups(&["ctrl".into(), "nonexistent_key".into()]).is_none());
     }
 }

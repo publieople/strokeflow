@@ -201,6 +201,14 @@ impl KeyboardDevice {
             Err(_) => ModifierTracker::new(),
         }
     }
+
+    /// 某个物理键当前是否按住（只读查询内核按键位图，不抓取键盘）。
+    pub fn is_key_pressed(&self, code: u16) -> bool {
+        self.device
+            .get_key_state()
+            .map(|keys| keys.contains(KeyCode::new(code)))
+            .unwrap_or(false)
+    }
 }
 
 impl std::fmt::Debug for KeyboardDevice {

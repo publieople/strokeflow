@@ -5,6 +5,7 @@
 //!   strokeflow-linux run            同上
 //!   strokeflow-linux devices        检查输入设备、uinput、niri、wtype 是否就绪
 //!   strokeflow-linux check-config   检查配置文件能否加载
+//!   strokeflow-linux adapt          把 Windows 导出的配置适配为 CachyOS/niri 配置
 //!   strokeflow-linux --version
 
 use std::process::Command;
@@ -203,25 +204,111 @@ fn run() -> i32 {
     }
 }
 
+
+fn adapt_cli(args: &[String]) -> i32 {
+    let mut input: Option<std::path::PathBuf> = None;
+    let mut output: Option<std::path::PathBuf> = None;
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--in" => input = it.next().map(std::path::PathBuf::from),
+            "--out" => output = it.next().map(std::path::PathBuf::from),
+            "-h" | "--help" => {
+                println!(
+                    "用法：strokeflow-linux adapt [--in <Windows配置.toml>] [--out <输出.toml>]\n\
+                     默认：--in 取当前配置文件路径，--out 与 --in 相同（覆盖前自动备份为 .bak-win-<时间戳>）"
+                );
+                return 0;
+            }
+            other if input.is_none() && !other.starts_with('-') => {
+                input = Some(std::path::PathBuf::from(other));
+            }
+            other => {
+                eprintln!("adapt 未知参数：{other}");
+                return 2;
+            }
+        }
+    }
+
+    let Some(in_path) = input.or_else(config_file::config_path) else {
+        eprintln!("strokeflow: 找不到配置文件路径，请用 --in 指定");
+        return 1;
+    };
+    let out_path = output.unwrap_or_else(|| in_path.clone());
+    let text = match std::fs::read_to_string(&in_path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("strokeflow: 读取 {} 失败：{error}", in_path.display());
+            return 1;
+        }
+    };
+    let mut config = match gesture_core::config::Config::from_toml(&text) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("strokeflow: 解析 {} 失败：{error}", in_path.display());
+            return 1;
+        }
+    };
+    let notes = strokeflow_linux::adapt::adapt_windows_config(&mut config, Some(&out_path));
+    let out_text = config.to_toml();
+    if let Err(error) = gesture_core::config::Config::from_toml(&out_text) {
+        eprintln!("strokeflow: 自检失败，适配结果无法重新解析：{error}");
+        return 1;
+    }
+
+    if out_path.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = out_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.toml".into());
+        let bak = out_path.with_file_name(format!("{name}.bak-win-{stamp}"));
+        if let Err(error) = std::fs::copy(&out_path, &bak) {
+            eprintln!("strokeflow: 备份原配置失败：{error}");
+            return 1;
+        }
+        println!("已备份原配置到 {}", bak.display());
+    }
+    if let Some(parent) = out_path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("strokeflow: 创建目录 {} 失败：{error}", parent.display());
+            return 1;
+        }
+    }
+    if let Err(error) = std::fs::write(&out_path, &out_text) {
+        eprintln!("strokeflow: 写入 {} 失败：{error}", out_path.display());
+        return 1;
+    }
+    println!("已写入适配后的配置：{}", out_path.display());
+    for note in &notes {
+        println!("  - {note}");
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         None | Some("run") => run(),
         Some("devices") => devices(),
         Some("check-config") => check_config(),
+        Some("adapt") => adapt_cli(&args),
         Some("--version") | Some("-V") => {
             println!("strokeflow-linux {VERSION}");
             0
         }
         Some("--help") | Some("-h") => {
             println!(
-                "strokeflow-linux {VERSION}\n\n用法：strokeflow-linux [run|devices|check-config|--version]\n\n{}",
+                "strokeflow-linux {VERSION}\n\n用法：strokeflow-linux [run|devices|check-config|adapt|--version]\n\n{}",
                 permission_help()
             );
             0
         }
         Some(other) => {
-            eprintln!("未知子命令：{other}\n用法：strokeflow-linux [run|devices|check-config|--version]");
+            eprintln!("未知子命令：{other}\n用法：strokeflow-linux [run|devices|check-config|adapt|--version]");
             2
         }
     };
