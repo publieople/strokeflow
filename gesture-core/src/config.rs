@@ -531,6 +531,22 @@ pub fn app_disabled(disabled_apps: &[String], process: Option<&str>) -> bool {
     process.is_some_and(|name| disabled_apps.iter().any(|app| app.eq_ignore_ascii_case(name)))
 }
 
+/// 按窗口整体判断是否禁用：进程名、Wayland app_id、可执行文件 basename 任一命中即禁用。
+/// Windows 上 app_id 通常为 None，行为与只查 process 一致；Wayland 下用户填 app_id 或程序名都能命中。
+pub fn window_app_disabled(disabled_apps: &[String], window: &WindowInfo) -> bool {
+    if app_disabled(disabled_apps, window.process.as_deref())
+        || app_disabled(disabled_apps, window.app_id.as_deref())
+    {
+        return true;
+    }
+    let file_name = window
+        .path
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str());
+    app_disabled(disabled_apps, file_name)
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Config, toml::de::Error> {
         toml::from_str(text)
@@ -621,7 +637,7 @@ impl Config {
         trigger: TriggerKey,
         window: &WindowInfo,
     ) -> Option<&GestureRule> {
-        if app_disabled(&self.general.disabled_apps, window.process.as_deref()) {
+        if window_app_disabled(&self.general.disabled_apps, window) {
             return None;
         }
         let mask = modifier_mask(modifiers);
@@ -1750,5 +1766,33 @@ action = { type = "window", op = "close" }
         ] {
             assert!(schema.contains(key), "schema 缺少 {key}");
         }
+    }
+
+    #[test]
+    fn window_app_disabled_matches_app_id_and_exe_basename() {
+        let disabled = vec!["firefox".to_string(), "Steam".to_string()];
+        let by_app_id = WindowInfo {
+            path: Some("/usr/bin/firefox".into()),
+            process: Some("firefox-bin".into()),
+            app_id: Some("Firefox".into()),
+            title: None,
+        };
+        assert!(window_app_disabled(&disabled, &by_app_id));
+
+        let by_exe_name = WindowInfo {
+            path: Some("/opt/steam/Steam".into()),
+            process: None,
+            app_id: Some("steamwebhelper".into()),
+            title: None,
+        };
+        assert!(window_app_disabled(&disabled, &by_exe_name));
+
+        let allowed = WindowInfo {
+            path: Some("/usr/bin/ghostty".into()),
+            process: Some("ghostty".into()),
+            app_id: Some("com.mitchellh.ghostty".into()),
+            title: None,
+        };
+        assert!(!window_app_disabled(&disabled, &allowed));
     }
 }

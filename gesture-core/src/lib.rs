@@ -7,4 +7,5 @@ pub mod defaults;
 pub mod direction;
 pub mod recognizer;
 pub mod screen_edges;
+pub mod session;
 pub mod update;

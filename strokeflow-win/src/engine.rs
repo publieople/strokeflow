@@ -13,7 +13,7 @@ use windows::Win32::Foundation::HWND;
 use crate::executor;
 use crate::hook::{self, InputEvent};
 use crate::overlay::DrawCmd;
-use crate::session::{ModifierOutcome, Outcome, Session};
+use gesture_core::session::{ModifierOutcome, Outcome, Session};
 use crate::window_info;
 
 /// 当前生效的配置：热重载时整体换掉；进行中的手势继续用它起手时的快照。
@@ -223,7 +223,7 @@ fn update_label(active: &mut Current, draw: &Sender<DrawCmd>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Outcome, Session};
+    use gesture_core::session::{Outcome, Session};
     use gesture_core::action::{Action, WindowOp};
     use gesture_core::config::{TriggerKey, WindowInfo};
 

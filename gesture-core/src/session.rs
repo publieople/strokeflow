@@ -3,10 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use gesture_core::action::Action;
-use gesture_core::config::{Config, GestureRule, Modifier, RecognizerConfig, TriggerKey, WindowInfo};
-use gesture_core::direction::Direction;
-use gesture_core::recognizer::{Point, Recognizer};
+use crate::action::Action;
+use crate::config::{Config, GestureRule, Modifier, RecognizerConfig, TriggerKey, WindowInfo};
+use crate::direction::Direction;
+use crate::recognizer::{Point, Recognizer};
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -194,7 +194,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gesture_core::action::{KeySequence, WindowOp};
+    use crate::action::{KeySequence, WindowOp};
 
     /// 会话逻辑用的固定配置：会话怎么判与出厂手势库无关，库里条目多了会互相干扰。
     const FIXTURE: &str = r#"
