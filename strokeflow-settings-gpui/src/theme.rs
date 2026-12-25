@@ -37,52 +37,52 @@ struct Palette {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            canvas: rgb(0x11141D).into(),
-            surface: rgb(0x191D29).into(),
-            surface_alt: rgb(0x212635).into(),
-            inset: rgb(0x121622).into(),
-            border: rgb(0x2D3345).into(),
-            border_strong: rgb(0x464F67).into(),
-            text: rgb(0xF3F5FF).into(),
-            text_secondary: rgb(0xBEC6DC).into(),
-            text_muted: rgb(0x98A3BF).into(),
-            accent: rgb(0x91ACFF).into(),
-            accent_hover: rgb(0xAEC2FF).into(),
-            accent_active: rgb(0x7895F4).into(),
-            accent_soft: rgb(0x29365B).into(),
-            accent_soft_fg: rgb(0xD4E0FF).into(),
-            selection: rgb(0x253153).into(),
-            hover: rgb(0x222A3D).into(),
+            canvas: rgb(0x0D111C).into(),
+            surface: rgb(0x151B2A).into(),
+            surface_alt: rgb(0x1C2436).into(),
+            inset: rgb(0x0F1421).into(),
+            border: rgb(0x2D3850).into(),
+            border_strong: rgb(0x485775).into(),
+            text: rgb(0xF4F6FF).into(),
+            text_secondary: rgb(0xC3CBE0).into(),
+            text_muted: rgb(0x9CA8C4).into(),
+            accent: rgb(0x85A8FF).into(),
+            accent_hover: rgb(0xA6BFFF).into(),
+            accent_active: rgb(0x6A90F4).into(),
+            accent_soft: rgb(0x26365F).into(),
+            accent_soft_fg: rgb(0xD2DEFF).into(),
+            selection: rgb(0x23335A).into(),
+            hover: rgb(0x242E45).into(),
             success: rgb(0x4CC38A).into(),
             warning: rgb(0xF0B45C).into(),
             danger: rgb(0xFF7070).into(),
             info: rgb(0x60B4FF).into(),
-            sidebar: rgb(0x0A0C10).into(),
+            sidebar: rgb(0x090E1B).into(),
             scrim: rgb(0x05070A).opacity(0.66).into(),
         }
     } else {
         Palette {
-            canvas: rgb(0xF5F7FC).into(),
+            canvas: rgb(0xEDF1F8).into(),
             surface: rgb(0xFFFFFF).into(),
-            surface_alt: rgb(0xF7F9FE).into(),
-            inset: rgb(0xEFF2FA).into(),
-            border: rgb(0xDFE4F0).into(),
-            border_strong: rgb(0xBBC4D9).into(),
-            text: rgb(0x182139).into(),
-            text_secondary: rgb(0x434F6A).into(),
-            text_muted: rgb(0x596681).into(),
-            accent: rgb(0x3956CE).into(),
-            accent_hover: rgb(0x304ABB).into(),
-            accent_active: rgb(0x273E9D).into(),
-            accent_soft: rgb(0xE1E8FF).into(),
-            accent_soft_fg: rgb(0x293FAD).into(),
-            selection: rgb(0xE7EDFF).into(),
-            hover: rgb(0xF1F4FC).into(),
+            surface_alt: rgb(0xF5F7FC).into(),
+            inset: rgb(0xE9EEF8).into(),
+            border: rgb(0xD6DEEE).into(),
+            border_strong: rgb(0xB4C0D8).into(),
+            text: rgb(0x17213A).into(),
+            text_secondary: rgb(0x424F6B).into(),
+            text_muted: rgb(0x586680).into(),
+            accent: rgb(0x3C56DA).into(),
+            accent_hover: rgb(0x3049C4).into(),
+            accent_active: rgb(0x263BA4).into(),
+            accent_soft: rgb(0xE2E9FF).into(),
+            accent_soft_fg: rgb(0x2A41B5).into(),
+            selection: rgb(0xE2EAFE).into(),
+            hover: rgb(0xEDF2FD).into(),
             success: rgb(0x087052).into(),
             warning: rgb(0x945100).into(),
             danger: rgb(0xB82F48).into(),
             info: rgb(0x165FAB).into(),
-            sidebar: rgb(0xEDF1FA).into(),
+            sidebar: rgb(0x101A32).into(),
             scrim: rgb(0x0B0E14).opacity(0.42).into(),
         }
     }
@@ -128,25 +128,51 @@ pub struct TitlebarColors {
     pub active_background: Hsla,
 }
 
+/// 导航与标题栏始终使用深靛蓝，明暗主题共享同一块稳定锚点。
+pub struct SidebarColors {
+    pub background: Hsla,
+    pub border: Hsla,
+    pub foreground: Hsla,
+    pub muted: Hsla,
+    pub hover: Hsla,
+    pub active: Hsla,
+    pub active_foreground: Hsla,
+    pub accent: Hsla,
+}
+
+pub fn sidebar_colors(dark: bool) -> SidebarColors {
+    let hex = |v: u32| -> Hsla { rgb(v).into() };
+    SidebarColors {
+        background: palette(dark).sidebar,
+        border: hex(0x202C47),
+        foreground: hex(0xBBC7E1),
+        muted: hex(0x8D9BB8),
+        hover: hex(0x1A2742),
+        active: hex(0x263A66),
+        active_foreground: hex(0xF4F7FF),
+        accent: hex(0x91B2FF),
+    }
+}
+
 pub fn titlebar_colors(dark: bool, active: bool, is_close: bool) -> TitlebarColors {
-    let p = palette(dark);
-    let foreground = if active { p.text_secondary } else { p.text_muted };
+    let s = sidebar_colors(dark);
+    let foreground = if active { s.foreground } else { s.muted };
     let on_filled: Hsla = if dark { rgb(0x0B1018).into() } else { rgb(0xFFFFFF).into() };
     if is_close {
         TitlebarColors {
-            background: p.sidebar,
+            background: s.background,
             foreground,
             hover_foreground: on_filled,
-            hover_background: p.danger,
-            active_background: p.danger.opacity(0.85),
+            hover_background: palette(dark).danger,
+            active_background: palette(dark).danger.opacity(0.85),
         }
     } else {
         TitlebarColors {
-            background: p.sidebar,
+            background: s.background,
             foreground,
-            hover_foreground: p.text,
-            hover_background: p.hover,
-            active_background: p.selection,
+            hover_foreground: s.active_foreground,
+            hover_background: s.hover,
+            active_background: s.active,
         }
     }
 }
@@ -223,13 +249,14 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) -> bool {
         theme.colors.list_highlight_foreground = p.accent;
         theme.colors.popover = p.surface_alt;
         theme.colors.popover_foreground = p.text;
-        theme.colors.sidebar = p.sidebar;
-        theme.colors.sidebar_border = p.border;
-        theme.colors.sidebar_foreground = p.text_secondary;
-        theme.colors.sidebar_accent = p.hover;
-        theme.colors.sidebar_accent_foreground = p.text;
-        theme.colors.sidebar_primary = p.selection;
-        theme.colors.sidebar_primary_foreground = p.accent_soft_fg;
+        let s = sidebar_colors(dark);
+        theme.colors.sidebar = s.background;
+        theme.colors.sidebar_border = s.border;
+        theme.colors.sidebar_foreground = s.foreground;
+        theme.colors.sidebar_accent = s.hover;
+        theme.colors.sidebar_accent_foreground = s.active_foreground;
+        theme.colors.sidebar_primary = s.active;
+        theme.colors.sidebar_primary_foreground = s.active_foreground;
         theme.colors.title_bar = p.canvas;
         theme.colors.title_bar_border = p.border;
         theme.colors.status_bar = p.surface;
@@ -296,9 +323,11 @@ mod tests {
         }
         for dark in [true, false] {
             let p = super::palette(dark);
+            let s = super::sidebar_colors(dark);
             for (ink, bg) in [(p.text_muted, p.surface), (p.text_muted, p.canvas),
                 (p.text_muted, p.selection), (p.accent_soft_fg, p.selection),
-                (p.text_secondary, p.sidebar), (p.accent, p.surface)] {
+                (s.foreground, s.background), (s.muted, s.background), (s.active_foreground, s.active),
+                (s.accent, s.active), (p.accent, p.surface)] {
                 let (a, b) = (luminance(ink), luminance(bg));
                 assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{ink:?} on {bg:?}");
             }

@@ -14,6 +14,7 @@ mod model;
 mod screen_map;
 mod test_panel;
 mod theme;
+mod ui;
 mod transfer;
 
 use std::path::PathBuf;
