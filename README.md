@@ -10,13 +10,13 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1"></a>
 </p>
 
-当前版本 **v0.1.3**，仅提供 Windows（x64）后端。设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
+当前版本 **v0.2.0**，仅提供 Windows（x64）后端。设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
 ## 功能概览
 
 - **全局手势**：方向序列 + 修饰键 + 作用范围（全局 / 指定应用 / 场景），内置 66 条默认手势（全局 52 条 + 应用场景 14 条），支持 8 类动作：按键序列、发送文本、命令行、窗口操作、启动应用、网页搜索、音量、任务切换。
 - **触发角与摩擦边**：默认 4 个触发角（左下开始、左上切换任务、右上任务视图、右下显示桌面）与左/右摩擦边（控制面板、任务管理器）；上/下摩擦边默认「什么也不做」，不会自动锁屏或关机。按 WGestures 1.8.x 行为独立重写，未复用其 GPL 源码或结构。
-- **原生设置界面**：手势、场景、触发角与摩擦边、选项、测试、导入导出、关于、快速入门共八页；支持草稿保存/放弃、录制弹窗、搜索排序、拖动调序、行内改名、跨页右键跳转、7 步新手引导与统一动效。
+- **原生设置界面**：手势、场景、触发角与摩擦边、选项、测试、导入导出、关于、快速入门共八页；支持卡片式手势列表、方格画板轨迹预览、草稿保存/放弃、录制弹窗、搜索排序、拖动调序、行内改名、跨页右键跳转、7 步新手引导与统一弹簧动效；选项页采用折叠分组，可在软件内切换跟随系统/浅色/深色界面主题。
 - **常驻与托盘**：托盘提供暂停/继续、设置、快速入门、退出，左键双击打开设置；设置窗口由常驻进程预热，经本地 IPC 热开且单实例，有未保存草稿时退出/重启/提权/关窗先确认。
 - **配置与数据保护**：配置位于 `%APPDATA%\strokeflow\config.toml`；写盘前备份为 `config.toml.bak` 并原子替换；导入先预览再确认，保留本机开机自启两项；配置损坏时以安全空配置打开恢复界面，不覆盖损坏文件。
 - **轨迹与 DPI**：嵌入 PerMonitorV2 DPI 清单，轨迹线宽按每笔起手所在显示器的有效 DPI 缩放，白边总宽始终比彩线宽 4 物理像素。
@@ -36,13 +36,13 @@
 
 ### 下载
 
-正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.1.3 提供：
+正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.2.0 提供：
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 安装版 | [strokeflow-gpui-setup-v0.1.3-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.1.3/strokeflow-gpui-setup-v0.1.3-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
-| 便携版 | [strokeflow-gpui-v0.1.3-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.1.3/strokeflow-gpui-v0.1.3-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
-| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.1.3/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
+| 安装版 | [strokeflow-gpui-setup-v0.2.0-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.2.0/strokeflow-gpui-setup-v0.2.0-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
+| 便携版 | [strokeflow-gpui-v0.2.0-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.2.0/strokeflow-gpui-v0.2.0-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
+| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.2.0/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
 
 ### 运行
 
@@ -68,7 +68,7 @@
 | **手势** | 按场景分组折叠，搜索名称/方向/起手键/修饰键/场景/动作，排序、场景筛选、同组拖动调序、行内改名、复制删除、恢复默认与完整规则编辑 |
 | **场景** | 管理自定义场景与固定「黑名单场景」，增删进程名/完整路径/窗口标题匹配，启停、调序、复制配置、打开程序目录与冲突检查 |
 | **触发角与摩擦边** | 在屏外四边直线与四角圆弧轮廓上点选槽位，编辑 8 类动作或「什么也不做」，两个总开关与恢复默认 |
-| **选项** | 管理员身份运行与 UAC 反馈、开机自启（含提权自启）、暂停快捷键、识别/显示参数、新手引导 |
+| **选项** | 四个可折叠分组：通用（界面主题、暂停快捷键、开机自启、UAC 权限、新手引导）、参数、轨迹显示、手势名称；界面主题即时预览，保存后下次启动沿用 |
 | **测试** | 只匹配不执行动作；试画一笔、点击方向按钮或模拟进程/路径/窗口标题，查看命中或并列冲突 |
 | **导入导出** | 导入 .toml 先预览摘要与校验问题再确认，保留本机开机自启两项；导出当前草稿，写盘前备份 |
 | **关于** | 显示版本与更新状态；检查、下载并校验后安装更新或前往官方发布页，可关闭启动时自动检查 |
