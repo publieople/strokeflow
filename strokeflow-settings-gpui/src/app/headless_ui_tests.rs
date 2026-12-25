@@ -906,6 +906,8 @@ async fn trajectory_preview_layers_white_border_under_the_colored_line(cx: &mut 
     let cb = core_image.as_bytes(0).expect("彩线层缺像素");
     let bg = (28.0f32, 32.0f32, 40.0f32);
     let core_ink = (47.0f32, 91.0f32, 255.0f32);
+    let peak = hb.chunks_exact(4).map(|pixel| pixel[3]).max().unwrap();
+    assert!((59..=63).contains(&peak), "淡轮廓应保持约 24% 不透明度，实际峰值 {peak}");
     let mut white = Vec::new();
     let mut colored = Vec::new();
     let mut soft_halo = 0usize;
@@ -915,7 +917,7 @@ async fn trajectory_preview_layers_white_border_under_the_colored_line(cx: &mut 
             let index = (y * w + x) * 4;
             let ha = hb[index + 3];
             let ca = cb[index + 3];
-            if ha > 0 && ha < 255 {
+            if ha > 0 && ha < peak {
                 soft_halo += 1;
             }
             if ca > 0 && ca < 255 {
@@ -931,7 +933,7 @@ async fn trajectory_preview_layers_white_border_under_the_colored_line(cx: &mut 
                 mix(bg.1, 255.0, core_ink.1),
                 mix(bg.2, 255.0, core_ink.2),
             );
-            if ha > 200 && ca < 20 && r > 220.0 && g > 220.0 && b > 220.0 {
+            if ha > 12 && ca < 20 && r > bg.0 + 8.0 && g > bg.1 + 8.0 && b > bg.2 + 8.0 {
                 white.push((x, y));
             }
             if ca > 200 && r < 120.0 && b > 190.0 {

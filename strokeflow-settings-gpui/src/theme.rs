@@ -1,4 +1,4 @@
-//! 主题：跟随系统明暗；深蓝灰分层底色 + 钴蓝强调，保持高密度工具感与清晰层次。
+//! 系统明暗主题：冷灰工作台、墨蓝侧栏与鸢尾蓝强调色。
 
 use std::time::Duration;
 
@@ -37,22 +37,22 @@ struct Palette {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            canvas: rgb(0x0D0F12).into(),
-            surface: rgb(0x14171C).into(),
-            surface_alt: rgb(0x1A1E25).into(),
-            inset: rgb(0x0A0C0F).into(),
-            border: rgb(0x232830).into(),
-            border_strong: rgb(0x39414D).into(),
-            text: rgb(0xF2F4F7).into(),
-            text_secondary: rgb(0xA9B2BF).into(),
-            text_muted: rgb(0x77808D).into(),
-            accent: rgb(0x5B9BFF).into(),
-            accent_hover: rgb(0x79AEFF).into(),
-            accent_active: rgb(0x4484E8).into(),
-            accent_soft: rgb(0x17273E).into(),
-            accent_soft_fg: rgb(0xD6E5FF).into(),
-            selection: rgb(0x1B2635).into(),
-            hover: rgb(0x191D24).into(),
+            canvas: rgb(0x11141D).into(),
+            surface: rgb(0x191D29).into(),
+            surface_alt: rgb(0x212635).into(),
+            inset: rgb(0x121622).into(),
+            border: rgb(0x2D3345).into(),
+            border_strong: rgb(0x464F67).into(),
+            text: rgb(0xF3F5FF).into(),
+            text_secondary: rgb(0xBEC6DC).into(),
+            text_muted: rgb(0x98A3BF).into(),
+            accent: rgb(0x91ACFF).into(),
+            accent_hover: rgb(0xAEC2FF).into(),
+            accent_active: rgb(0x7895F4).into(),
+            accent_soft: rgb(0x29365B).into(),
+            accent_soft_fg: rgb(0xD4E0FF).into(),
+            selection: rgb(0x253153).into(),
+            hover: rgb(0x222A3D).into(),
             success: rgb(0x4CC38A).into(),
             warning: rgb(0xF0B45C).into(),
             danger: rgb(0xFF7070).into(),
@@ -62,27 +62,27 @@ fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
-            canvas: rgb(0xF4F5F7).into(),
+            canvas: rgb(0xF5F7FC).into(),
             surface: rgb(0xFFFFFF).into(),
-            surface_alt: rgb(0xF7F8FA).into(),
-            inset: rgb(0xEDF0F4).into(),
-            border: rgb(0xE2E5EB).into(),
-            border_strong: rgb(0xC5CBD5).into(),
-            text: rgb(0x14171C).into(),
-            text_secondary: rgb(0x515965).into(),
-            text_muted: rgb(0x68707D).into(),
-            accent: rgb(0x2563EB).into(),
-            accent_hover: rgb(0x1D4ED8).into(),
-            accent_active: rgb(0x1E40AF).into(),
-            accent_soft: rgb(0xE7EFFD).into(),
-            accent_soft_fg: rgb(0x1C4FB5).into(),
-            selection: rgb(0xE9F0FD).into(),
-            hover: rgb(0xF1F4F9).into(),
-            success: rgb(0x15805A).into(),
-            warning: rgb(0xB26900).into(),
-            danger: rgb(0xD14343).into(),
-            info: rgb(0x2C7BE5).into(),
-            sidebar: rgb(0xEDEFF3).into(),
+            surface_alt: rgb(0xF7F9FE).into(),
+            inset: rgb(0xEFF2FA).into(),
+            border: rgb(0xDFE4F0).into(),
+            border_strong: rgb(0xBBC4D9).into(),
+            text: rgb(0x182139).into(),
+            text_secondary: rgb(0x434F6A).into(),
+            text_muted: rgb(0x596681).into(),
+            accent: rgb(0x3956CE).into(),
+            accent_hover: rgb(0x304ABB).into(),
+            accent_active: rgb(0x273E9D).into(),
+            accent_soft: rgb(0xE1E8FF).into(),
+            accent_soft_fg: rgb(0x293FAD).into(),
+            selection: rgb(0xE7EDFF).into(),
+            hover: rgb(0xF1F4FC).into(),
+            success: rgb(0x087052).into(),
+            warning: rgb(0x945100).into(),
+            danger: rgb(0xB82F48).into(),
+            info: rgb(0x165FAB).into(),
+            sidebar: rgb(0xEDF1FA).into(),
             scrim: rgb(0x0B0E14).opacity(0.42).into(),
         }
     }
@@ -172,7 +172,8 @@ fn forced_theme() -> Option<bool> {
 }
 
 /// 先按系统外观（或隔离测试强制值）选明/暗，再覆盖整套表面、强调、文字与交互状态色。
-pub fn apply(cx: &mut App, window: Option<&mut Window>) {
+pub fn apply(cx: &mut App, window: Option<&mut Window>) -> bool {
+    let animate = motion_enabled();
     match forced_theme() {
         Some(true) => Theme::change(ThemeMode::Dark, window, cx),
         Some(false) => Theme::change(ThemeMode::Light, window, cx),
@@ -257,10 +258,12 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) {
         theme.colors.skeleton = p.surface_alt;
         theme.colors.popover = p.surface_alt;
         theme.colors.overlay = p.scrim;
-        theme.radius = gpui::px(6.);
-        theme.radius_lg = gpui::px(10.);
-        // 减少动态效果只跟随系统设置，不写配置项
-        if !motion_enabled() {
+        theme.radius = gpui::px(8.);
+        theme.radius_lg = gpui::px(13.);
+        if animate {
+            theme.motion.duration_fast = Duration::from_millis(125);
+            theme.motion.duration_normal = Duration::from_millis(185);
+        } else {
             theme.motion.duration_fast = Duration::ZERO;
             theme.motion.duration_normal = Duration::ZERO;
             theme.motion.duration_slow = Duration::ZERO;
@@ -269,18 +272,39 @@ pub fn apply(cx: &mut App, window: Option<&mut Window>) {
         }
     });
     // 系统关闭动画或隔离测试模拟减少动态时，弹簧直接落到终态，不排帧。
-    cx.set_reduce_motion(!motion_enabled());
+    cx.set_reduce_motion(!animate);
+    animate
 }
 
 /// 交互控件统一动效规范（参考 Argus 工具栏按钮的悬停提示与按压反馈，独立实现）：
 /// 悬停/按压共用一个临界阻尼弹簧，坐标 0=静止、0.55=悬停、1.0=按住；
 /// 颜色/描边按 0..0.55 映射悬停进度，0.55..1.0 映射按压进度，移出或松开沿同一弹簧回落。
 /// 不触发循环动画，静止时不排帧；减少动态效果时由 App::reduce_motion 直接跳到目标值。
-pub const MOTION_CONTROL_SPRING: SpringConfig = SpringConfig::new(520.0, 45.6, 1.0);
+pub const MOTION_CONTROL_SPRING: SpringConfig = SpringConfig::new(784.0, 56.0, 1.0);
+/// 导航跨组距离较长，用更快的临界阻尼避免越过目标项。
+pub const NAV_SPRING: SpringConfig = SpringConfig::new(1296.0, 72.0, 1.0);
 pub const MOTION_HOVER_TARGET: f32 = 0.55;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn small_text_stays_legible_in_both_palettes() {
+        fn luminance(color: gpui::Hsla) -> f32 {
+            let c = color.to_rgb();
+            let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        }
+        for dark in [true, false] {
+            let p = super::palette(dark);
+            for (ink, bg) in [(p.text_muted, p.surface), (p.text_muted, p.canvas),
+                (p.text_muted, p.selection), (p.accent_soft_fg, p.selection),
+                (p.text_secondary, p.sidebar), (p.accent, p.surface)] {
+                let (a, b) = (luminance(ink), luminance(bg));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{ink:?} on {bg:?}");
+            }
+        }
+    }
+
     #[test]
     fn reading_the_system_animation_setting_never_fails() {
         let _ = strokeflow_settings_core::system_animations_enabled();

@@ -19,7 +19,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Render, RenderOnce, Role,
     ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, ScrollStrategy, SharedString, Size, SpringAnimation,
     Styled as _, Subscription, TitlebarOptions, TouchPhase, Transformation, UniformListScrollHandle, Window,
-    WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred, div, ease_out_quint, point,
+    WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred, div, point,
     prelude::*, px, radians, rgb, rgba, size, svg, uniform_list,
 };
 use gpui_component::{
@@ -42,6 +42,12 @@ use crate::model::{
 use crate::screen_map;
 use crate::test_panel::{self, TestPanel};
 use crate::transfer::{self, Gate, TransferState};
+
+mod chrome;
+mod motion;
+use motion::{MotionSurface, anim_fast, anim_normal};
+#[cfg(test)]
+use motion::{motion_trace_clear, motion_trace_samples};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -426,140 +432,10 @@ fn rule_event_icon(rule: &GestureRule) -> &'static [u8] {
     }
 }
 
-fn direction_step(direction: Direction) -> (f32, f32) {
-    let (dx, dy): (f32, f32) = match direction {
-        Direction::N => (0.0, -1.0),
-        Direction::NE => (1.0, -1.0),
-        Direction::E => (1.0, 0.0),
-        Direction::SE => (1.0, 1.0),
-        Direction::S => (0.0, 1.0),
-        Direction::SW => (-1.0, 1.0),
-        Direction::W => (-1.0, 0.0),
-        Direction::NW => (-1.0, -1.0),
-    };
-    let len = (dx * dx + dy * dy).sqrt();
-    (dx / len, dy / len)
-}
-
-/// 把方向序列画成连续折线：起点空心圆、中间节点小点、终点实心箭头。
-/// `halo` 为 true 时只生成加宽的白色圆头底边（比彩线宽约 4px 的比例），着色由界面层完成。
-fn trajectory_svg(stroke: &[Direction], width: f32, height: f32, halo: bool) -> Option<Vec<u8>> {
-    if stroke.is_empty() {
-        return None;
-    }
-    let mut points = vec![(0.0f32, 0.0f32)];
-    for direction in stroke {
-        let (dx, dy) = direction_step(*direction);
-        let (x, y) = *points.last().unwrap();
-        points.push((x + dx, y + dy));
-    }
-    let min_x = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let max_x = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let min_y = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let max_y = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    let big = height >= 44.0;
-    let pad = if big { 8.0 } else { 4.5 };
-    let stroke_w = if big { 2.6 } else { 2.0 };
-    let head_len = if big { 9.0 } else { 6.4 };
-    let head_half = if big { 4.6 } else { 3.4 };
-    let start_r = if big { 3.8 } else { 2.8 };
-    let inner_r = if big { 1.4 } else { 1.0 };
-    // 预留箭头长度，避免尖端被 viewBox 裁掉
-    let avail_w = (width - 2.0 * pad - head_len).max(4.0);
-    let avail_h = (height - 2.0 * pad).max(4.0);
-    let span_x = max_x - min_x;
-    let span_y = max_y - min_y;
-    let scale_x = if span_x.abs() < 1e-4 { f32::INFINITY } else { avail_w / span_x };
-    let scale_y = if span_y.abs() < 1e-4 { f32::INFINITY } else { avail_h / span_y };
-    let mut scale = scale_x.min(scale_y);
-    if !scale.is_finite() {
-        scale = 1.0;
-    }
-    let offset_x = (width - span_x * scale - head_len) / 2.0 - min_x * scale;
-    let offset_y = (height - span_y * scale) / 2.0 - min_y * scale;
-    let map = |point: (f32, f32)| -> (f32, f32) { (point.0 * scale + offset_x, point.1 * scale + offset_y) };
-    let mapped: Vec<(f32, f32)> = points.into_iter().map(map).collect();
-    let count = mapped.len();
-    let last = mapped[count - 1];
-    let prev = mapped[count - 2];
-    let vx = last.0 - prev.0;
-    let vy = last.1 - prev.1;
-    let len = (vx * vx + vy * vy).sqrt().max(1e-4);
-    let ux = vx / len;
-    let uy = vy / len;
-    let base = (last.0 - ux * head_len * 0.82, last.1 - uy * head_len * 0.82);
-    let perp = (-uy, ux);
-    let left = (base.0 + perp.0 * head_half, base.1 + perp.1 * head_half);
-    let right = (base.0 - perp.0 * head_half, base.1 - perp.1 * head_half);
-    let mut line_points = mapped[..count - 1].to_vec();
-    line_points.push(base);
-    let points_attr = line_points
-        .iter()
-        .map(|p| format!("{:.2},{:.2}", p.0, p.1))
-        .collect::<Vec<_>>()
-        .join(" ");
-    // 与 WGestures 轨迹同观感：白边总宽约为彩线的 3 倍（两侧各多约一个彩线宽），
-    // 圆头圆角；GPUI 的 svg() 只按蒙版上色，所以拆成白底层与彩色层两张同尺寸 SVG 叠放。
-    let extra = if halo { stroke_w * 2.0 } else { 0.0 };
-    let line_w = stroke_w + extra;
-    let dot_r = inner_r + extra / 2.0;
-    let start_stroke = stroke_w * 0.9 + extra;
-    let mut dots = String::new();
-    for point in mapped.iter().take(count - 1).skip(1) {
-        dots.push_str(&format!(
-            r##"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="#000"/>"##,
-            point.0, point.1, dot_r
-        ));
-    }
-    let start = mapped[0];
-    let arrow_stroke = if halo {
-        format!(r##" stroke="#000" stroke-width="{extra:.2}" stroke-linejoin="round""##)
-    } else {
-        String::new()
-    };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}"><polyline points="{points_attr}" fill="none" stroke="#000" stroke-width="{line_w:.2}" stroke-linecap="round" stroke-linejoin="round"/>{dots}<circle cx="{sx:.2}" cy="{sy:.2}" r="{start_r}" fill="none" stroke="#000" stroke-width="{start_stroke:.2}"/><path d="M{lx:.2} {ly:.2} L{rx:.2} {ry:.2} L{tx:.2} {ty:.2} Z" fill="#000"{arrow_stroke}/></svg>"##,
-        width = width,
-        height = height,
-        points_attr = points_attr,
-        dots = dots,
-        sx = start.0,
-        sy = start.1,
-        start_r = start_r,
-        start_stroke = start_stroke,
-        lx = left.0,
-        ly = left.1,
-        rx = right.0,
-        ry = right.1,
-        tx = last.0,
-        ty = last.1,
-        arrow_stroke = arrow_stroke,
-    );
-    Some(svg.into_bytes())
-}
-
-fn trajectory_view(stroke: &[Direction], width: f32, height: f32, color: Hsla) -> Option<Div> {
-    let halo = trajectory_svg(stroke, width, height, true)?;
-    let core = trajectory_svg(stroke, width, height, false)?;
-    let layer = |bytes: &Vec<u8>, ink: Hsla| {
-        div()
-            .absolute()
-            .left_0()
-            .top_0()
-            .w(px(width))
-            .h(px(height))
-            .child(svg().data(bytes).w(px(width)).h(px(height)).text_color(ink))
-    };
-    Some(
-        div()
-            .relative()
-            .flex_none()
-            .w(px(width))
-            .h(px(height))
-            .child(layer(&halo, rgb(0xFFFFFF).into()))
-            .child(layer(&core, color)),
-    )
-}
+mod trajectory;
+use trajectory::trajectory_view;
+#[cfg(test)]
+use trajectory::trajectory_svg;
 
 fn soft_variant(active: bool, cx: &App) -> ButtonCustomVariant {
     let theme = cx.theme();
@@ -580,237 +456,6 @@ fn soft_variant(active: bool, cx: &App) -> ButtonCustomVariant {
 
 fn soft_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool, cx: &App) -> Button {
     Button::new(id).small().custom(soft_variant(active, cx)).label(label)
-}
-
-fn anim_fast(cx: &App) -> Animation {
-    Animation::new(cx.theme().motion.duration_fast).with_easing(ease_out_quint())
-}
-
-fn anim_normal(cx: &App) -> Animation {
-    Animation::new(cx.theme().motion.duration_normal).with_easing(ease_out_quint())
-}
-
-#[derive(Default)]
-struct MotionState {
-    hovered: bool,
-    pressed: bool,
-}
-
-#[cfg(test)]
-thread_local! {
-    static MOTION_TRACE: RefCell<HashMap<String, Vec<f32>>> = RefCell::new(HashMap::new());
-}
-
-#[cfg(test)]
-fn motion_trace_clear() {
-    MOTION_TRACE.with(|trace| trace.borrow_mut().clear());
-}
-
-#[cfg(test)]
-fn motion_trace_samples(needle: &str) -> Vec<f32> {
-    MOTION_TRACE.with(|trace| {
-        let trace = trace.borrow();
-        let mut keys: Vec<&String> = trace.keys().filter(|key| key.contains(needle)).collect();
-        keys.sort();
-        keys.into_iter().flat_map(|key| trace[key].iter().copied()).collect()
-    })
-}
-
-/// 统一交互动效外壳：
-/// - 悬停/按压共用一个临界阻尼弹簧（0..0.55 悬停进度，0.55..1.0 按压进度）；
-/// - 悬停底色、外圈高亮、按压轻微下移/压暗都由弹簧值驱动，进入与移出沿同一弹簧回落；
-/// - 仅状态切换时排帧，静止时不持续重绘；减少动态时由 App::reduce_motion 直接落到终态。
-#[derive(IntoElement)]
-struct MotionSurface {
-    id: ElementId,
-    radius: Pixels,
-    hover_bg: Option<Hsla>,
-    ring: Option<Hsla>,
-    press_tint: Option<Hsla>,
-    disabled: bool,
-    fill: bool,
-    build: Box<dyn FnOnce(f32) -> gpui::AnyElement>,
-}
-
-impl MotionSurface {
-    fn new(id: impl Into<ElementId>, build: impl FnOnce(f32) -> gpui::AnyElement + 'static) -> Self {
-        Self {
-            id: id.into(),
-            radius: px(7.),
-            hover_bg: None,
-            ring: None,
-            press_tint: None,
-            disabled: false,
-            fill: false,
-            build: Box::new(build),
-        }
-    }
-
-    fn radius(mut self, radius: Pixels) -> Self {
-        self.radius = radius;
-        self
-    }
-
-    fn hover_bg(mut self, color: Option<Hsla>) -> Self {
-        self.hover_bg = color;
-        self
-    }
-
-    fn ring(mut self, color: Option<Hsla>) -> Self {
-        self.ring = color;
-        self
-    }
-
-    fn press_tint(mut self, color: Option<Hsla>) -> Self {
-        self.press_tint = color;
-        self
-    }
-
-    fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    fn fill(mut self) -> Self {
-        self.fill = true;
-        self
-    }
-}
-
-impl RenderOnce for MotionSurface {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let MotionSurface { id, radius, hover_bg, ring, press_tint, disabled, fill, build } = self;
-        let state = window.use_keyed_state((id.clone(), "motion-state"), cx, |_, _| MotionState::default());
-        let (hovered, pressed) = {
-            let state = state.read(cx);
-            (state.hovered, state.pressed)
-        };
-        let target = if disabled {
-            0.0
-        } else if pressed && hovered {
-            1.0
-        } else if hovered {
-            crate::theme::MOTION_HOVER_TARGET
-        } else {
-            0.0
-        };
-        let view = window.current_view();
-        let hover_state = state.clone();
-        let down_state = state.clone();
-        let up_state = state.clone();
-        let out_state = state.clone();
-        let spring = SpringAnimation::new(crate::theme::MOTION_CONTROL_SPRING).to(target);
-        #[cfg(test)]
-        let trace_key = format!("{id:?}");
-
-        div()
-            .id((id.clone(), "motion-hit"))
-            .relative()
-            .when(fill, |this| this.size_full())
-            .on_hover(move |inside, _window, cx| {
-                if disabled {
-                    return;
-                }
-                let inside = *inside;
-                let changed = hover_state.update(cx, |state, _| {
-                    if state.hovered != inside {
-                        state.hovered = inside;
-                        if !inside {
-                            state.pressed = false;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if changed {
-                    cx.notify(view);
-                }
-            })
-            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                if disabled {
-                    return;
-                }
-                let changed = down_state.update(cx, |state, _| {
-                    if !state.pressed {
-                        state.pressed = true;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if changed {
-                    cx.notify(view);
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
-                let changed = up_state.update(cx, |state, _| {
-                    if state.pressed {
-                        state.pressed = false;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if changed {
-                    cx.notify(view);
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_event, _window, cx| {
-                let changed = out_state.update(cx, |state, _| {
-                    if state.pressed {
-                        state.pressed = false;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if changed {
-                    cx.notify(view);
-                }
-            })
-            .with_spring((id.clone(), "motion-spring"), spring, move |el, value: f32| {
-                let hover = (value / crate::theme::MOTION_HOVER_TARGET).clamp(0.0, 1.0);
-                let press = ((value - crate::theme::MOTION_HOVER_TARGET) / (1.0 - crate::theme::MOTION_HOVER_TARGET)).clamp(0.0, 1.0);
-                #[cfg(test)]
-                MOTION_TRACE.with(|trace| trace.borrow_mut().entry(trace_key.clone()).or_default().push(value));
-                let mut surface = el;
-                if let Some(background) = hover_bg {
-                    surface = surface.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(radius)
-                            .bg(background)
-                            .opacity(hover * 0.95),
-                    );
-                }
-                if let Some(accent) = ring {
-                    surface = surface.child(
-                        div()
-                            .absolute()
-                            .inset(px(-1.5))
-                            .rounded(radius + px(1.5))
-                            .border_1()
-                            .border_color(accent)
-                            .opacity(hover * 0.55),
-                    );
-                }
-                surface = surface
-                    .child(div().relative().top(px(press * 0.8)).when(fill, |this| this.size_full()).child((build)(hover)));
-                if let Some(tint) = press_tint {
-                    surface = surface.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(radius)
-                            .bg(tint)
-                            .opacity(press * 0.12),
-                    );
-                }
-                surface
-            })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1058,9 +703,9 @@ pub const SIDEBAR_GROUPS: [&[Page]; 3] = [
     &[Page::QuickStart, Page::About],
 ];
 
-const NAV_ITEM_HEIGHT: f32 = 34.0;
-const NAV_ITEM_GAP: f32 = 2.0;
-const NAV_DIVIDER_HEIGHT: f32 = 9.0;
+const NAV_ITEM_HEIGHT: f32 = 38.0;
+const NAV_ITEM_GAP: f32 = 3.0;
+const NAV_DIVIDER_HEIGHT: f32 = 15.0;
 
 /// 导航项在侧栏里的纵向起点（含组间分隔线占位），选中指示条与真实布局共用。
 fn sidebar_item_top(page: Page) -> f32 {
@@ -1838,7 +1483,6 @@ impl Render for RowDragPreview {
 
 pub struct AppShell {
     page: Page,
-    previous_page: Page,
     filter_revision: u64,
     group_versions: BTreeMap<String, u64>,
     record_preview_revision: u64,
@@ -2070,6 +1714,14 @@ fn anchored_popup(
 }
 
 impl AppShell {
+    fn animate_fast(&self, cx: &App) -> bool {
+        self.animations_enabled && !self.self_test && !cx.theme().motion.duration_fast.is_zero()
+    }
+
+    fn animate_normal(&self, cx: &App) -> bool {
+        self.animations_enabled && !self.self_test && !cx.theme().motion.duration_normal.is_zero()
+    }
+
     fn is_dirty(&self) -> bool {
         self.draft.is_dirty() || self.opacity_error.is_some() || !self.screen_pending.is_empty()
     }
@@ -3997,7 +3649,7 @@ impl AppShell {
         if self.modal_closing.is_some() {
             return;
         }
-        let anim = self.animations_enabled && !self.self_test && !cx.theme().motion.duration_fast.is_zero();
+        let anim = self.animate_fast(cx);
         if !anim {
             self.apply_modal_action(action, window, cx);
             return;
@@ -4504,7 +4156,7 @@ impl AppShell {
                 menu_card = menu_card.child(self.context_menu_disabled(format!("{rules} 条手势"), cx));
             }
         }
-        let animated: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero() {
+        let animated: gpui::AnyElement = if self.animate_fast(cx) {
             menu_card
                 .with_animation(
                     "context-menu-enter",
@@ -6775,9 +6427,6 @@ impl AppShell {
         if page != Page::Transfer {
             self.transfer.clear_confirmations();
         }
-        if self.page != page {
-            self.previous_page = self.page;
-        }
         self.page = page;
         self.narrow_detail = false;
         let label = page.label();
@@ -7994,12 +7643,12 @@ impl AppShell {
             .child(div().text_size(px(13.5)).font_semibold().text_color(cx.theme().foreground).child(title.to_string()))
     }
 
-    fn card_heading(&self, title: &str, _description: &str, cx: &App) -> Div {
-        let theme = cx.theme();
-        div()
-            .w_full()
-            .min_w(px(0.))
-            .child(div().text_size(px(13.5)).font_semibold().text_color(theme.foreground).child(title.to_string()))
+    fn card_heading(&self, title: &str, description: &str, cx: &App) -> Div {
+        self.card_title(title, cx).flex().flex_col().gap_1()
+            .when(!description.is_empty(), |el| el.child(
+                div().text_size(px(12.)).text_color(cx.theme().muted_foreground)
+                    .whitespace_normal().child(description.to_owned()),
+            ))
     }
 
     fn section_heading(&self, title: &str, cx: &App) -> Div {
@@ -8123,7 +7772,7 @@ impl AppShell {
         let theme = cx.theme();
         let base = theme.primary;
         let wrap = div().w(px(46.)).h(px(28.)).p(px(4.)).rounded(px(10.)).flex().items_center().justify_center().child(switch);
-        if self.option_pulse_field == Some(field) && self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+        if self.option_pulse_field == Some(field) && self.animate_normal(cx) {
             wrap.with_animation(format!("opt-pulse-{field:?}-{}", self.option_revision), anim_normal(cx), move |el, delta| {
                 el.bg(base.opacity(0.32 * (1.0 - delta)))
             })
@@ -8147,7 +7796,7 @@ impl AppShell {
         let theme = cx.theme();
         let dark = theme.is_dark();
         let open = self.open_select == Some(menu);
-        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
+        let anim = self.animate_fast(cx);
         let view_toggle = view.clone();
         let anchors = self.popover_anchors.clone();
         let anchor_key = id_prefix;
@@ -8459,7 +8108,7 @@ impl AppShell {
         let visible = self.visible();
         let total = self.draft.config.gestures.len();
         let has_selection = self.visible_selected().is_some();
-        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_fast.is_zero();
+        let anim = self.animate_fast(cx);
         let global_count = self.draft.config.gestures.iter().filter(|rule| rule.scene.is_none()).count();
 
         let view_add = view.clone();
@@ -8809,7 +8458,7 @@ impl AppShell {
                         }),
                 );
             }
-            if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+            if self.animate_normal(cx) {
                 box_el
                     .with_animation(("gesture-empty", self.filter_revision), anim_normal(cx), |el, delta| {
                         el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 6.0))
@@ -8828,7 +8477,7 @@ impl AppShell {
                     let view = cx.entity();
                     let items = items.clone();
                     let name_counts = name_counts.clone();
-                    let anim = this.animations_enabled && !this.self_test && !theme.motion.duration_fast.is_zero();
+                    let anim = this.animate_fast(cx);
                     range
                         .filter_map(|position| {
                             let row = items.get(position)?.clone();
@@ -9117,7 +8766,7 @@ impl AppShell {
                                             .filter(|text| !text.is_empty())
                                             .collect::<Vec<_>>()
                                             .join(" + ");
-                                        // 列表与详情/录制统一：白边包住主题色彩线；停用才用弱化色。
+                                        // 列表与详情/录制统一：细轮廓衬托主题色彩线；停用才用弱化色。
                                         let traj_color = if enabled { theme.primary } else { theme.muted_foreground };
                                         let mut top = div().flex().items_center().gap(px(6.)).child(trigger_pill);
                                         if !mods.is_empty() {
@@ -10076,9 +9725,7 @@ impl AppShell {
                         .bg(theme.muted)
                         .p(px(6.))
                         .child(options);
-                    let panel: gpui::AnyElement = if self.animations_enabled
-                        && !self.self_test
-                        && !theme.motion.duration_fast.is_zero()
+                    let panel: gpui::AnyElement = if self.animate_fast(cx)
                     {
                         panel
                             .with_animation("detail-scene-menu-open", anim_fast(cx), |el, delta| {
@@ -10287,11 +9934,11 @@ impl AppShell {
         }
         content = content.child(action_section);
 
-        let normal = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
+        let normal = self.animate_normal(cx);
         let content_el: gpui::AnyElement = if normal {
             content
                 .with_animation(("detail-body", raw), anim_normal(cx), |el, delta| {
-                    el.opacity(0.2 + 0.8 * delta).relative().left(px((1.0 - delta) * 10.0))
+                    el.opacity(0.65 + 0.35 * delta).relative().left(px((1.0 - delta) * 4.0))
                 })
                 .into_any_element()
         } else {
@@ -10300,7 +9947,7 @@ impl AppShell {
         let header_el: gpui::AnyElement = if normal {
             header
                 .with_animation(("detail-header", raw), anim_normal(cx), |el, delta| {
-                    el.opacity(0.25 + 0.75 * delta).relative().left(px((1.0 - delta) * 8.0))
+                    el.opacity(0.65 + 0.35 * delta).relative().left(px((1.0 - delta) * 4.0))
                 })
                 .into_any_element()
         } else {
@@ -10499,7 +10146,7 @@ impl AppShell {
     fn scenes_page(&self, view: &Entity<Self>, cx: &App) -> Div {
         let theme = cx.theme();
         let dark = theme.is_dark();
-        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
+        let anim = self.animate_normal(cx);
         let scene_count = self.draft.config.scenes.len();
         let view_new_scene = view.clone();
         let hover_bg = crate::theme::hover(dark);
@@ -10918,7 +10565,7 @@ impl AppShell {
         let detail_el: gpui::AnyElement = if anim {
             detail
                 .with_animation(format!("scene-detail-{detail_key}"), anim_normal(cx), |el, delta| {
-                    el.opacity(0.2 + 0.8 * delta).relative().top(px((1.0 - delta) * 6.0))
+                    el.opacity(0.65 + 0.35 * delta).relative().top(px((1.0 - delta) * 4.0))
                 })
                 .into_any_element()
         } else {
@@ -13021,7 +12668,7 @@ fn onboarding_visual(
                         .child(div().text_size(px(12.5)).text_color(theme.secondary_foreground).child("滚轮 / 按键组合"))
                         .into_any_element()
                 });
-            let preview: gpui::AnyElement = if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+            let preview: gpui::AnyElement = if self.animate_normal(cx) {
                 preview
                     .with_animation(format!("record-preview-{}", self.record_preview_revision), anim_normal(cx), |el, delta| {
                         el.opacity(0.2 + 0.8 * delta).relative().top(px((1.0 - delta) * 10.0))
@@ -13841,7 +13488,7 @@ fn onboarding_visual(
 
     fn dialog_layer(&self, dialog: Div, id: &'static str, closing: bool, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme();
-        if self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero() {
+        if self.animate_normal(cx) {
             if closing && !theme.motion.duration_fast.is_zero() {
                 dialog
                     .with_animation(format!("{id}-out"), anim_fast(cx), |el, delta| {
@@ -13860,106 +13507,6 @@ fn onboarding_visual(
         }
     }
 
-    fn bottom_bar(&self, view: &Entity<Self>, cx: &App) -> gpui::AnyElement {
-        let theme = cx.theme();
-        let dirty = self.is_dirty();
-        let color = status_color(self.status_kind, cx);
-        let locked = self.record_locked();
-        let view_discard = view.clone();
-        let view_save = view.clone();
-        let status_dup = dirty && self.status.as_ref() == "有未保存的改动" && self.status_kind == StatusKind::Info;
-        let status_text: SharedString = if status_dup { "".into() } else { self.status.clone() };
-        let dot = div().flex_none().size(px(6.)).rounded_full().bg(color);
-        let saved_chip = div()
-            .flex_none()
-            .h(px(20.))
-            .px(px(7.))
-            .rounded(px(5.))
-            .bg(if dirty { theme.warning.opacity(0.12) } else { theme.success.opacity(0.10) })
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(px(10.5))
-            .text_color(if dirty { theme.warning } else { theme.success })
-            .child(div().flex_none().size(px(4.)).rounded_full().bg(if dirty { theme.warning } else { theme.success }))
-            .child(if dirty { "未保存" } else { "已保存" });
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_5()
-            .h(px(40.))
-            .text_size(px(11.))
-            .text_color(theme.muted_foreground)
-            .bg(theme.background)
-            .border_t_1()
-            .border_color(theme.border.opacity(0.8))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(format!("v{VERSION}"))
-                    .child(div().size(px(3.)).rounded_full().bg(theme.muted_foreground.opacity(0.5)))
-                    .child(format!("{} 条", self.draft.config.gestures.len()))
-                    .when(!self.is_narrow(), |this| {
-                        this.child(div().size(px(3.)).rounded_full().bg(theme.muted_foreground.opacity(0.5)))
-                            .child(format!("{} 场景", self.draft.config.scenes.len()))
-                    }),
-            )
-            .child(saved_chip)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(dot)
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(color)
-                            .child(status_text),
-                    ),
-            )
-            .child(self.probed(
-                "discard",
-                Button::new("discard")
-                    .small()
-                    .ghost()
-                    .label("放弃修改")
-                    .disabled(!dirty || locked)
-                    .on_click(move |_, window, cx| {
-                        view_discard.update(cx, |this, cx| this.discard(window, cx));
-                    }),
-            ))
-            .child(self.probed(
-                "save",
-                Button::new("save")
-                    .small()
-                    .primary()
-                    .label("保存")
-                    .disabled(!dirty || locked)
-                    .on_click(move |_, window, cx| {
-                        view_save.update(cx, |this, cx| this.save(window, cx));
-                    }),
-            ));
-        if self.animations_enabled && !self.self_test {
-            let duration = theme.motion.duration_normal;
-            if !duration.is_zero() {
-                return bar
-                    .with_animation(("status", self.status_revision), anim_normal(cx), |el, delta| {
-                        el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 3.0))
-                    })
-                    .into_any_element();
-            }
-        }
-        bar.into_any_element()
-    }
 }
 
 
@@ -14820,12 +14367,9 @@ impl Render for AppShell {
             Page::Transfer => self.transfer_page(&view, cx).into_any_element(),
             Page::Scenes => self.scenes_page(&view, cx).into_any_element(),
         };
-        // 动效：换页 180ms 淡入 + 6px 上移，ease-out-quint；手势页含 UniformList，不套动画层（会不绘制行），
-        // 其余页面统一走页级转场，页头标题单独做轻量入场。
+        // 手势页含 UniformList，套动画层会导致行不绘制。其他页面保留可读的起始亮度。
         let content: gpui::AnyElement = if self.page != Page::Gestures
-            && self.animations_enabled
-            && !self.self_test
-            && !theme.motion.duration_normal.is_zero()
+            && self.animate_normal(cx)
         {
             div()
                 .flex()
@@ -14835,7 +14379,7 @@ impl Render for AppShell {
                 .w_full()
                 .child(content)
                 .with_animation(format!("page-enter-{}", self.page.index()), anim_normal(cx), |el, delta| {
-                    el.opacity(0.25 + 0.75 * delta).relative().top(px((1.0 - delta) * 6.0))
+                    el.opacity(0.65 + 0.35 * delta).relative().top(px((1.0 - delta) * 4.0))
                 })
                 .into_any_element()
         } else {
@@ -15057,181 +14601,6 @@ impl AppShell {
         div().relative().child(child).child(self.probe_overlay(key))
     }
 
-    fn sidebar(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let compact = self.is_narrow();
-        let anim = self.animations_enabled && !self.self_test && !theme.motion.duration_normal.is_zero();
-        let mut brand = div()
-            .flex()
-            .items_center()
-            .when(compact, |this| this.justify_center())
-            .when(!compact, |this| this.justify_start().gap(px(9.)).px(px(10.)))
-            .h(px(52.))
-            .child(brand_logo(
-                self.brand_logo_small.as_ref(),
-                theme.primary,
-                if compact { 24. } else { 19. },
-            ));
-        if !compact {
-            brand = brand.child(
-                div()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(14.))
-                    .font_semibold()
-                    .text_color(theme.foreground)
-                    .child("strokeflow"),
-            );
-        }
-        let mut column = div()
-            .w(px(if compact { 56. } else { 200. }))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .when(compact, |this| this.px(px(6.)).pt(px(8.)))
-            .when(!compact, |this| this.px(px(10.)).pt(px(6.)))
-            .pb_3()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border.opacity(0.7))
-            .child(brand);
-        if !compact {
-            column = column.child(div().h(px(1.)).mx(px(10.)).mb(px(8.)).bg(theme.border.opacity(0.55)));
-        }
-
-        // 选中指示条在导航项容器里滑动：同一时间只有一条指示底与竖条，避免逐个条目淡入造成跳动
-        let item_h = NAV_ITEM_HEIGHT;
-        let item_gap = NAV_ITEM_GAP;
-        let start_top = sidebar_item_top(self.previous_page);
-        let end_top = sidebar_item_top(self.page);
-        let indicator_base = div()
-            .absolute()
-            .left_0()
-            .top(px(if anim { start_top } else { end_top }))
-            .w_full()
-            .h(px(item_h))
-            .rounded(px(7.))
-            .bg(theme.sidebar_primary)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px((item_h - 15.) / 2.))
-                    .w(px(2.))
-                    .h(px(15.))
-                    .rounded_full()
-                    .bg(theme.primary),
-            );
-        let indicator: gpui::AnyElement = if anim && (start_top - end_top).abs() > 0.01 {
-            indicator_base
-                .with_animation(
-                    format!("nav-indicator-{}-{}", self.previous_page.index(), self.page.index()),
-                    anim_normal(cx),
-                    move |el, delta| el.top(px(start_top + (end_top - start_top) * delta)),
-                )
-                .into_any_element()
-        } else {
-            indicator_base.into_any_element()
-        };
-
-        let hover_bg = crate::theme::hover(dark);
-        let mut items = div().relative().w_full().flex().flex_col().gap(px(item_gap)).child(indicator);
-        for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
-            if group_index > 0 {
-                items = items.child(
-                    div()
-                        .h(px(NAV_DIVIDER_HEIGHT))
-                        .w_full()
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .child(div().h(px(1.)).w_full().bg(theme.border.opacity(0.55))),
-                );
-            }
-            for page in group.iter().copied() {
-                let active = self.page == page;
-                let view = view.clone();
-                let item = div()
-                    .id(format!("nav-{}", page.id()))
-                    .role(Role::Button)
-                    .aria_label(page.label())
-                    .relative()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .when(compact, |this| this.justify_center())
-                    .when(!compact, |this| this.gap(px(9.)).px(px(10.)))
-                    .h(px(item_h))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(if active { theme.foreground } else { theme.sidebar_foreground })
-                    .when(!compact, |this| this.child(div().w(px(2.)).flex_none()))
-                    .child(
-                        div().relative().flex_none().w(px(17.)).flex().items_center().justify_center().child(
-                            svg()
-                                .data(page_icon(page))
-                                .size(px(15.))
-                                .text_color(if active { theme.primary } else { theme.sidebar_foreground }),
-                        ),
-                    )
-                    .when(!compact, |this| {
-                        this.child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_left()
-                                .when(active, |text| text.font_semibold())
-                                .child(page.label()),
-                        )
-                    })
-                    .child(self.probe_overlay(format!("nav-{}", page.id())))
-                    .on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.select_page(page, cx);
-                            let focus = this.focus_handle.clone();
-                            window.focus(&focus, cx);
-                        });
-                    });
-                let motion = MotionSurface::new(format!("motion-nav-{}", page.id()), move |_| item.into_any_element())
-                    .radius(px(7.))
-                    .hover_bg(if active { None } else { Some(hover_bg) })
-                    .ring(if active { None } else { Some(theme.primary) })
-                    .press_tint(Some(theme.foreground));
-                items = items.child(motion);
-            }
-        }
-        column.child(items)
-    }
-
-    fn header(&self, cx: &App) -> impl IntoElement {
-        let theme = cx.theme();
-        let title = div().text_size(px(19.)).font_semibold().text_color(theme.foreground).child(self.page.label());
-        let title: gpui::AnyElement = if self.animations_enabled
-            && !self.self_test
-            && !theme.motion.duration_fast.is_zero()
-        {
-            title
-                .with_animation(format!("page-title-{}", self.page.index()), anim_fast(cx), |el, delta| {
-                    el.opacity(0.35 + 0.65 * delta).relative().top(px((1.0 - delta) * 3.0))
-                })
-                .into_any_element()
-        } else {
-            title.into_any_element()
-        };
-        div()
-            .px_5()
-            .pt_5()
-            .pb_3()
-            .flex()
-            .items_center()
-            .child(title)
-    }
 }
 
 /// 持久化引导结果；配置路径缺失时返回 None（不改任何文件）。
@@ -15639,7 +15008,7 @@ pub fn mount(
     window: &mut Window,
     cx: &mut App,
 ) -> Mounted {
-    crate::theme::apply(cx, Some(&mut *window));
+    let animations_enabled = crate::theme::apply(cx, Some(&mut *window));
     let draft = Draft::new(config);
     let svg_renderer = cx.svg_renderer();
     let brand_logo_small = svg_renderer.render_single_frame(include_bytes!("../../icons/strokeflow-small.svg"), 1.0).ok();
@@ -15718,7 +15087,6 @@ pub fn mount(
         recent: Vec::new(),
         dirty_rules: BTreeSet::new(),
         draft_revision: 0,
-        previous_page: start_page,
         filter_revision: 0,
         group_versions: BTreeMap::new(),
         record_preview_revision: 0,
@@ -15733,7 +15101,7 @@ pub fn mount(
         rename_input: rename_input.clone(),
         hovered_row: None,
         expanded_groups: BTreeSet::from(["g:".to_string()]),
-        animations_enabled: crate::theme::motion_enabled() && !ui_testing,
+        animations_enabled: animations_enabled && !ui_testing,
         scene_menu_open: false,
         detail_scene_menu_open: false,
         scene_selected: 0,
@@ -15995,27 +15363,6 @@ mod tests {
         assert_eq!(Page::ALL.iter().position(|page| *page == Page::Scenes), Some(1));
         assert_eq!(Page::from_id("nope"), None);
     }
-
-    #[test]
-    fn trajectory_svg_draws_continuous_polyline_with_start_and_end() {
-        let stroke = [Direction::E, Direction::NE, Direction::N];
-        let core = String::from_utf8(trajectory_svg(&stroke, 88., 48., false).unwrap()).unwrap();
-        assert!(core.contains("<polyline"));
-        assert!(core.contains("<circle"));
-        assert!(core.contains("Z\" fill=\"#000\""));
-        assert!(core.contains("stroke-width=\"2.60\""));
-        assert!(trajectory_svg(&[], 88., 48., false).is_none());
-
-        // 白色底边 SVG 用同一几何但圆头底边更宽（约为彩线 3 倍，两侧各多约一个彩线宽），箭头也带圆角描边
-        let halo = String::from_utf8(trajectory_svg(&stroke, 88., 48., true).unwrap()).unwrap();
-        assert!(halo.contains("<polyline"));
-        assert!(halo.contains("stroke-width=\"7.80\""));
-        assert!(halo.contains("stroke-width=\"5.20\""));
-        assert!(halo.contains("stroke-linejoin=\"round\""));
-        let long = trajectory_svg(&[Direction::S; 10], 52., 24., false).unwrap();
-        assert!(String::from_utf8(long).unwrap().contains("<polyline"));
-    }
-
 
     #[test]
     fn sidebar_groups_follow_the_functional_order_and_offsets_include_dividers() {
