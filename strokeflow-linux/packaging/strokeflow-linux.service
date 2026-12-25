@@ -1,0 +1,13 @@
+[Unit]
+Description=strokeflow mouse gestures (niri/Wayland)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/strokeflow-linux run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

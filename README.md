@@ -1,6 +1,6 @@
 # <img src="icons/png/strokeflow-128.png" alt="" width="44" align="absmiddle"> strokeflow
 
-**Windows 上的全局鼠标手势工具**：按住鼠标键划出一段方向轨迹，松开即执行对应动作（复制、粘贴、前进后退、窗口操作、命令行等）。
+**Windows / Linux（Wayland + niri）上的全局鼠标手势工具**：按住鼠标键划出一段方向轨迹，松开即执行对应动作（复制、粘贴、前进后退、窗口操作、命令行等）。
 
 <p>
   <a href="https://github.com/publieople/strokeflow/actions/workflows/ci.yml"><img src="https://github.com/publieople/strokeflow/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
@@ -10,7 +10,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1"></a>
 </p>
 
-当前版本 **v0.2.0**，仅提供 Windows（x64）后端。设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
+当前版本 **v0.2.0**。Windows（x64）后端提供完整设置界面与托盘；Linux 后端（`strokeflow-linux`）面向 Wayland + niri，提供命令行常驻服务与 layer-shell 轨迹覆盖层，使用同一套 TOML 配置。Windows 设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
 ## 功能概览
 
@@ -96,7 +96,7 @@ CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含�
 
 ## 已知边界
 
-- **平台**：目前仅实现 Windows（x64）后端；识别、动作与配置模型在 `gesture-core` 中与平台解耦。
+- **平台**：Windows（x64）后端完整可用；Linux（Wayland + niri）后端处于适配阶段，使用说明与已知限制见 [`strokeflow-linux/README.md`](strokeflow-linux/README.md)。识别、动作与配置模型在 `gesture-core` 中与平台解耦。
 - **真人交互尚未全部验证**：真实鼠标回调手感、物理托盘点击与 Explorer 重启自愈、钩子安装失败与重试、真实键鼠操作、UAC 提权、真实安装/升级/卸载流程仍需实机确认；自动测试覆盖逻辑、隔离配置与无窗口界面回归。复测步骤见 [docs/manual-checklist.md](docs/manual-checklist.md)。
 - **多显示器与混合 DPI**：已做单显示器验证与单元测试；不同缩放比例屏幕之间跨屏画手势、提示框与边角触发位置、以及混合 DPI 下的轨迹线宽/白边效果尚待真机复测。
 - **位置相关兼容边界**：触发角与摩擦边按 WGestures 1.8.x 行为独立重写；修复了原实现底边摩擦距离混用绝对坐标的缺陷。边缘厚度按逻辑像素 × 所在显示器 DPI 缩放，换向位移、离开距离、角落排除与触发角阈值按物理像素计算。上/下摩擦边默认「什么也不做」是有意的安全差异；WGestures 本身无可调热区/灵敏度配置，本版也不新增。
@@ -112,6 +112,7 @@ CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含�
 | --- | --- |
 | `gesture-core` | 手势、动作、配置的数据模型与识别逻辑，不依赖平台 |
 | `strokeflow-win` | Windows 后端：鼠标/键盘钩子、轨迹覆盖层、动作执行、托盘、提权与开机自启 |
+| `strokeflow-linux` | Linux（Wayland + niri）后端：evdev/uinput 抓取转发、layer-shell 覆盖层、`niri msg action` 动作执行 |
 | `strokeflow-settings-core` | 设置界面共用逻辑：读写配置、校验、录制会话、导入导出、权限查询 |
 | `strokeflow-settings-gpui` | GPUI 设置界面（当前发行版使用） |
 | `strokeflow-settings-iced` | 旧版 Iced 设置界面，仅留作开发对照，发行包不包含 |

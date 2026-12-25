@@ -1,0 +1,708 @@
+//! 手势主循环：evdev 物理鼠标抓取 → gesture-core 会话 → 覆盖层与动作执行。
+//!
+//! 抓到的物理鼠标事件全部经由 uinput 虚拟鼠标转发；手势进行中的事件被吞掉，
+//! 手势结束后恢复转发。光标位置只能由相对位移累加估算（Wayland 不暴露全局指针坐标），
+//! 初始位置取当前焦点输出（`niri msg --json focused-output`）的中心。
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use gesture_core::action::Action;
+use gesture_core::config::{
+    window_app_disabled, Config, Modifier, NamePosition, TriggerKey, WindowInfo,
+    WHEEL_MODIFIER_INTERVAL_MS,
+};
+use gesture_core::recognizer::Point;
+use gesture_core::session::{ModifierOutcome, Outcome, Session};
+
+use crate::config_file;
+use crate::evdev_input::{
+    Discovered, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
+    EV_SYN, SYN_REPORT,
+};
+use crate::executor;
+use crate::niri::{self, OutputGeometry};
+use crate::overlay::{Overlay, TrailFrame};
+
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
+const REL_HWHEEL: u16 = 6;
+const REL_WHEEL: u16 = 8;
+const REL_HWHEEL_HI_RES: u16 = 12;
+const REL_WHEEL_HI_RES: u16 = 11;
+
+const BTN_LEFT: u16 = 272;
+const BTN_RIGHT: u16 = 273;
+const BTN_MIDDLE: u16 = 274;
+const BTN_SIDE: u16 = 275;
+const BTN_EXTRA: u16 = 276;
+
+/// 鼠标按键（除起手键外）在手势中对应的修饰键。
+fn button_modifier(code: u16) -> Option<Modifier> {
+    match code {
+        BTN_LEFT => Some(Modifier::LeftButtonDown),
+        BTN_RIGHT => Some(Modifier::RightButtonDown),
+        BTN_MIDDLE => Some(Modifier::MiddleButtonDown),
+        BTN_SIDE => Some(Modifier::X1),
+        BTN_EXTRA => Some(Modifier::X2),
+        _ => None,
+    }
+}
+
+fn trigger_for_code(code: u16) -> Option<TriggerKey> {
+    match code {
+        BTN_RIGHT => Some(TriggerKey::Right),
+        BTN_MIDDLE => Some(TriggerKey::Middle),
+        BTN_SIDE => Some(TriggerKey::X1),
+        BTN_EXTRA => Some(TriggerKey::X2),
+        _ => None,
+    }
+}
+
+/// 手势名在屏幕上的左上角坐标。覆盖层拿不到文字实际宽度，这里按字符估算。
+fn label_position(
+    position: NamePosition,
+    trace: &[Point],
+    screen: (f64, f64, f64, f64),
+    label_chars: usize,
+) -> (f64, f64) {
+    let (sx, sy, sw, sh) = screen;
+    let width = label_chars as f64 * 14.0 + 20.0;
+    let height = 36.0;
+    match position {
+        NamePosition::BottomCenter => (sx + (sw - width) / 2.0, sy + sh - 88.0),
+        NamePosition::TopCenter => (sx + (sw - width) / 2.0, sy + 40.0),
+        NamePosition::Center => (sx + (sw - width) / 2.0, sy + (sh - height) / 2.0),
+        NamePosition::Cursor => {
+            let last = trace.last().copied().unwrap_or(Point { x: sx, y: sy });
+            (last.x + 20.0, last.y + 20.0)
+        }
+    }
+}
+
+/// 点落在哪个输出里；不在任何输出里时取中心最近的输出。
+fn output_at<'a>(outputs: &'a [OutputGeometry], point: Point) -> Option<&'a OutputGeometry> {
+    if let Some(found) = outputs.iter().find(|out| {
+        point.x >= out.x as f64
+            && point.x < (out.x + out.width) as f64
+            && point.y >= out.y as f64
+            && point.y < (out.y + out.height) as f64
+    }) {
+        return Some(found);
+    }
+    outputs.iter().min_by(|a, b| {
+        let da = (a.x as f64 + a.width as f64 / 2.0 - point.x).powi(2)
+            + (a.y as f64 + a.height as f64 / 2.0 - point.y).powi(2);
+        let db = (b.x as f64 + b.width as f64 / 2.0 - point.x).powi(2)
+            + (b.y as f64 + b.height as f64 / 2.0 - point.y).powi(2);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+struct Active {
+    session: Session,
+    config: Arc<Config>,
+    target: WindowInfo,
+    window_id: Option<u64>,
+    trigger: TriggerKey,
+    last: Point,
+    trace: Vec<Point>,
+    /// 当前焦点输出（x, y, w, h），用于手势名定位与屏幕宽度。
+    screen: (f64, f64, f64, f64),
+    passthrough: Vec<Modifier>,
+}
+
+pub struct Engine {
+    config: Arc<Config>,
+    config_file: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
+    last_reload_check: Instant,
+    mice: Vec<PhysicalMouse>,
+    keyboards: Vec<KeyboardDevice>,
+    vm: VirtualMouse,
+    overlay: Option<Overlay>,
+    overlay_content: bool,
+    current: Option<Active>,
+    pointer: Point,
+    outputs: Vec<OutputGeometry>,
+    last_wheel_modifier: Option<Instant>,
+}
+
+impl Engine {
+    pub fn new(
+        config: Config,
+        discovered: Discovered,
+        vm: VirtualMouse,
+        overlay: Option<Overlay>,
+    ) -> Self {
+        let config_file = config_file::config_path();
+        let config_mtime = config_file
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.modified().ok());
+        let outputs = niri::outputs();
+        let pointer = initial_pointer(&outputs);
+        Self {
+            config: Arc::new(config),
+            config_file,
+            config_mtime,
+            last_reload_check: Instant::now(),
+            mice: discovered.mice,
+            keyboards: discovered.keyboards,
+            vm,
+            overlay,
+            overlay_content: false,
+            current: None,
+            pointer,
+            outputs,
+            last_wheel_modifier: None,
+        }
+    }
+
+    pub fn pointer(&self) -> Point {
+        self.pointer
+    }
+
+    pub fn mouse_count(&self) -> usize {
+        self.mice.len()
+    }
+
+    pub fn keyboard_count(&self) -> usize {
+        self.keyboards.len()
+    }
+
+    /// 阻塞主循环。设备断开导致没有鼠标可读时返回错误。
+    pub fn run(&mut self) -> Result<(), String> {
+        loop {
+            self.maybe_reload_config();
+            let mouse_count = self.mice.len();
+            let keyboard_count = self.keyboards.len();
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(mouse_count + keyboard_count);
+            for mouse in &self.mice {
+                fds.push(libc::pollfd { fd: mouse.fd(), events: libc::POLLIN, revents: 0 });
+            }
+            for keyboard in &self.keyboards {
+                fds.push(libc::pollfd { fd: keyboard.fd(), events: libc::POLLIN, revents: 0 });
+            }
+            let rc = unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 200)
+            };
+            if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("poll 失败：{error}"));
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            let mut dead_mice = Vec::new();
+            for idx in 0..mouse_count {
+                let revents = fds[idx].revents;
+                if revents == 0 {
+                    continue;
+                }
+                let mut events = Vec::new();
+                match self.mice[idx].read_events(&mut events) {
+                    Ok(()) => {
+                        if revents & (libc::POLLERR | libc::POLLHUP) != 0 && events.is_empty() {
+                            dead_mice.push(idx);
+                        } else {
+                            self.process_mouse_events(&events);
+                        }
+                    }
+                    Err(error) => {
+                        if error.raw_os_error() == Some(libc::ENODEV) {
+                            dead_mice.push(idx);
+                        } else {
+                            eprintln!("strokeflow: 读取鼠标事件失败（{error}）");
+                        }
+                    }
+                }
+            }
+            for idx in dead_mice.into_iter().rev() {
+                let mouse = self.mice.remove(idx);
+                eprintln!("strokeflow: 鼠标已断开：{}", mouse.name);
+                if let Some(active) = self.current.take() {
+                    self.finish_gesture_with(active);
+                }
+            }
+
+            for offset in 0..keyboard_count {
+                let revents = fds[mouse_count + offset].revents;
+                if revents == 0 {
+                    continue;
+                }
+                let mut events = Vec::new();
+                if self.keyboards[offset].read_events(&mut events).is_ok() {
+                    // 键盘事件只用来清空设备队列；修饰键状态在起手时直接向内核查询。
+                    events.clear();
+                }
+            }
+
+            if self.mice.is_empty() {
+                return Err("所有鼠标设备都已断开".to_string());
+            }
+        }
+    }
+
+    fn keyboard_modifiers(&self) -> Vec<Modifier> {
+        let mut modifiers = Vec::new();
+        for keyboard in &self.keyboards {
+            modifiers.extend(keyboard.initial_modifiers().modifiers());
+        }
+        modifiers.sort_by_key(|m| modifier_order(*m));
+        modifiers.dedup();
+        modifiers
+    }
+
+    fn process_mouse_events(&mut self, events: &[RawEvent]) {
+        let mut packet = Vec::new();
+        for event in events {
+            if event.type_ == EV_SYN {
+                if event.code == SYN_REPORT {
+                    self.process_mouse_packet(&packet);
+                    packet.clear();
+                }
+                continue;
+            }
+            packet.push(*event);
+        }
+        if !packet.is_empty() {
+            self.process_mouse_packet(&packet);
+        }
+    }
+
+    fn process_mouse_packet(&mut self, packet: &[RawEvent]) {
+        let mut forward: Vec<RawEvent> = Vec::with_capacity(packet.len());
+        let mut moved = false;
+
+        for event in packet {
+            match (event.type_, event.code) {
+                (EV_REL, REL_X) | (EV_REL, REL_Y) => {
+                    if event.code == REL_X {
+                        self.pointer.x += event.value as f64;
+                    } else {
+                        self.pointer.y += event.value as f64;
+                    }
+                    moved = true;
+                    if self.current.is_none() {
+                        forward.push(*event);
+                    }
+                }
+                (EV_KEY, code) => {
+                    let active_trigger = self.current.as_ref().map(|active| active.trigger);
+                    // 手势进行中松开起手键：结束手势，吞掉抬起
+                    if event.value == 0
+                        && active_trigger.is_some_and(|trigger| {
+                            executor::trigger_button_code(trigger) == code
+                        })
+                    {
+                        self.finish_gesture();
+                        continue;
+                    }
+                    // 非手势状态按下已配置的起手键：开始手势，吞掉按下
+                    if event.value == 1
+                        && self.current.is_none()
+                        && trigger_for_code(code).is_some()
+                    {
+                        if self.start_gesture(code) {
+                            continue;
+                        }
+                    }
+                    if self.current.is_some() {
+                        if let Some(modifier) = button_modifier(code) {
+                            let passthrough = self
+                                .current
+                                .as_ref()
+                                .is_some_and(|active| active.passthrough.contains(&modifier));
+                            if passthrough {
+                                forward.push(*event);
+                                continue;
+                            }
+                            if event.value == 1 {
+                                self.handle_modifier(modifier);
+                            }
+                            continue;
+                        }
+                        // 手势中其它按键一律吞掉
+                        continue;
+                    }
+                    forward.push(*event);
+                }
+                (EV_REL, REL_WHEEL) | (EV_REL, REL_HWHEEL) => {
+                    let modifier = wheel_modifier(event.code, event.value);
+                    if self.current.is_some() {
+                        let passthrough = self
+                            .current
+                            .as_ref()
+                            .is_some_and(|active| active.passthrough.contains(&modifier));
+                        if passthrough {
+                            forward.push(*event);
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let allowed = self.last_wheel_modifier.is_none_or(|last| {
+                            now.duration_since(last)
+                                >= Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS)
+                        });
+                        if allowed {
+                            self.last_wheel_modifier = Some(now);
+                            self.handle_modifier(modifier);
+                        }
+                        continue;
+                    }
+                    forward.push(*event);
+                }
+                (EV_REL, REL_WHEEL_HI_RES) | (EV_REL, REL_HWHEEL_HI_RES) => {
+                    if self.current.is_some() {
+                        let base = if event.code == REL_WHEEL_HI_RES {
+                            Modifier::WheelForward
+                        } else {
+                            Modifier::WheelBackward
+                        };
+                        let passthrough = self
+                            .current
+                            .as_ref()
+                            .is_some_and(|active| active.passthrough.contains(&base));
+                        if passthrough {
+                            forward.push(*event);
+                        }
+                        continue;
+                    }
+                    forward.push(*event);
+                }
+                _ => {
+                    if self.current.is_none() {
+                        forward.push(*event);
+                    }
+                }
+            }
+        }
+
+        if moved {
+            if let Some(active) = &mut self.current {
+                active.last = self.pointer;
+                active.trace.push(self.pointer);
+                active.session.push(self.pointer);
+            }
+        }
+
+        if !forward.is_empty() {
+            if let Err(error) = self.vm.emit_batch(&forward) {
+                eprintln!("strokeflow: 转发鼠标事件失败（{error}）");
+            }
+        }
+        if moved {
+            self.update_overlay();
+        }
+    }
+
+    fn start_gesture(&mut self, code: u16) -> bool {
+        let Some(trigger) = trigger_for_code(code) else {
+            return false;
+        };
+        let config = Arc::clone(&self.config);
+        if !config.triggers().contains(&trigger) {
+            return false;
+        }
+        let window = niri::focused_window();
+        let window_id = window.as_ref().map(|window| window.id);
+        let target = window.as_ref().map(|window| window.info()).unwrap_or_default();
+        if window_app_disabled(&config.general.disabled_apps, &target) {
+            return false;
+        }
+        let fresh = niri::outputs();
+        if !fresh.is_empty() {
+            self.outputs = fresh;
+        }
+        let screen = output_at(&self.outputs, self.pointer)
+            .map(|out| {
+                (
+                    out.x as f64,
+                    out.y as f64,
+                    out.width as f64,
+                    out.height as f64,
+                )
+            })
+            .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+        let session = Session::new(
+            &config.recognizer,
+            self.pointer,
+            trigger,
+            self.keyboard_modifiers(),
+            target.clone(),
+            Some(screen.2),
+        );
+        self.current = Some(Active {
+            session,
+            config,
+            target,
+            window_id,
+            trigger,
+            last: self.pointer,
+            trace: vec![self.pointer],
+            screen,
+            passthrough: Vec::new(),
+        });
+        self.update_overlay();
+        true
+    }
+
+    fn handle_modifier(&mut self, modifier: Modifier) {
+        let outcome = {
+            let Some(active) = self.current.as_mut() else {
+                return;
+            };
+            active.session.modifier_event(modifier, &active.config)
+        };
+        match outcome {
+            ModifierOutcome::Nothing => {}
+            ModifierOutcome::Run(action) | ModifierOutcome::TakeoverModifier(action) => {
+                let (target, window_id) = self.target_snapshot();
+                executor::run(&action, target.as_ref(), window_id, &mut self.vm);
+            }
+            ModifierOutcome::Takeover(action) => {
+                executor::takeover_start(&action, &mut self.vm);
+                let passthrough = action.passed_through_modifiers();
+                if let Some(active) = &mut self.current {
+                    active.passthrough = passthrough;
+                }
+            }
+        }
+        self.update_overlay();
+    }
+
+    fn target_snapshot(&self) -> (Option<WindowInfo>, Option<u64>) {
+        self.current
+            .as_ref()
+            .map(|active| (Some(active.target.clone()), active.window_id))
+            .unwrap_or((None, None))
+    }
+
+    fn finish_gesture(&mut self) {
+        if let Some(active) = self.current.take() {
+            self.finish_gesture_with(active);
+        }
+    }
+
+    fn finish_gesture_with(&mut self, active: Active) {
+        let Active { session, config, target, window_id, trigger, .. } = active;
+        let takeover: Option<Action> = session.takeover().cloned();
+        let outcome = session.finish(self.pointer, &config);
+        if let Some(action) = takeover {
+            executor::takeover_end(&action, &mut self.vm);
+        }
+        match outcome {
+            Outcome::Action(action) => {
+                executor::run(&action, Some(&target), window_id, &mut self.vm);
+            }
+            Outcome::PassThroughClick => executor::replay_click(&mut self.vm, trigger),
+            Outcome::ExecutedOnModifier | Outcome::Canceled => {}
+        }
+        self.clear_overlay();
+    }
+
+    fn update_overlay(&mut self) {
+        let Some(overlay) = self.overlay.clone() else {
+            return;
+        };
+        let Some(active) = &self.current else {
+            if self.overlay_content {
+                overlay.clear();
+                self.overlay_content = false;
+            }
+            return;
+        };
+        let display = &active.config.display;
+        let rule = active.session.lookup(&active.config);
+        let recognized = rule.is_some();
+        let name = if display.show_gesture_name {
+            rule.and_then(|rule| rule.name.clone()).filter(|name| !name.is_empty())
+        } else {
+            None
+        };
+        let trail_color = display.trail(active.trigger, recognized);
+
+        let mut frame = TrailFrame::default();
+        if let Some(color) = trail_color {
+            frame.points = active.trace.iter().map(|point| (point.x, point.y)).collect();
+            frame.color = color;
+        }
+        frame.label_opacity = display.gesture_name_opacity;
+        if let Some(name) = name {
+            let anchor = label_position(
+                display.gesture_name_position,
+                &active.trace,
+                active.screen,
+                name.chars().count(),
+            );
+            frame.label = Some(name);
+            frame.label_position = Some(anchor);
+        }
+
+        if frame.is_empty() {
+            if self.overlay_content {
+                overlay.clear();
+                self.overlay_content = false;
+            }
+            return;
+        }
+        overlay.show(frame);
+        self.overlay_content = true;
+    }
+
+    fn clear_overlay(&mut self) {
+        if self.overlay_content {
+            if let Some(overlay) = &self.overlay {
+                overlay.clear();
+            }
+            self.overlay_content = false;
+        }
+    }
+
+    fn maybe_reload_config(&mut self) {
+        if self.last_reload_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_reload_check = Instant::now();
+        if self.current.is_some() {
+            return;
+        }
+        let Some(path) = &self.config_file else {
+            return;
+        };
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        let Ok(modified) = metadata.modified() else {
+            return;
+        };
+        if self.config_mtime == Some(modified) {
+            return;
+        }
+        let load = config_file::load_or_create_at(path);
+        self.config = Arc::new(load.config);
+        self.config_mtime = Some(modified);
+        eprintln!("strokeflow: 已重新加载配置 {}", path.display());
+    }
+}
+
+fn wheel_modifier(code: u16, value: i32) -> Modifier {
+    if code == REL_HWHEEL {
+        if value > 0 {
+            Modifier::WheelForward
+        } else {
+            Modifier::WheelBackward
+        }
+    } else if value > 0 {
+        Modifier::WheelForward
+    } else {
+        Modifier::WheelBackward
+    }
+}
+
+fn modifier_order(modifier: Modifier) -> u8 {
+    match modifier {
+        Modifier::Ctrl => 0,
+        Modifier::Shift => 1,
+        Modifier::Alt => 2,
+        Modifier::Meta => 3,
+        Modifier::WheelForward => 4,
+        Modifier::WheelBackward => 5,
+        Modifier::MiddleButtonDown => 6,
+        Modifier::LeftButtonDown => 7,
+        Modifier::RightButtonDown => 8,
+        Modifier::X1 => 9,
+        Modifier::X2 => 10,
+    }
+}
+
+/// 光标初始位置：焦点输出（`niri msg --json focused-output`）中心；拿不到就用第一个输出中心。
+fn initial_pointer(outputs: &[OutputGeometry]) -> Point {
+    let focused = Command::new("niri")
+        .args(["msg", "--json", "focused-output"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+        .and_then(|value| value.get("name").and_then(|name| name.as_str()).map(str::to_string));
+    let chosen = focused
+        .as_deref()
+        .and_then(|name| outputs.iter().find(|out| out.name == name))
+        .or_else(|| outputs.first());
+    match chosen {
+        Some(out) => Point {
+            x: out.x as f64 + out.width as f64 / 2.0,
+            y: out.y as f64 + out.height as f64 / 2.0,
+        },
+        None => Point { x: 960.0, y: 540.0 },
+    }
+}
+
+/// 供 `devices` 子命令展示的权限诊断信息（与主循环无关）。
+pub fn diagnose_permissions(discovered: &Discovered) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "鼠标：{} 个，键盘：{} 个",
+        discovered.mice.len(),
+        discovered.keyboards.len()
+    ));
+    for mouse in &discovered.mice {
+        lines.push(format!("  鼠标：{}", mouse.name));
+    }
+    for error in &discovered.errors {
+        lines.push(format!("  打不开：{error}"));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_modifiers_cover_mouse_buttons() {
+        assert_eq!(button_modifier(BTN_LEFT), Some(Modifier::LeftButtonDown));
+        assert_eq!(button_modifier(BTN_RIGHT), Some(Modifier::RightButtonDown));
+        assert_eq!(button_modifier(BTN_MIDDLE), Some(Modifier::MiddleButtonDown));
+        assert_eq!(button_modifier(BTN_SIDE), Some(Modifier::X1));
+        assert_eq!(button_modifier(BTN_EXTRA), Some(Modifier::X2));
+        assert_eq!(button_modifier(999), None);
+    }
+
+    #[test]
+    fn trigger_codes_roundtrip() {
+        for trigger in [TriggerKey::Right, TriggerKey::Middle, TriggerKey::X1, TriggerKey::X2] {
+            let code = executor::trigger_button_code(trigger);
+            assert_eq!(trigger_for_code(code), Some(trigger));
+        }
+    }
+
+    #[test]
+    fn label_positions_stay_inside_the_screen() {
+        let screen = (0.0, 0.0, 2560.0, 1600.0);
+        let trace = vec![Point { x: 100.0, y: 200.0 }, Point { x: 300.0, y: 400.0 }];
+        let (x, y) = label_position(NamePosition::BottomCenter, &trace, screen, 4);
+        assert!(x > 0.0 && x < 2560.0 && y > 0.0 && y < 1600.0);
+        let (x, y) = label_position(NamePosition::TopCenter, &trace, screen, 4);
+        assert_eq!((x, y), ((2560.0 - (4.0 * 14.0 + 20.0)) / 2.0, 40.0));
+        let (x, y) = label_position(NamePosition::Cursor, &trace, screen, 4);
+        assert_eq!((x, y), (320.0, 420.0));
+    }
+
+    #[test]
+    fn output_picking_prefers_containing_output() {
+        let outputs = vec![
+            OutputGeometry { name: "left".into(), x: 0, y: 0, width: 1920, height: 1080, scale: 1.0 },
+            OutputGeometry { name: "right".into(), x: 1920, y: 0, width: 1920, height: 1080, scale: 1.0 },
+        ];
+        assert_eq!(output_at(&outputs, Point { x: 2000.0, y: 100.0 }).unwrap().name, "right");
+        assert_eq!(output_at(&outputs, Point { x: -500.0, y: 100.0 }).unwrap().name, "left");
+        assert_eq!(output_at(&outputs, Point { x: 5000.0, y: 100.0 }).unwrap().name, "right");
+    }
+}

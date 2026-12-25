@@ -84,6 +84,20 @@ jobs:
             if ($errors) { $errors | ForEach-Object { Write-Error ($script + ': ' + $_.Message) }; exit 1 }
           }
 
+  build-linux:
+    name: build & test（Linux / niri 后端）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build & test（gesture-core 与 strokeflow-linux）
+        env:
+          STROKEFLOW_TEST_ISOLATED: '1'
+        run: |
+          cargo build --locked -p gesture-core -p strokeflow-linux
+          cargo test --locked -p gesture-core -p strokeflow-linux
+
   package-install:
     name: 打包与隔离安装验证
     needs: changes

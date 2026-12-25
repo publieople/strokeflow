@@ -1,0 +1,6 @@
+# strokeflow：让当前本地登录会话的用户读写输入设备与 uinput 虚拟设备。
+# 在仓库根目录执行：sudo install -m 644 strokeflow-linux/packaging/70-strokeflow-input.rules /etc/udev/rules.d/
+# 然后：sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input
+# 注意文件名必须以 70-（早于 71-seat.rules 和 73-seat-late.rules）开头，不要用 99-，否则 uaccess 不会生效。
+SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
