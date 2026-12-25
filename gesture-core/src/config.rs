@@ -422,7 +422,25 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
-/// 通用选项：暂停/继续快捷键与开机自动运行。
+/// 设置界面外观。只影响设置窗口，不改变常驻进程的手势行为。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    /// 跟随 Windows 的应用主题。
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl UiTheme {
+    /// 默认值不写入配置，保证旧配置和默认配置的文本输出保持不变。
+    pub fn is_system(&self) -> bool {
+        *self == Self::System
+    }
+}
+
+/// 通用选项：暂停/继续快捷键、开机自动运行与设置界面外观。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -439,6 +457,9 @@ pub struct GeneralConfig {
     /// 启动时自动检查 GitHub 正式 Release（默认开启；关闭后不写这一行，旧配置读作开启）
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub check_updates: bool,
+    /// 设置界面外观；默认跟随系统，不写入 TOML。
+    #[serde(default, skip_serializing_if = "UiTheme::is_system")]
+    pub ui_theme: UiTheme,
 }
 
 impl Default for GeneralConfig {
@@ -449,6 +470,7 @@ impl Default for GeneralConfig {
             auto_start_elevated: false,
             disabled_apps: Vec::new(),
             check_updates: true,
+            ui_theme: UiTheme::System,
         }
     }
 }
@@ -1558,6 +1580,21 @@ action = { type = "keys", sequence = ["ctrl", "t"] }
     }
 
     #[test]
+    fn ui_theme_defaults_to_system_and_round_trips_without_old_config_churn() {
+        assert_eq!(GeneralConfig::default().ui_theme, UiTheme::System);
+        let old = Config::from_toml("[general]\nauto_start = true\n").unwrap();
+        assert_eq!(old.general.ui_theme, UiTheme::System);
+        assert!(!old.to_toml().contains("ui_theme"), "跟随系统不写入配置");
+        for (theme, text) in [(UiTheme::Light, "ui_theme = \"light\""), (UiTheme::Dark, "ui_theme = \"dark\"")] {
+            let mut changed = old.clone();
+            changed.general.ui_theme = theme;
+            let toml = changed.to_toml();
+            assert!(toml.contains(text), "{toml}");
+            assert_eq!(Config::from_toml(&toml).unwrap(), changed);
+        }
+    }
+
+    #[test]
     fn the_elevated_autostart_defaults_to_off_and_old_configs_keep_working() {
         assert!(!GeneralConfig::default().auto_start_elevated);
         // 旧配置里没有这个字段：照常读成关闭，往返也不多写一行
@@ -1694,6 +1731,7 @@ action = { type = "window", op = "close" }
             "auto_start",
             "auto_start_elevated",
             "check_updates",
+            "ui_theme",
             "stroke",
             "modifiers",
             "trigger",

@@ -2882,3 +2882,92 @@ async fn about_page_renders_update_notes_progress_ready_and_failed_states(cx: &m
     h.draw(2);
     assert!(h.bounds("about-download-update").is_some(), "失败后应允许重试下载");
 }
+
+#[gpui::test]
+async fn options_page_collapses_unfocused_groups_and_remembers_them_when_switching_pages(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 1100.).await;
+    h.click("nav-options").expect("切到选项页");
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    for id in ["general", "recognizer", "trajectory", "name"] {
+        assert!(h.bounds(&format!("opt-section-{id}")).is_some(), "缺少折叠分组标题 {id}");
+    }
+    assert!(h.bounds("opt-section-body-general").is_some(), "通用分组默认展开");
+    assert!(h.bounds("opt-elevate").is_some(), "通用分组原有控件应可见");
+    assert!(h.bounds("opt-section-body-recognizer").is_none(), "参数分组默认收起");
+    assert!(h.bounds("opt-section-body-name").is_none(), "手势名称分组默认收起");
+
+    h.click("opt-section-recognizer").expect("展开参数分组");
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("opt-section-body-recognizer").is_some(), "点击标题后应展开参数分组");
+    h.click("opt-section-recognizer").expect("收起参数分组");
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("opt-section-body-recognizer").is_none(), "再次点击应收起分组");
+
+    h.click("opt-section-name").expect("展开手势名称分组");
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("opt-position-trigger").is_some(), "名称分组展开后应显示原有下拉控件");
+
+    h.click("nav-scenes").expect("切到场景页");
+    h.click("nav-options").expect("切回选项页");
+    h.probe.borrow_mut().clear();
+    h.draw(2);
+    assert!(h.bounds("opt-section-body-recognizer").is_none(), "切页后保留参数分组收起状态");
+    assert!(h.bounds("opt-position-trigger").is_some(), "切页后保留名称分组展开状态");
+}
+
+#[gpui::test]
+async fn ui_theme_switch_previews_immediately_and_discard_or_save_respects_draft_flow(cx: &mut TestAppContext) {
+    let fixture = "[general]\nui_theme = \"light\"\n\n[[gestures]]\nstroke = [\"W\"]\nname = \"测试\"\naction = { type = \"keys\", sequence = [\"ctrl\", \"c\"] }\n".to_string();
+    let mut h = Harness::new_with_fixture(cx, 1200., 900., fixture).await;
+    assert!(!h.cx.update(|_, cx| gpui_component::Theme::global(cx).is_dark()), "启动应沿用已保存的浅色主题");
+    h.click("nav-options").expect("切到选项页");
+    h.draw(2);
+    for id in ["system", "light", "dark"] {
+        assert!(h.bounds(&format!("opt-theme-{id}")).is_some(), "缺少主题选项 {id}");
+    }
+
+    // 点击已选中的偏好不产生脏草稿。
+    h.click("opt-theme-light").expect("点击当前主题");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.is_dirty(), "重复点击当前主题不应弄脏草稿");
+    });
+
+    h.click("opt-theme-dark").expect("切到深色主题");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.general.ui_theme, UiTheme::Dark);
+        assert!(shell.is_dirty(), "主题预览仍是未保存草稿");
+        assert!(shell.status.contains("即时预览"));
+        assert!(gpui_component::Theme::global(cx).is_dark(), "选择深色后应立即预览");
+    });
+
+    h.click("discard").expect("放弃主题预览");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert_eq!(shell.draft.config.general.ui_theme, UiTheme::Light, "放弃后恢复已保存主题");
+        assert!(!shell.is_dirty());
+        assert!(!gpui_component::Theme::global(cx).is_dark(), "放弃后界面应恢复浅色");
+    });
+
+    h.click("nav-options").expect("切回选项页");
+    h.click("opt-theme-dark").expect("再次切到深色");
+    h.click("save").expect("保存主题偏好");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(!shell.is_dirty());
+        assert_eq!(shell.draft.saved.general.ui_theme, UiTheme::Dark);
+        assert!(gpui_component::Theme::global(cx).is_dark());
+    });
+    let text = std::fs::read_to_string(&h.config_path).expect("读取保存后的配置");
+    assert!(text.contains("ui_theme = \"dark\""), "主题应写入配置：{text}");
+
+    // 新窗口从已保存配置启动时直接使用深色，无需依赖系统外观。
+    let mut reopened = Harness::new_with_fixture(cx, 1200., 780., text).await;
+    assert!(reopened.cx.update(|_, cx| gpui_component::Theme::global(cx).is_dark()), "重新打开应沿用深色主题");
+    reopened.draw(2);
+}

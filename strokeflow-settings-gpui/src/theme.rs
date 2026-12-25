@@ -1,10 +1,11 @@
-//! 系统明暗主题：冷灰工作台、墨蓝侧栏与鸢尾蓝强调色。
+//! 设置界面主题：跟随系统或手动指定明暗，统一冷灰工作台、墨蓝侧栏与鸢尾蓝强调色。
 
 use std::time::Duration;
 
 use gpui::{App, Hsla, SpringConfig, Window, rgb};
 use gpui_base::Spring;
 use gpui_component::{Theme, ThemeMode};
+use gesture_core::config::UiTheme;
 
 use strokeflow_settings_core as settings;
 
@@ -185,7 +186,7 @@ pub fn motion_enabled() -> bool {
     settings::system_animations_enabled()
 }
 
-/// 隔离测试可强制浅/深外观做可读性截图；正常只跟随系统。
+/// 隔离测试可强制浅/深外观做可读性截图，优先于配置偏好。
 fn forced_theme() -> Option<bool> {
     if !isolated_test_env() {
         return None;
@@ -197,13 +198,18 @@ fn forced_theme() -> Option<bool> {
     }
 }
 
-/// 先按系统外观（或隔离测试强制值）选明/暗，再覆盖整套表面、强调、文字与交互状态色。
-pub fn apply(cx: &mut App, window: Option<&mut Window>) -> bool {
+/// 先按配置偏好、系统外观（或隔离测试强制值）选明/暗，再覆盖整套表面、强调、文字与交互状态色。
+/// 可在运行中重复调用以预览主题或恢复已保存偏好。
+pub fn apply(cx: &mut App, window: Option<&mut Window>, preference: UiTheme) -> bool {
     let animate = motion_enabled();
     match forced_theme() {
         Some(true) => Theme::change(ThemeMode::Dark, window, cx),
         Some(false) => Theme::change(ThemeMode::Light, window, cx),
-        None => Theme::sync_system_appearance(window, cx),
+        None => match preference {
+            UiTheme::System => Theme::sync_system_appearance(window, cx),
+            UiTheme::Light => Theme::change(ThemeMode::Light, window, cx),
+            UiTheme::Dark => Theme::change(ThemeMode::Dark, window, cx),
+        },
     }
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();

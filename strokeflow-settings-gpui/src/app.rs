@@ -9,7 +9,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gesture_core::action::WindowOp;
-use gesture_core::config::{AppRule, Config, GestureRule, Modifier, NamePosition, Scene, ScreenAction, TriggerKey};
+use gesture_core::config::{
+    AppRule, Config, GestureRule, Modifier, NamePosition, Scene, ScreenAction, TriggerKey, UiTheme,
+};
 use gesture_core::screen_edges::{ScreenCorner, ScreenEdge, ScreenSlot};
 use gesture_core::action::Action;
 use gesture_core::direction::Direction;
@@ -85,6 +87,13 @@ stroke_icon!(ICON_GESTURES, r##"<path d="M5.5 4.5 11 19l2.2-5.3L18.5 11 5.5 4.5Z
 stroke_icon!(ICON_SCENES, r##"<path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8 12 3.5Z"/><path d="m3.5 12.5 8.5 4.5 8.5-4.5"/><path d="m3.5 16.5 8.5 4.5 8.5-4.5"/>"##);
 stroke_icon!(ICON_CORNERS, r##"<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M6 8h2M16 8h2M6 12h2M16 12h2"/>"##);
 stroke_icon!(ICON_OPTIONS, r##"<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>"##);
+stroke_icon!(ICON_THEME_SYSTEM, r##"<rect x="3.5" y="4.5" width="17" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>"##);
+stroke_icon!(ICON_THEME_LIGHT, r##"<circle cx="12" cy="12" r="3.8"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/>"##);
+stroke_icon!(ICON_THEME_DARK, r##"<path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8.2 8.2 0 1 0 9.7 9.7Z"/>"##);
+stroke_icon!(ICON_OPT_GENERAL, r##"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>"##);
+stroke_icon!(ICON_OPT_RECOGNIZER, r##"<path d="M5 19 12 5l7 14"/><path d="M8.2 13h7.6"/><circle cx="12" cy="5" r="1.4" fill="#000" stroke="none"/>"##);
+stroke_icon!(ICON_OPT_TRAJECTORY, r##"<path d="M4 17c4-10 9 3 16-10"/><circle cx="4" cy="17" r="1.8" fill="#000" stroke="none"/><path d="m16 7 4-1-1 4"/>"##);
+stroke_icon!(ICON_OPT_NAME, r##"<path d="M5 6h14M12 6v13M9 19h6"/>"##);
 stroke_icon!(ICON_TEST, r##"<circle cx="12" cy="12" r="8.5"/><path d="M10 8.5 16 12l-6 3.5v-7Z"/>"##);
 stroke_icon!(ICON_TRANSFER, r##"<path d="M8 4v12M8 4 4.5 7.5M8 4l3.5 3.5M16 20V8M16 20l-3.5-3.5M16 20l3.5-3.5"/>"##);
 stroke_icon!(ICON_ABOUT, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.5h.01"/>"##);
@@ -1329,6 +1338,35 @@ enum UpdateInstallState {
 }
 
 /// 当前展开的紧凑下拉选择器；同一时间只开一个。
+/// 选项页的折叠分组；默认只展开“通用”，其余收起以降低首屏密度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionsSection {
+    General,
+    Recognizer,
+    Trajectory,
+    Name,
+}
+
+impl OptionsSection {
+    fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Recognizer => 1,
+            Self::Trajectory => 2,
+            Self::Name => 3,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Recognizer => "recognizer",
+            Self::Trajectory => "trajectory",
+            Self::Name => "name",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectMenu {
     RuleActionKind,
@@ -1581,6 +1619,8 @@ pub struct AppShell {
     status_revision: u64,
     option_pulse_field: Option<SwitchField>,
     option_revision: u64,
+    options_sections: [bool; 4],
+    options_revision: u64,
     focus_handle: FocusHandle,
     started: Instant,
     first_frame_ms: Option<f64>,
@@ -1865,6 +1905,41 @@ impl AppShell {
     fn note_draft_changed(&mut self) {
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.transfer.clear_confirmations();
+    }
+
+    fn options_section_open(&self, section: OptionsSection) -> bool {
+        self.options_sections[section.index()]
+    }
+
+    fn toggle_options_section(&mut self, section: OptionsSection, cx: &mut Context<Self>) {
+        self.options_sections[section.index()] = !self.options_sections[section.index()];
+        self.options_revision = self.options_revision.wrapping_add(1);
+        self.open_select = None;
+        cx.notify();
+    }
+
+    /// 用当前草稿里的主题偏好重新铺色；放弃、重载、导入和恢复配置后都走这里。
+    fn reapply_theme(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
+        let preference = self.draft.config.general.ui_theme;
+        let animate = crate::theme::apply(cx, window, preference);
+        self.animations_enabled = animate && self.ui_probe.is_none();
+        animate
+    }
+
+    /// 即时预览主题但仍写入草稿：保存后落盘，放弃/重载恢复已保存偏好。
+    fn set_ui_theme(&mut self, preference: UiTheme, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.config.general.ui_theme == preference {
+            return;
+        }
+        self.draft.config.general.ui_theme = preference;
+        self.reapply_theme(Some(window), cx);
+        self.note_draft_changed();
+        if self.draft.is_dirty() {
+            self.set_status("界面主题已切换并即时预览；保存后保留，放弃可恢复已保存主题", StatusKind::Info);
+        } else {
+            self.set_status("界面主题已与已保存偏好一致，无需保存", StatusKind::Info);
+        }
+        cx.notify();
     }
 
     fn option_input(&self, field: TextField) -> &Entity<InputState> {
@@ -2745,6 +2820,7 @@ impl AppShell {
         match parsed {
             Ok(config) => {
                 self.draft.mark_saved(config);
+                self.reapply_theme(Some(window), cx);
                 self.dirty_rules.clear();
                 self.opacity_error = None;
                 self.screen_pending.clear();
@@ -2804,6 +2880,7 @@ impl AppShell {
                     || self.close_followup == CloseFollowup::Quit
                     || self.overwrite_followup == Some(CloseFollowup::Quit);
                 self.draft.mark_saved(config);
+                self.reapply_theme(Some(window), cx);
                 self.dirty_rules.clear();
                 self.opacity_error = None;
                 self.screen_pending.clear();
@@ -2944,6 +3021,7 @@ impl AppShell {
     ) {
         let saved_bytes = config.to_toml().into_bytes();
         self.draft.mark_saved(config);
+        self.reapply_theme(Some(window), cx);
         self.dirty_rules.clear();
         self.opacity_error = None;
         self.screen_pending.clear();
@@ -3084,6 +3162,7 @@ impl AppShell {
             return;
         }
         self.draft.revert();
+        self.reapply_theme(Some(window), cx);
         self.opacity_error = None;
         self.screen_pending.clear();
         self.dirty_rules.clear();
@@ -5093,6 +5172,7 @@ impl AppShell {
     fn discard_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_close = false;
         self.draft.revert();
+        self.reapply_theme(Some(window), cx);
         self.dirty_rules.clear();
         self.opacity_error = None;
         self.screen_pending.clear();
@@ -6153,6 +6233,7 @@ impl AppShell {
             Ok(()) => {
                 let written_bytes = effective.config.to_toml().into_bytes();
                 self.draft = Draft::new(effective.config.clone());
+                self.reapply_theme(Some(window), cx);
                 self.dirty_rules.clear();
                 self.opacity_error = None;
                 self.screen_pending.clear();
@@ -6300,6 +6381,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.draft = Draft::new(config);
+        self.reapply_theme(Some(window), cx);
         self.dirty_rules.clear();
         self.opacity_error = None;
         self.screen_pending.clear();
@@ -10112,7 +10194,8 @@ pub fn mount(
     window: &mut Window,
     cx: &mut App,
 ) -> Mounted {
-    let animations_enabled = crate::theme::apply(cx, Some(&mut *window));
+    let ui_theme = config.general.ui_theme;
+    let animations_enabled = crate::theme::apply(cx, Some(&mut *window), ui_theme);
     let draft = Draft::new(config);
     let svg_renderer = cx.svg_renderer();
     let brand_logo_small = svg_renderer.render_single_frame(include_bytes!("../../icons/strokeflow-small.svg"), 1.0).ok();
@@ -10269,6 +10352,8 @@ pub fn mount(
         status_revision: 0,
         option_pulse_field: None,
         option_revision: 0,
+        options_sections: [true, false, false, false],
+        options_revision: 0,
         focus_handle: cx.focus_handle(),
         started,
         first_frame_ms: None,
