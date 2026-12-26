@@ -145,3 +145,47 @@ systemctl --user enable --now strokeflow-linux.service
 7. 打开一个 `disabled_apps` 里的应用，确认手势不触发且右键正常透传。
 8. 修改 `config.toml` 保存，确认日志出现「已重新加载配置」，新手势无需重启即可生效。
 9. 需要时用 `systemctl --user status strokeflow-linux` 检查服务状态。
+
+## 安装到系统、启动器启动与开机自启动（CachyOS / niri）
+
+`run` 自带单实例文件锁（`$XDG_RUNTIME_DIR/strokeflow-linux.lock` 上的 `flock`），重复启动不会重复独占鼠标，进程退出（含异常退出）后锁自动释放。
+
+把编译好的二进制装到固定路径 `/usr/local/bin/strokeflow-linux` 后，可用 systemd 用户服务统一管理（自动继承会话的 `WAYLAND_DISPLAY`、`NIRI_SOCKET`）：
+
+```bash
+sudo install -m 755 target/release/strokeflow-linux /usr/local/bin/strokeflow-linux
+```
+
+~/.config/systemd/user/strokeflow.service：
+
+```ini
+[Unit]
+Description=Strokeflow Global Mouse Gestures (niri)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/strokeflow-linux run
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+启用开机自启动并立即运行：`systemctl --user daemon-reload && systemctl --user enable --now strokeflow.service`。
+
+在启动器（如 Noctalia 启动器）中点击启动，放到 `~/.local/share/applications/strokeflow.desktop`（`Terminal=false` 后台启动，不会弹终端窗口）：
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=鼠标手势 (Strokeflow)
+Exec=systemctl --user start strokeflow.service
+Icon=input-mouse
+Terminal=false
+Categories=Utility;
+```
+
+日常管理命令：`systemctl --user restart strokeflow.service`（改了二进制后重启）、`systemctl --user stop strokeflow.service`（停止）、`systemctl --user disable strokeflow.service`（关闭开机自启）、`journalctl --user -u strokeflow.service -f`（看日志）。

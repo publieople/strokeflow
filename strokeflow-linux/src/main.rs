@@ -6,6 +6,8 @@
 //!   strokeflow-linux devices        检查输入设备、uinput、niri、wtype 是否就绪
 //!   strokeflow-linux check-config   检查配置文件能否加载
 //!   strokeflow-linux adapt          把 Windows 导出的配置适配为 CachyOS/niri 配置
+//!
+//! run 带单实例锁：若已有实例在运行则提示后直接退出（退出码 0），不会重复独占鼠标。
 //!   strokeflow-linux --version
 
 use std::process::Command;
@@ -145,6 +147,65 @@ fn on_path(tool: &str) -> bool {
 }
 
 fn run() -> i32 {
+    // 必须全程持有文件句柄，flock 随进程退出（含异常退出）自动释放，不留死锁。
+    match acquire_instance_lock() {
+        Ok(Some(guard)) => {
+            let _guard = guard;
+            run_inner()
+        }
+        Ok(None) => 0,
+        Err(error) => {
+            eprintln!("strokeflow: 单实例锁不可用（{error}），继续启动");
+            run_inner()
+        }
+    }
+}
+
+fn default_lock_path() -> std::path::PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return std::path::PathBuf::from(runtime).join("strokeflow-linux.lock");
+        }
+    }
+    std::env::temp_dir().join(format!("strokeflow-linux-{}.lock", unsafe { libc::geteuid() }))
+}
+
+fn acquire_instance_lock() -> std::io::Result<Option<std::fs::File>> {
+    let path = default_lock_path();
+    match acquire_instance_lock_at(&path)? {
+        Some(file) => Ok(Some(file)),
+        None => {
+            let info = std::fs::read_to_string(&path).unwrap_or_default();
+            eprintln!(
+                "strokeflow: 已有实例在运行（{}），跳过重复启动。如需重启请先结束旧实例。",
+                info.trim()
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn acquire_instance_lock_at(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if ret != 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    writeln!(file, "pid={}", std::process::id())?;
+    file.flush()?;
+    Ok(Some(file))
+}
+
+fn run_inner() -> i32 {
     let load = config_file::load_or_create();
     match &config_file::config_path() {
         Some(path) => println!("strokeflow: 配置文件 {}", path.display()),
@@ -313,4 +374,23 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_blocks_second_holder_and_recovers_after_drop() {
+        let path = std::env::temp_dir().join(format!("strokeflow-lock-test-{}.lock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let first = acquire_instance_lock_at(&path).unwrap().expect("第一次加锁应成功");
+        assert!(acquire_instance_lock_at(&path).unwrap().is_none(), "持锁期间第二次加锁必须失败");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains(&std::process::id().to_string()));
+        drop(first);
+        let second = acquire_instance_lock_at(&path).unwrap().expect("释放后应可再次加锁");
+        drop(second);
+        let _ = std::fs::remove_file(&path);
+    }
 }
