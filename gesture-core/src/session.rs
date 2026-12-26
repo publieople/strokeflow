@@ -137,7 +137,12 @@ impl Session {
         self.last_event = now;
     }
 
-    /// 当前成立的全部修饰键：起手时的键盘键，加上最近一次鼠标事件。
+    /// 支持实时键盘状态的平台可在手势中更新快照，不影响鼠标修饰键和已接管的动作。
+    pub fn update_keyboard(&mut self, keyboard: Vec<Modifier>) {
+        self.keyboard = keyboard;
+    }
+
+    /// 当前成立的全部修饰键：键盘快照加上最近一次鼠标事件。
     pub fn modifiers(&self) -> Vec<Modifier> {
         let mut all = self.keyboard.clone();
         if let Some(mouse) = self.mouse {
@@ -388,6 +393,25 @@ action = { type = "keys", sequence = ["volume_mute"] }
 
     fn down_stroke() -> Vec<(f64, f64)> {
         (1..=10).map(|step| (0.0, step as f64 * 20.0)).collect()
+    }
+
+    #[test]
+    fn keyboard_changes_preserve_the_mouse_modifier_and_stroke() {
+        let config = modifier_config();
+        let mut session = Session::new(
+            &config.recognizer, at(500.0, 500.0), TriggerKey::Right,
+            vec![], WindowInfo::default(), None,
+        );
+        for (dx, dy) in down_stroke() {
+            session.push(at(500.0 + dx, 500.0 + dy));
+        }
+        session.modifier_event(Modifier::LeftButtonDown, &config);
+        assert!(session.lookup(&config).is_some());
+        session.update_keyboard(vec![Modifier::Ctrl]);
+        assert_eq!(session.modifiers(), vec![Modifier::Ctrl, Modifier::LeftButtonDown]);
+        assert!(session.lookup(&config).is_none());
+        session.update_keyboard(vec![]);
+        assert!(session.lookup(&config).is_some());
     }
 
     #[test]

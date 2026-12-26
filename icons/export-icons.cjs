@@ -15,12 +15,9 @@ const SMALL_SIZES = [16, 24, 32];
   fs.writeFileSync(path.join(__dirname, 'favicon.ico'), packIco(smallFrames));
   const ico = packIco(frames);
   const win = path.join(__dirname, '..', 'strokeflow-win', 'icons');
-  const settings = path.join(__dirname, '..', 'strokeflow-settings', 'icons');
   fs.mkdirSync(win, { recursive: true });
   fs.writeFileSync(path.join(win, 'tray.ico'), packIco(smallFrames));
   fs.writeFileSync(path.join(win, 'strokeflow.ico'), ico);
-  fs.writeFileSync(path.join(settings, 'icon.ico'), ico);
-  fs.copyFileSync(path.join(__dirname, 'png', 'strokeflow-256.png'), path.join(settings, 'icon.png'));
   console.log(`已导出 ${SIZES.join('/')} 的 PNG 与 .ico，以及 ${SMALL_SIZES.join('/')} 的简化版 PNG 与 favicon.ico`);
 })();
 

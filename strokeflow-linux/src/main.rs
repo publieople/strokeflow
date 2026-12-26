@@ -10,16 +10,29 @@
 //! run 带单实例锁：若已有实例在运行则提示后直接退出（退出码 0），不会重复独占鼠标。
 //!   strokeflow-linux --version
 
-use strokeflow_linux::{autostart, control, tray};
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("strokeflow-linux 仅支持 Linux。");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use strokeflow_linux::{
+    autostart,
+    config_file::{self, ConfigLoadState},
+    control,
+    engine::{diagnose_permissions, Engine},
+    evdev_input::{discover_inputs, open_virtual_mouse, probe_inputs},
+    overlay::Overlay,
+    tray,
+};
 
-use strokeflow_linux::config_file::{self, ConfigLoadState};
-use strokeflow_linux::engine::{diagnose_permissions, Engine};
-use strokeflow_linux::evdev_input::{discover_inputs, open_virtual_mouse, probe_inputs};
-use strokeflow_linux::overlay::Overlay;
-
+#[cfg(target_os = "linux")]
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(target_os = "linux")]
 fn permission_help() -> &'static str {
     concat!(
         "需要当前用户能读写 /dev/input/event* 与 /dev/uinput。任选其一：\n",
@@ -30,6 +43,7 @@ fn permission_help() -> &'static str {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn check_config() -> i32 {
     let path = config_file::config_path();
     match &path {
@@ -40,7 +54,7 @@ fn check_config() -> i32 {
     let state = match load.state {
         ConfigLoadState::Loaded => "已加载",
         ConfigLoadState::Created => "新建了默认配置",
-        ConfigLoadState::Fallback => "配置有错误，使用内置默认值",
+        ConfigLoadState::Fallback => "配置读取或解析失败，使用安全空配置",
         ConfigLoadState::NoPath => "找不到配置路径",
     };
     println!("状态：{state}");
@@ -75,6 +89,7 @@ fn check_config() -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn devices() -> i32 {
     // 自检绝不 EVIOCGRAB 真实鼠标：否则在桌面会话里跑 `devices` 会短暂抢走光标。
     let discovered = probe_inputs();
@@ -139,6 +154,7 @@ fn devices() -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| {
@@ -147,6 +163,7 @@ fn on_path(tool: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
 fn run(with_tray: bool) -> i32 {
     // 必须全程持有文件句柄，flock 随进程退出（含异常退出）自动释放，不留死锁。
     match acquire_instance_lock() {
@@ -162,6 +179,7 @@ fn run(with_tray: bool) -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn default_lock_path() -> std::path::PathBuf {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
         if !runtime.is_empty() {
@@ -171,6 +189,7 @@ fn default_lock_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("strokeflow-linux-{}.lock", unsafe { libc::geteuid() }))
 }
 
+#[cfg(target_os = "linux")]
 fn acquire_instance_lock() -> std::io::Result<Option<std::fs::File>> {
     let path = default_lock_path();
     match acquire_instance_lock_at(&path)? {
@@ -186,6 +205,7 @@ fn acquire_instance_lock() -> std::io::Result<Option<std::fs::File>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn acquire_instance_lock_at(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::io::AsRawFd;
@@ -206,16 +226,17 @@ fn acquire_instance_lock_at(path: &std::path::Path) -> std::io::Result<Option<st
     Ok(Some(file))
 }
 
+#[cfg(target_os = "linux")]
 fn run_inner(with_tray: bool) -> i32 {
     let load = config_file::load_or_create();
     match &config_file::config_path() {
         Some(path) => println!("strokeflow: 配置文件 {}", path.display()),
-        None => println!("strokeflow: 未找到配置路径，使用默认配置"),
+        None => println!("strokeflow: 未找到配置路径，使用安全空配置"),
     }
     match load.state {
         ConfigLoadState::Created => println!("strokeflow: 已创建默认配置文件"),
         ConfigLoadState::Fallback => {
-            eprintln!("strokeflow: 配置文件解析失败，已回退到内置默认值（原文件未改动）")
+            eprintln!("strokeflow: 配置读取或解析失败，已回退到安全空配置（原文件未改动）")
         }
         _ => {}
     }
@@ -302,6 +323,7 @@ fn run_inner(with_tray: bool) -> i32 {
 }
 
 
+#[cfg(target_os = "linux")]
 fn adapt_cli(args: &[String]) -> i32 {
     let mut input: Option<std::path::PathBuf> = None;
     let mut output: Option<std::path::PathBuf> = None;
@@ -386,6 +408,7 @@ fn adapt_cli(args: &[String]) -> i32 {
     0
 }
 
+#[cfg(target_os = "linux")]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -412,7 +435,7 @@ fn main() {
     std::process::exit(code);
 }
 
-#[cfg(test)]
+#[cfg(all(target_os = "linux", test))]
 mod tests {
     use super::*;
 

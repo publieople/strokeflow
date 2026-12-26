@@ -743,6 +743,7 @@ pub enum ActionFlag {
 }
 
 /// 把一次按键捕获规范成配置里的组合键写法；单独按修饰键、或不认识的键返回 None。
+#[cfg(windows)]
 pub fn capture_chord(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<String> {
     settings::key_input::normalize_chord(key, ctrl, alt, shift, win)
 }
@@ -1878,6 +1879,7 @@ impl Draft {
     /// 把录到的一笔写回规则草稿：只换起手键、方向与修饰键，别的原样保留。
     ///
     /// 触发时机（松手才执行 / 修饰键一到就执行）不在这结果里，录之前定的意图就是它。
+    #[cfg(windows)]
     pub fn apply_recorded(&mut self, index: usize, recorded: &settings::record::Recorded) {
         if let Some(rule) = self.config.gestures.get_mut(index) {
             recorded.apply_to(rule);
@@ -2862,6 +2864,7 @@ action = { type = "window", op = "close" }
         assert!(!draft.is_dirty());
     }
     #[test]
+    #[cfg(windows)]
     fn capture_chord_normalizes_modifiers_and_keys() {
         assert_eq!(capture_chord("c", true, false, false, false).as_deref(), Some("ctrl+c"));
         assert_eq!(capture_chord("C", false, true, true, false).as_deref(), Some("alt+shift+c"));

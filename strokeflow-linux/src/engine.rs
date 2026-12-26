@@ -126,8 +126,67 @@ fn output_at<'a>(outputs: &'a [OutputGeometry], point: Point) -> Option<&'a Outp
     })
 }
 
+/// 用转发前的相对位移判断起手，避免等待合成器回传上一帧的位置。
+struct InitialStay {
+    timeout: Duration,
+    last_move: Instant,
+    offset: (f64, f64),
+    timed_out: bool,
+    started: bool,
+}
+
+impl InitialStay {
+    fn new(ms: u64, now: Instant) -> Option<Self> {
+        (ms != 0).then_some(Self {
+            timeout: Duration::from_millis(ms),
+            last_move: now,
+            offset: (0.0, 0.0),
+            timed_out: false,
+            started: false,
+        })
+    }
+
+    fn motion(&mut self, event: &RawEvent, now: Instant, threshold: f64) -> bool {
+        if self.started || event.value == 0 {
+            return false;
+        }
+        self.timed_out |= now.duration_since(self.last_move) >= self.timeout;
+        self.last_move = now;
+        let (dx, dy) = motion_delta(event.code, event.value);
+        self.offset.0 += dx;
+        self.offset.1 += dy;
+        self.started = self.offset.0.hypot(self.offset.1) > threshold;
+        self.started && self.timed_out
+    }
+}
+
+/// 补发按下后，直到同一键抬起都放行，避免其它起手键截走拖拽的抬起。
+#[derive(Default)]
+struct NativeDrag(Option<u16>);
+
+impl NativeDrag {
+    fn begin(&mut self, trigger: TriggerKey) -> RawEvent {
+        let code = executor::trigger_button_code(trigger);
+        self.0 = Some(code);
+        RawEvent { type_: EV_KEY, code, value: 1 }
+    }
+
+    fn forward(&mut self, event: &RawEvent) -> bool {
+        let Some(code) = self.0 else { return false };
+        if event.type_ == EV_KEY && event.code == code && event.value == 0 {
+            self.0 = None;
+        }
+        true
+    }
+
+    fn release(&mut self) -> Option<RawEvent> {
+        self.0.take().map(|code| RawEvent { type_: EV_KEY, code, value: 0 })
+    }
+}
+
 struct Active {
     session: Session,
+    initial_stay: Option<InitialStay>,
     config: Arc<Config>,
     target: WindowInfo,
     window_id: Option<u64>,
@@ -150,6 +209,7 @@ pub struct Engine {
     overlay: Option<Overlay>,
     overlay_content: bool,
     current: Option<Active>,
+    native_drag: NativeDrag,
     pointer: Point,
     outputs: Vec<OutputGeometry>,
     last_wheel_modifier: Option<Instant>,
@@ -188,6 +248,7 @@ impl Engine {
             overlay,
             overlay_content: false,
             current: None,
+            native_drag: NativeDrag::default(),
             pointer,
             outputs,
             last_wheel_modifier: None,
@@ -284,6 +345,9 @@ impl Engine {
                     if let Some(active) = self.current.take() {
                         self.finish_gesture_with(active);
                     }
+                    if let Some(up) = self.native_drag.release() {
+                        self.send_uinput_events(&[up], "鼠标断开后释放拖拽按键失败");
+                    }
                 }
 
                 for offset in 0..keyboard_count {
@@ -292,9 +356,16 @@ impl Engine {
                         continue;
                     }
                     let mut events = Vec::new();
-                    if self.keyboards[offset].read_events(&mut events).is_ok() {
-                        // 键盘事件只用来清空设备队列；修饰键状态在起手时直接向内核查询。
-                        events.clear();
+                    if self.keyboards[offset].read_events(&mut events).is_ok()
+                        && self.current.is_some()
+                        && events.iter().any(|e| e.type_ == EV_KEY && crate::evdev_input::is_modifier_key(e.code))
+                    {
+                        // 重新查询所有设备，避免只松开一侧 Ctrl 时清掉另一侧的状态。
+                        let keys = self.keyboard_modifiers();
+                        if let Some(active) = &mut self.current {
+                            active.session.update_keyboard(keys);
+                        }
+                        self.update_overlay();
                     }
                 }
             }
@@ -383,6 +454,13 @@ impl Engine {
         self.clear_overlay();
     }
 
+    fn begin_native_drag(&mut self, trigger: TriggerKey) {
+        // 先同步撤销覆盖层输入区域，再单独发按下，让本包位移和抬起落到应用。
+        self.abort_current_gesture();
+        let down = self.native_drag.begin(trigger);
+        self.send_uinput_events(&[down], "还原拖拽按下失败");
+    }
+
     fn process_mouse_events(&mut self, events: &[RawEvent]) {
         let mut packet = Vec::new();
         for event in events {
@@ -402,6 +480,9 @@ impl Engine {
 
     fn process_mouse_packet(&mut self, packet: &[RawEvent]) {
         if self.paused {
+            for event in packet {
+                self.native_drag.forward(event);
+            }
             self.send_uinput_events(packet, "暂停状态下转发鼠标事件失败");
             return;
         }
@@ -411,11 +492,23 @@ impl Engine {
         for event in packet {
             match (event.type_, event.code) {
                 (EV_REL, REL_X) | (EV_REL, REL_Y) => {
+                    let drag = self.current.as_mut().and_then(|active| {
+                        let stay = active.initial_stay.as_mut()?;
+                        stay.motion(event, Instant::now(), active.config.recognizer.initial_move_px)
+                            .then_some(active.trigger)
+                    });
+                    if let Some(trigger) = drag {
+                        self.begin_native_drag(trigger);
+                    }
                     if apply_motion_event(&mut self.pointer, &mut forward, event) {
                         moved = true;
                     }
                 }
                 (EV_KEY, code) => {
+                    if self.native_drag.forward(event) {
+                        forward.push(*event);
+                        continue;
+                    }
                     let active_trigger = self.current.as_ref().map(|active| active.trigger);
                     // 手势进行中松开起手键：结束手势，吞掉抬起
                     if event.value == 0
@@ -619,6 +712,11 @@ impl Engine {
                     active.trace.drain(..excess);
                 }
                 active.session.push(self.pointer);
+                // 加速后的真实光标可能比相对位移更早越过起手阈值。
+                if active.session.started() && active.initial_stay.take().is_some_and(|stay| stay.timed_out) {
+                    let trigger = active.trigger;
+                    self.begin_native_drag(trigger);
+                }
                 return true;
             }
         }
@@ -633,6 +731,7 @@ impl Engine {
         if !config.triggers().contains(&trigger) {
             return false;
         }
+        let initial_stay = InitialStay::new(config.recognizer.initial_stay_timeout_ms, Instant::now());
         let window = niri::focused_window();
         let window_id = window.as_ref().map(|window| window.id);
         let target = window.as_ref().map(|window| window.info()).unwrap_or_default();
@@ -673,6 +772,7 @@ impl Engine {
             Some(screen.2),
         );
         self.current = Some(Active {
+            initial_stay,
             session,
             config,
             target,
@@ -688,10 +788,13 @@ impl Engine {
     }
 
     fn handle_modifier(&mut self, modifier: Modifier) {
+        let keys = self.keyboard_modifiers();
         let outcome = {
             let Some(active) = self.current.as_mut() else {
                 return;
             };
+            active.initial_stay = None;
+            active.session.update_keyboard(keys);
             active.session.modifier_event(modifier, &active.config)
         };
         match outcome {
@@ -736,7 +839,9 @@ impl Engine {
             }
         }
         self.stop_overlay_tracking(true);
-        let Active { session, config, target, window_id, trigger, .. } = active;
+        let Active { mut session, config, target, window_id, trigger, .. } = active;
+        // 同一次 poll 可能先收到鼠标抬起，再处理键盘队列。
+        session.update_keyboard(self.keyboard_modifiers());
         let takeover: Option<Action> = session.takeover().cloned();
         let outcome = session.finish(self.pointer, &config);
         if let Some(action) = takeover {
@@ -821,26 +926,30 @@ impl Engine {
         let Some(path) = &self.config_file else {
             return;
         };
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return;
-        };
-        let Ok(modified) = metadata.modified() else {
-            return;
-        };
-        if self.config_mtime == Some(modified) {
-            return;
+        let modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        if self.control.reload_failed() || self.config_mtime != modified {
+            self.reload_config_now();
         }
-        self.reload_config_now();
     }
 
     fn reload_config_now(&mut self) {
         let Some(path) = self.config_file.clone() else {
             return;
         };
-        let load = config_file::load_or_create_at(&path);
-        self.config = Arc::new(load.config);
-        self.config_mtime = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        // 先取时间戳，读取期间再次保存的文件会在下次轮询时被发现。
+        let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
         self.last_reload_check = Instant::now();
+        if let Err(err) = config_file::reload_into(&path, &mut self.config) {
+            if !self.control.reload_failed() || self.config_mtime != modified {
+                eprintln!("strokeflow: 重载 {} 失败，保留原配置并自动重试：{err}", path.display());
+                self.control.set_reload_failed(true);
+                self.refresh_tray();
+            }
+            self.config_mtime = modified;
+            return;
+        }
+        self.config_mtime = modified;
+        self.control.set_reload_failed(false);
         self.refresh_tray();
         eprintln!("strokeflow: 已重新加载配置 {}", path.display());
     }
@@ -988,6 +1097,39 @@ pub fn diagnose_permissions(discovered: &Discovered) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_stay_latches_timeout_and_pairs_the_native_drag() {
+        let start = Instant::now();
+        let mut stay = InitialStay::new(150, start).unwrap();
+        let motion = |code, value| RawEvent { type_: EV_REL, code, value };
+        assert!(!stay.motion(&motion(REL_X, 3), start + Duration::from_millis(150), 5.0));
+        assert!(!stay.motion(&motion(REL_Y, 4), start + Duration::from_millis(151), 5.0));
+        assert!(stay.motion(&motion(REL_X, 1), start + Duration::from_millis(152), 5.0));
+
+        let mut drag = NativeDrag::default();
+        let down = drag.begin(TriggerKey::X1);
+        assert_eq!(down, RawEvent { type_: EV_KEY, code: BTN_SIDE, value: 1 });
+        assert!(drag.forward(&motion(REL_X, 1)));
+        assert!(drag.forward(&RawEvent { type_: EV_KEY, code: BTN_RIGHT, value: 0 }));
+        assert!(drag.forward(&RawEvent { value: 0, ..down }));
+        assert!(!drag.forward(&down));
+        assert_eq!(drag.release(), None);
+        drag.begin(TriggerKey::X1);
+        assert_eq!(drag.release(), Some(RawEvent { value: 0, ..down }));
+        assert_eq!(drag.release(), None);
+    }
+
+    #[test]
+    fn initial_stay_resets_on_motion_and_never_reclaims_a_gesture() {
+        let start = Instant::now();
+        assert!(InitialStay::new(0, start).is_none());
+        let mut stay = InitialStay::new(150, start).unwrap();
+        let step = RawEvent { type_: EV_REL, code: REL_X, value: 3 };
+        for ms in [100, 200, 500] {
+            assert!(!stay.motion(&step, start + Duration::from_millis(ms), 4.0));
+        }
+    }
 
     #[test]
     fn button_modifiers_cover_mouse_buttons() {

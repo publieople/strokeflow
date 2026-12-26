@@ -89,7 +89,9 @@ impl Tray for TrayItem {
             icon_name: String::new(),
             icon_pixmap: self.icon_pixmap(),
             title: self.title(),
-            description: if paused {
+            description: if self.control.reload_failed() {
+                "配置重载失败，已保留上一份配置，修正文件后会自动重试".to_string()
+            } else if paused {
                 "手势已暂停，鼠标正常工作；左键点托盘或按暂停热键恢复".to_string()
             } else {
                 "手势运行中（右键 / 侧键划动触发）；左键点托盘打开菜单".to_string()
@@ -100,7 +102,7 @@ impl Tray for TrayItem {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let paused = self.is_paused();
         let autostart_on = autostart::is_enabled();
-        vec![
+        let mut items = vec![
             CheckmarkItem {
                 label: if paused { "恢复鼠标手势".to_string() } else { "暂停鼠标手势".to_string() },
                 checked: paused,
@@ -111,7 +113,11 @@ impl Tray for TrayItem {
             }
             .into(),
             StandardItem {
-                label: "重新加载配置".to_string(),
+                label: if self.control.reload_failed() {
+                    "重载失败，保留原配置（点击重试）".to_string()
+                } else {
+                    "重新加载配置".to_string()
+                },
                 icon_name: "view-refresh".to_string(),
                 activate: Box::new(|this: &mut Self, _| {
                     this.control.request_reload();
@@ -161,7 +167,26 @@ impl Tray for TrayItem {
                 ..Default::default()
             }
             .into(),
-        ]
+        ];
+        if let Ok(exe) = std::env::current_exe() {
+            let settings = exe.with_file_name("strokeflow-gpui");
+            if settings.is_file() {
+                items.insert(0, StandardItem {
+                    label: "手势设置".into(),
+                    icon_name: "preferences-system".into(),
+                    activate: Box::new(move |_: &mut Self, _| {
+                        match std::process::Command::new(&settings).arg("--settings").spawn() {
+                            Ok(mut child) => {
+                                std::thread::spawn(move || { let _ = child.wait(); });
+                            }
+                            Err(err) => eprintln!("strokeflow: 无法打开设置：{err}"),
+                        }
+                    }),
+                    ..Default::default()
+                }.into());
+            }
+        }
+        items
     }
 }
 
@@ -210,6 +235,18 @@ fn rgba_to_argb(rgba: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_reload_is_visible_until_recovery() {
+        let tray = TrayItem { control: EngineControl::default() };
+        tray.control.set_reload_failed(true);
+        assert!(tray.tool_tip().description.contains("保留"));
+        assert!(tray.menu().iter().any(|item| {
+            matches!(item, MenuItem::Standard(entry) if entry.label.contains("重试"))
+        }));
+        tray.control.set_reload_failed(false);
+        assert!(!tray.tool_tip().description.contains("保留"));
+    }
 
     #[test]
     fn rgba_to_argb_moves_alpha_to_first_byte() {

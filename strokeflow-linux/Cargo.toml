@@ -5,7 +5,19 @@ edition = "2021"
 license = "Apache-2.0"
 description = "strokeflow Linux 后端：evdev/uinput 输入、Wayland layer-shell 覆盖层与 niri 集成"
 
-[dependencies]
+# cargo test 默认也会编译示例。Linux 手动自检时加 --features linux-examples。
+[features]
+linux-examples = []
+
+[[example]]
+name = "mouse_e2e"
+required-features = ["linux-examples"]
+
+[[example]]
+name = "overlay_smoke"
+required-features = ["linux-examples"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
 gesture-core = { path = "../gesture-core" }
 evdev = "0.13"
 libc = "0.2"

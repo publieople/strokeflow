@@ -35,24 +35,38 @@ sudo udevadm trigger --action=add --subsystem-match=input
 或者把用户加入 `input` 组后重新登录（`sudo usermod -aG input $USER`）；udev 规则还会给
 `/dev/uinput` 授权。
 
+## 本地安装包
+
+在仓库根目录运行 `bash scripts/package-linux.sh`，在 `dist/` 生成当前 CPU 架构的 tar.gz 与校验文件。开发验证可追加 `debug`。对本地构建的单个包运行 `bash scripts/verify-linux.sh dist/strokeflow-linux-*-debug.tar.gz` 可核对校验和、动态库、默认配置和损坏文件保护。脚本不安装程序，也不改权限。包依赖系统的 Wayland、Pango、Cairo 及上文列出的运行工具。
+
+解压后可在包目录运行 `./strokeflow-linux check-config`。要同时安装设置窗口和常驻程序，在包目录运行 `sudo install -m755 strokeflow-linux strokeflow-gpui /usr/local/bin/`。升级时先从托盘退出旧程序，安装后重新启动。权限规则位于包内 `packaging/`，只有首次配置权限时才需要处理。
+
 ## 构建与运行
 
 ```fish
 cargo build -p strokeflow-linux --release
 ./target/release/strokeflow-linux devices        # 自检：设备、uinput、niri、wtype 是否就绪
 ./target/release/strokeflow-linux check-config   # 自检：配置能否加载
-./target/release/strokeflow-linux adapt            # 将 Windows 导出的配置适配为 CachyOS/niri（自动备份原文件）
-./target/release/strokeflow-linux run               # 启动托盘常驻进程（默认带系统托盘图标）
-./target/release/strokeflow-linux run --no-tray     # 纯后台常驻，不显示托盘图标
+./target/release/strokeflow-linux run            # 启动托盘常驻进程
+```
+
+只在后台运行时，用 `run --no-tray` 代替 `run`。`check-config` 在文件不存在时会创建默认配置。
+
+**从 Windows 迁移配置**时，建议单独生成一个新文件，核对后再替换当前配置。省略 `--out` 会原地改写输入文件，连 `--in` 也省略时会改写当前配置。
+
+```fish
+./target/release/strokeflow-linux adapt --in windows.toml --out linux-preview.toml
 ```
 
 `run` 在**同一个进程内**同时跑手势引擎、Wayland 覆盖层和 StatusNotifierItem 托盘（不拉起额外托盘子进程，
 也不依赖 GUI 设置窗口）。托盘与启动器图标使用项目自带的简化版彗尾图标（`icons/png/strokeflow-small-*.png`，与 Windows `tray.ico` 同一素材）及主图标（`strokeflow-256.png`）。
 
+同目录安装 `strokeflow-gpui` 后，托盘菜单会增加「手势设置」。Linux 版提供规则列表、新增、删除、改名、启停、方向和常用动作编辑。保存前检查冲突、校验磁盘版本并备份。完整场景、选项、手势录制和窗口拾取还未移植。可用 `strokeflow-gpui --settings --config /路径/副本.toml` 编辑副本。只装后端时仍可编辑 TOML 文件。重载失败时，菜单和托盘提示会显示错误状态。
+
 托盘菜单提供：
 
 - **暂停/恢复鼠标手势**：勾选态实时同步；暂停时鼠标事件原样透传，与键盘暂停热键（`pause_resume_hotkey`，默认 `Ctrl+Alt+Shift+W`）双向同步；
-- **重新加载配置**：与配置文件保存自动热重载走同一条重载路径；
+- **重新加载配置**：手动和自动重载共用校验逻辑。文件缺失、为空或 TOML 解析失败时保留上一份有效配置并自动重试。要主动清空全部规则，可把文件内容改为 `gestures = []`。首次启动时配置损坏仍使用安全空配置；
 - **编辑配置文件**：用默认程序打开 `config.toml`，保存即热重载（spawn 的子进程由后台线程回收，不留僵尸）；
 - **开机自动启动**：勾选写入 `~/.config/autostart/strokeflow.desktop`，取消勾选删除（niri 原生支持 XDG autostart）；
 - **退出鼠标手势**：先干净释放物理鼠标抓取、收起覆盖层输入区域并注销托盘 D-Bus 名，再退出进程。
@@ -118,9 +132,9 @@ cargo build -p strokeflow-linux --release
 
 - **轨迹坐标依赖覆盖层指针事件**：手势期间由覆盖层 `wl_pointer` 实时读取精确位置；若覆盖层启动失败（无 `wlr-layer-shell`），
   手势仍可用，但退回按相对位移累加的估算轨迹。手势刚起手若合成器尚未派发指针 `enter`，极短瞬间可能混入一小段估算点。
-- `initial_stay_timeout_ms`（起手后原地停顿再划出）暂未实现。
+- `initial_stay_timeout_ms` 非零时，按住起手键停顿到阈值后再移出起手范围，按原生拖拽处理。起手距离使用设备相对位移，可能与桌面加速后的光标位移不同。设为 `0` 关闭停顿切换。
 - 屏幕热角（hot corners）与摩擦边（rub edges）暂未实现。
-- 修饰键快照只在手势起手瞬间向内核查询键盘状态；手势进行中按下的键盘修饰键不会加入本次手势。
+- 手势中按下或释放 Ctrl、Shift、Alt、Meta 会更新修饰键快照，鼠标滚轮和按键修饰保持独立。
 - 手势进行中键盘按键不会被吞（只抓鼠标设备，不抓键盘），例如触发键按住时按 Esc 仍会传给应用。
 - 覆盖层依赖合成器支持 `wlr-layer-shell`；失败时手势仍可用，只是不显示轨迹和手势名。
 - 模拟输入依赖 `wtype`（`zwp_virtual_keyboard_manager_v1`）；niri 原生支持，其他合成器需自行确认。
@@ -151,14 +165,18 @@ cargo build -p strokeflow-linux --release
 自动测试不会动真实鼠标、键盘或窗口；以下步骤需要真人操作：
 
 1. 装权限规则后运行 `strokeflow-linux devices`（只读，不会抓鼠标），确认输出「鼠标 N 个」且 `/dev/uinput` 有写权限。
-2. `strokeflow-linux run`，确认顶栏出现托盘图标，左键点开有暂停、重载、编辑配置、开机自启、退出五项；启动器里只有「鼠标手势」一个入口。
+2. `strokeflow-linux run`，确认顶栏出现托盘图标，左键点开有暂停、重载、编辑配置、开机自启和退出，同目录存在设置程序时还显示「手势设置」；启动器里只有「鼠标手势」一个入口。
 3. 按住右键划出「下」再松开，确认触发对应动作，轨迹起点与终点贴合真实光标所在位置（不再漂到别处）。
 4. 按住右键划出未配置的方向再松开，确认未识别配色轨迹正常显示（`show_path_unrecognized` 开启时）且应用未收到误点击。
 5. 按住右键后不划动松开，确认在原位置补发一次右键点击；点击落在光标正下方元素上。
-6. 在托盘菜单勾选「暂停鼠标手势」或按暂停热键，确认图标变为琥珀色带斜杠、手势不触发且鼠标完全正常；再点一次恢复。
+6. 在托盘菜单勾选「暂停鼠标手势」或按暂停热键，确认菜单勾选态与提示同步、手势不触发且鼠标完全正常；再点一次恢复。
 7. 在应用里选中文字后做「复制/粘贴」手势；打开 `disabled_apps` 里的应用确认手势不触发且右键照常透传。
 8. 通过托盘「编辑配置文件」改一条规则并保存，确认日志出现「已重新加载配置」；点「重新加载配置」同样生效。
 9. 勾选「开机自动启动」确认 `~/.config/autostart/strokeflow.desktop` 生成，取消勾选确认删除；点「退出鼠标手势」确认进程退出、托盘图标消失、鼠标立即恢复原生状态。
+
+10. 在配置副本中设 `initial_stay_timeout_ms = 150`。比较按下即划和静止半秒后拖动，后者应交给应用，松开后没有粘键或多余点击。
+11. 手势中途按下再松开 Ctrl，核对名称提示与最终动作。跨屏连划后检查轨迹与光标位置。
+12. 在隔离的配置副本中写入无效 TOML，核对托盘提示与旧规则仍然有效。恢复文件后确认提示消失。安装了同目录设置程序时，再通过「手势设置」编辑并保存一条规则，重开验证。
 
 ## 安装到系统与单实例说明
 

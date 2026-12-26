@@ -7,6 +7,8 @@
 //! - [`niri`]：调用 `niri msg --json` 获取焦点窗口、输出几何；
 //! - [`engine`]：把以上部件接成常驻主循环。
 
+#![cfg(target_os = "linux")]
+
 pub mod adapt;
 pub mod autostart;
 pub mod config_file;

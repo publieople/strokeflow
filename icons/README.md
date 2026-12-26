@@ -25,7 +25,7 @@ strokeflow 的图标是一张彗尾剪影：按下点拖出一条轨迹，光标
 | `favicon.ico` | 16 / 24 / 32 三帧，取自简化版 |
 | `png/strokeflow-*.png` | 主图标 16–256 |
 | `png/strokeflow-small-*.png` | 简化版 16 / 24 / 32 |
-| `../strokeflow-win/icons/strokeflow.ico`、`../strokeflow-settings/icons/icon.ico` | exe 与安装包图标，16–256 六帧 |
+| `../strokeflow-win/icons/strokeflow.ico` | exe 与安装包图标，16–256 六帧 |
 | `../strokeflow-win/icons/tray.ico` | 托盘图标，16 / 24 / 32 三帧，取自简化版 |
 | `demo.html` | 演示板，浏览器直接打开 |
 

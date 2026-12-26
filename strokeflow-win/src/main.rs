@@ -3,15 +3,22 @@
 //! 常驻运行时在 [`strokeflow_win::runtime`] 里，单文件程序 `strokeflow.exe`
 //! 调的是同一套运行时。
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::process::ExitCode;
 
+#[cfg(windows)]
 fn main() -> ExitCode {
     strokeflow_win::runtime::run()
 }
 
-#[cfg(test)]
+#[cfg(not(windows))]
+fn main() -> ExitCode {
+    eprintln!("strokeflow-win 仅支持 Windows。");
+    ExitCode::FAILURE
+}
+
+#[cfg(all(windows, test))]
 mod tests {
     #[test]
     fn resident_executable_is_per_monitor_v2_dpi_aware_from_startup() {

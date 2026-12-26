@@ -15,7 +15,8 @@
 //!
 //! 正在编辑的那条规则用 `editing` 排除：改它自己不算冲突。
 
-use gesture_core::config::{matchers_overlap, modifier_mask, AppRule, Config, GestureRule, WindowInfo};
+use crate::matchers_overlap;
+use gesture_core::config::{modifier_mask, AppRule, Config, GestureRule, WindowInfo};
 use gesture_core::recognizer::diff;
 use serde::Serialize;
 

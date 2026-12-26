@@ -12,6 +12,10 @@
 
 当前版本 **v0.2.0**。Windows（x64）后端提供完整设置界面与托盘；Linux 后端（`strokeflow-linux`）面向 Wayland + niri，提供单进程托盘常驻程序（暂停/重载/配置/开机自启/退出均在托盘菜单）与 layer-shell 轨迹覆盖层，使用同一套 TOML 配置。Windows 设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
+- **Windows x64** · [下载发行包](#下载) · [使用说明](USAGE.md) · [真人复测](docs/manual-checklist.md)
+- **Linux / niri** · [依赖、权限与运行](strokeflow-linux/README.md) · [含 GPUI 设置窗口的本地安装包](strokeflow-linux/README.md#本地安装包) · [真人验收](strokeflow-linux/README.md#真人验收清单)
+- **开发维护** · [当前状态和下一步计划](docs/roadmap.md) · [构建与测试](#构建与测试)
+
 ## 功能概览
 
 - **全局手势**：方向序列 + 修饰键 + 作用范围（全局 / 指定应用 / 场景），内置 66 条默认手势（全局 52 条 + 应用场景 14 条），支持 8 类动作：按键序列、发送文本、命令行、窗口操作、启动应用、网页搜索、音量、任务切换。
@@ -78,6 +82,15 @@
 
 工具链固定在 `rust-toolchain.toml` 的 **Rust 1.100.1**（CI 使用同一版本）；PowerShell 脚本要求 PowerShell 7。
 
+只改 Linux / niri 后端时，可先快速验证共享核心和 Linux 后端。CI 还会检查全工作区、示例编译和本地打包。安装步骤见 [Linux 使用说明](strokeflow-linux/README.md)。
+
+```sh
+cargo build --locked -p gesture-core -p strokeflow-linux
+cargo test --locked -p gesture-core -p strokeflow-linux
+```
+
+两个原生后端按操作系统编译。全工作区验证覆盖当前平台的实现，另一平台仍需独立验证。下方最后两行是 Windows 开发命令。
+
 ```powershell
 cargo build --workspace                         # 全量构建
 cargo test --workspace                          # 全量测试
@@ -115,12 +128,11 @@ CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含�
 | `strokeflow-linux` | Linux（Wayland + niri）后端：evdev/uinput 抓取转发、单进程 SNI 托盘、layer-shell 覆盖层与精确光标跟踪、`niri msg action` 动作执行 |
 | `strokeflow-settings-core` | 设置界面共用逻辑：读写配置、校验、录制会话、导入导出、权限查询 |
 | `strokeflow-settings-gpui` | GPUI 设置界面（当前发行版使用） |
-| `strokeflow-settings-iced` | 旧版 Iced 设置界面，仅留作开发对照，发行包不包含 |
-| `strokeflow-settings` | 旧的 Tauri 2 设置界面，仅供开发期对照，发行包不包含 |
 | `installer` | Inno Setup 安装脚本 |
 | `scripts` | 打包、版本检查、PE 导入检查与安装器验证脚本 |
 | `icons` | 原创矢量图标与导出的 PNG/ICO |
-| `docs` | 真人复测清单与 README 截图 |
+| `docs` | 开发计划、Windows 真人复测清单与 README 截图 |
+| `strokeflow-settings-gpui-probe` | 独立 GPUI 探针，未列入根工作区成员 |
 | `vendor` | 本地 vendored 的 `gpui_platform_windows` 平台层（经 workspace patch 覆盖） |
 
 ## 许可与致谢

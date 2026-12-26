@@ -4,6 +4,8 @@
 //! 存根文件与互斥量区分，不靠进程名：常驻进程与设置窗口同名同路径是常事，
 //! 只按 exe 名字找人一定会认错。
 
+#![cfg(windows)]
+
 pub mod autostart;
 pub mod config_file;
 pub mod console;

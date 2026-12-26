@@ -8,7 +8,7 @@ description = "strokeflow Windows 后端：低层鼠标钩子、轨迹覆盖层�
 [build-dependencies]
 embed-resource = "3"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 gesture-core = { path = "../gesture-core" }
 windows = { version = "0.101", features = [
     "Win32_Foundation",

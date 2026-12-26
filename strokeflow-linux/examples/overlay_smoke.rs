@@ -1,6 +1,6 @@
 //! 覆盖层自检（不抓鼠标、不动键盘窗口）：验证多轮「绘制→清除→再绘制」及快速连发不触发协议错误。
 //!
-//! 用法：cargo run -p strokeflow-linux --example overlay_smoke
+//! 用法：cargo run -p strokeflow-linux --features linux-examples --example overlay_smoke
 
 use std::thread;
 use std::time::Duration;

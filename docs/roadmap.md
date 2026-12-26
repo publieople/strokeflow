@@ -1,0 +1,32 @@
+# StrokeFlow 开发状态与计划
+
+2026-12-26。已发布的 `v0.2.0`（`a7dadf8`）只提供 Windows 安装包。Linux 适配起点为 `b187ddf`，其版本号也为 `0.2.0`。排查问题时请同时记录平台和提交号。
+
+## 维护范围
+
+| 模块 | 职责 |
+| --- | --- |
+| `gesture-core` | 两平台共用的配置、识别、会话和动作模型 |
+| `strokeflow-win` | Windows 钩子、轨迹、托盘和动作执行 |
+| `strokeflow-linux` | niri、evdev/uinput、轨迹、托盘和配置重载 |
+| `strokeflow-settings-core`、`strokeflow-settings-gpui` | 设置数据、编辑与原生窗口 |
+| `strokeflow-settings-gpui-probe` | 独立实验项目，不参加根工作区构建 |
+
+Tauri 和 Iced 已退出工作区。历史实现可以从 `b187ddf` 查阅。Windows 安装器仍需识别旧程序文件以支持升级清理。
+
+## 本轮改动与验证入口
+
+- 文件读取、解析失败或保存时短暂截空，Linux 后端继续使用最近一次有效配置。托盘显示失败状态，恢复后自动重载。显式的 `gestures = []` 仍生效。
+- 起手停顿后移出范围会切换到原生拖拽。手势过程中可更新键盘修饰键。真实手感、跨屏坐标和热键冲突需要按 [Linux 真人验收清单](../strokeflow-linux/README.md#真人验收清单) 复测。
+- 两个后端分别按目标操作系统编译。按 [构建与测试](../README.md#构建与测试) 在 Linux 和 Windows 独立验证。全工作区测试不会验证另一平台的原生实现。
+- Linux 托盘按同目录的 `strokeflow-gpui` 是否存在显示设置入口。验证时使用隔离配置，先确认规则数和场景，再编辑单条规则、保存、重新打开并核对后端读到的结果。保留直接编辑 TOML 的入口。
+
+## 后续顺序
+
+1. 完成 niri 与 Windows 实机回归，检查连续划动、暂停、拖拽释放、配置备份和异常退出。Windows 参见[手工复测](manual-checklist.md)。
+2. 验证屏幕边界坐标来源。当前覆盖层只在手势期间有精确指针位置。热角与摩擦边应在空闲时验证多屏、缩放和离开边界后的重新触发，避免用估算坐标误执行动作。
+3. 在干净的 CachyOS 会话验证[本地安装包](../strokeflow-linux/README.md#本地安装包)、依赖、升级保留配置与回滚。发布前单独确认版本、签名和发布渠道。
+
+## 本地维护
+
+无编译任务且启动器未使用 `target/debug` 时，可运行 `cargo clean --profile dev --target-dir ./target`，保留 `target/release`。个人配置、备份与验收截图放在仓库外。

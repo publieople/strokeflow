@@ -7,8 +7,13 @@ description = "strokeflow 设置逻辑：读写配置、校验、备份、重启
 
 [dependencies]
 gesture-core = { path = "../gesture-core" }
-strokeflow-win = { path = "../strokeflow-win" }
 serde = { version = "1.0.230", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+strokeflow-linux = { path = "../strokeflow-linux" }
+
+[target.'cfg(windows)'.dependencies]
+strokeflow-win = { path = "../strokeflow-win" }
 sha2 = "0.11"
 windows = { version = "0.101", features = [
     "Win32_Foundation",

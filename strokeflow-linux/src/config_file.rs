@@ -44,6 +44,20 @@ pub fn load_or_create() -> ConfigLoad {
     load_or_create_at(&path)
 }
 
+/// 重载只读现有文件。编辑器可能先截断再写入，此时空 TOML 虽然合法，也不能替换运行配置。
+pub(crate) fn reload_into(path: &Path, current: &mut std::sync::Arc<Config>) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    if text.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    }) {
+        return Err("配置文件为空".into());
+    }
+    let config = Config::from_toml(&text).map_err(|err| err.to_string())?;
+    *current = std::sync::Arc::new(config);
+    Ok(())
+}
+
 pub fn load_or_create_at(path: &Path) -> ConfigLoad {
     let created = !path.exists();
     if created {
@@ -85,6 +99,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("nested").join("config.toml")
+    }
+
+    #[test]
+    fn reload_keeps_last_good_snapshot_until_recovery() {
+        use std::sync::Arc;
+        let path = temp_path("reload");
+        let mut current = Arc::new(load_or_create_at(&path).config);
+        let snapshot = current.clone();
+        assert!(!snapshot.gestures.is_empty());
+        for invalid in ["[broken", "", "  # writing\n"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(reload_into(&path, &mut current).is_err());
+            assert!(Arc::ptr_eq(&current, &snapshot));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(reload_into(&path, &mut current).is_err());
+        assert!(!path.exists());
+        assert!(Arc::ptr_eq(&current, &snapshot));
+        std::fs::write(&path, "gestures = []").unwrap();
+        reload_into(&path, &mut current).unwrap();
+        assert!(current.gestures.is_empty());
+        assert!(!snapshot.gestures.is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # strokeflow 开发规范
 
-strokeflow 是跨平台全局鼠标手势软件（Apache-2.0，Rust + Tauri 2）。
+strokeflow 是跨平台全局鼠标手势软件（Apache-2.0，Rust + GPUI）。
 
 ## 分支
 - 一轮改动一个工作树分支 `feat/auto-<日期>-<短码>`，建在 `.worktrees/` 下。
