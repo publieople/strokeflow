@@ -165,21 +165,30 @@ impl AppShell {
         let browse_button = Button::new("scene-blacklist-browse").small().label("选择程序…").on_click(move |_, window, cx| {
             view_browse.update(cx, |this, cx| this.browse_blacklist_program(window, cx));
         });
-        detail = detail.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(self.probed("scene-blacklist-input", Input::new(&self.blacklist_input).cleanable(true).w_full())),
-                )
-                .child(self.probed("scene-blacklist-browse", browse_button))
-                .child(self.probed("scene-blacklist-add", add_button)),
-        );
+        let mut blacklist_controls = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(self.probed("scene-blacklist-input", Input::new(&self.blacklist_input).cleanable(true).w_full())),
+            );
+        #[cfg(target_os = "linux")]
+        {
+            let view_pick = view.clone();
+            let pick_button = Button::new("scene-blacklist-pick-window")
+                .small()
+                .label("拾取窗口")
+                .on_click(move |_, window, cx| view_pick.update(cx, |this, cx| this.pick_blacklist_window(window, cx)));
+            blacklist_controls = blacklist_controls.child(self.probed("scene-blacklist-pick-window", pick_button));
+        }
+        blacklist_controls = blacklist_controls
+            .child(self.probed("scene-blacklist-browse", browse_button))
+            .child(self.probed("scene-blacklist-add", add_button));
+        detail = detail.child(blacklist_controls);
         detail
     }
 

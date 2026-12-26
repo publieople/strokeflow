@@ -195,6 +195,10 @@ fn canceled_event(trigger: &mut Option<(u16, Instant)>, event: &RawEvent) -> boo
     event_is_non_motion(event)
 }
 
+fn capture_transition_requires_cancel(was_capturing: bool, capturing: bool, has_gesture: bool) -> bool {
+    has_gesture && was_capturing != capturing
+}
+
 enum Track {
     Gesture(Session),
     Capture(crate::capture::Pen),
@@ -360,12 +364,15 @@ impl Engine {
                 if self.canceled_trigger.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
                     self.canceled_trigger = None;
                 }
-                let capturing = server.options().is_some();
+                let was_capturing = server.options().is_some();
                 let ready = fds[mouse_count + keyboard_count..].iter().any(|fd| fd.revents != 0);
                 if ready || server.expired() {
                     server.tick(self.current.is_some() || self.native_drag.0.is_some() || self.canceled_trigger.is_some());
                 }
-                if capturing && server.options().is_none() && self.current.is_some() {
+                let capturing = server.options().is_some();
+                if capture_transition_requires_cancel(was_capturing, capturing, self.current.is_some()) {
+                    // 录制租约可能在鼠标事件之后的下一轮才完成握手。此时已有的普通手势
+                    // 必须作废，否则它的抬起事件会执行普通动作，首笔录制也会丢失。
                     self.canceled_trigger = self.current.as_ref().map(|active| {
                         (executor::trigger_button_code(active.trigger), Instant::now() + Duration::from_secs(5))
                     });
@@ -1220,6 +1227,14 @@ pub fn diagnose_permissions(discovered: &Discovered) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_transition_cancels_an_in_progress_gesture() {
+        assert!(capture_transition_requires_cancel(false, true, true));
+        assert!(capture_transition_requires_cancel(true, false, true));
+        assert!(!capture_transition_requires_cancel(false, true, false));
+        assert!(!capture_transition_requires_cancel(true, true, true));
+    }
 
     #[test]
     fn canceled_capture_consumes_the_rest_of_the_chord_but_not_motion() {

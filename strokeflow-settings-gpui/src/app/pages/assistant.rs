@@ -1,5 +1,46 @@
 //! AI 配置助手页：模型接入设置、对话、变更预览与确认，以及外部 Agent 接入状态。
 use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn user_skill_dir(home: &Path) -> PathBuf {
+    home.join(".agents").join("skills").join("strokeflow")
+}
+
+fn copy_skill_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_skill_tree(&from, &to)?;
+        } else if entry.file_type()?.is_file() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(from, to)?;
+        }
+    }
+    Ok(())
+}
+
+fn bundled_skill_dir(executable: &Path) -> Option<PathBuf> {
+    executable
+        .parent()
+        .map(|parent| parent.join("skills").join("strokeflow"))
+}
+
+fn current_user_home() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
 
 /// 截断过长的单行文本，避免模型输出或配置值把布局撑爆。
 fn clip(text: &str, limit: usize) -> String {
@@ -265,7 +306,7 @@ impl AppShell {
         )
     }
 
-    fn ai_external_agent_card(&self, cx: &App) -> Div {
+    fn ai_external_agent_card(&self, view: &Entity<Self>, cx: &App) -> Div {
         let exe = std::env::current_exe().ok();
         let cli = exe.as_ref().map(|p| p.with_file_name("strokeflow-cli"));
         let cli_text = match &cli {
@@ -273,39 +314,72 @@ impl AppShell {
             Some(path) => format!("{}（未找到，请安装或使用发行包）", path.display()),
             None => "无法确定当前程序位置".to_string(),
         };
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let agents = home
+        let destination = current_user_home().map(|home| user_skill_dir(&home));
+        let installed = destination
             .as_ref()
-            .map(|h| h.join(".agents/skills/strokeflow/SKILL.md"));
-        let share = Some(PathBuf::from(
-            "/usr/local/share/strokeflow/skills/strokeflow/SKILL.md",
-        ));
-        let mut skill_rows = Vec::new();
-        for (label, path) in [("用户目录", agents), ("系统安装", share)] {
-            if let Some(path) = path {
-                let state = if path.is_file() {
-                    "已安装"
+            .is_some_and(|path| path.join("SKILL.md").is_file());
+        let destination_text = destination
+            .as_ref()
+            .map(|path| {
+                format!(
+                    "{}（{}）",
+                    path.display(),
+                    if installed { "已安装" } else { "未安装" }
+                )
+            })
+            .unwrap_or_else(|| "无法确定用户主目录".to_string());
+        let source = exe.as_deref().and_then(bundled_skill_dir);
+        let install = {
+            let view = view.clone();
+            let source = source.clone();
+            let destination = destination.clone();
+            Button::new("assistant-install-skill")
+                .small()
+                .primary()
+                .label(if installed {
+                    "重新安装 Skill"
                 } else {
-                    "未找到"
-                };
-                skill_rows.push(format!("{label}：{}（{state}）", path.display()));
-            }
-        }
-        let mut card = self
-            .page_card(cx)
+                    "安装 Skill"
+                })
+                .on_click(move |_, _window, cx| {
+                    view.update(cx, |this, cx| {
+                        let result = match (source.as_deref(), destination.as_deref()) {
+                            (Some(source), Some(destination)) if source.is_dir() => {
+                                copy_skill_tree(source, destination).map(|_| ())
+                            }
+                            (Some(_), Some(_)) => Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "发行包中没有找到 skills/strokeflow",
+                            )),
+                            _ => Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "无法确定 Skill 安装路径",
+                            )),
+                        };
+                        match result {
+                            Ok(()) => {
+                                this.set_status("Skill 已安装到用户 Agent 目录", StatusKind::Info)
+                            }
+                            Err(error) => this
+                                .set_status(format!("Skill 安装失败：{error}"), StatusKind::Error),
+                        }
+                        cx.notify();
+                    });
+                })
+        };
+        self.page_card(cx)
             .child(self.card_heading(
                 "外部 Agent",
                 "如果你有自己的 Agent，可以让它通过 strokeflow-cli 和官方 Skill 读写配置：先预览，再由你在终端确认后写入。",
                 cx,
             ))
-            .child(self.about_field("命令行工具", cli_text, None, cx));
-        for row in skill_rows {
-            card = card.child(self.about_field("官方 Skill", row, None, cx));
-        }
-        card.child(self.hint_line(
-            "Skill 由 magpie 统一分发；本页只显示本机路径与安装状态，不下载也不改写 Skill 目录。",
-            cx,
-        ))
+            .child(self.about_field("命令行工具", cli_text, None, cx))
+            .child(self.about_field("官方 Skill", destination_text, None, cx))
+            .child(install)
+            .child(self.hint_line(
+                "从当前程序旁边的 skills/strokeflow 复制到用户通用 Agent Skill 目录。",
+                cx,
+            ))
     }
 
     pub(in crate::app) fn assistant_page(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
@@ -319,7 +393,7 @@ impl AppShell {
         if let Some(preview) = self.ai_preview_card(view, cx) {
             content = content.child(preview);
         }
-        content = content.child(self.ai_external_agent_card(cx));
+        content = content.child(self.ai_external_agent_card(view, cx));
         div()
             .relative()
             .flex_1()
@@ -335,5 +409,42 @@ impl AppShell {
                     .child(content),
             )
             .child(self.probe_overlay("assistant-viewport"))
+    }
+}
+
+#[cfg(test)]
+mod skill_install_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn skill_install_uses_home_and_copies_nested_files() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "strokeflow-skill-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let source = root.join("bundle/skills/strokeflow");
+        let home = root.join("fake-home");
+        let destination = user_skill_dir(&home);
+        fs::create_dir_all(source.join("references")).expect("create fixture");
+        fs::write(source.join("SKILL.md"), "skill").expect("write skill");
+        fs::write(source.join("references/guide.md"), "nested").expect("write nested file");
+
+        copy_skill_tree(&source, &destination).expect("copy bundled skill");
+
+        assert_eq!(destination, home.join(".agents/skills/strokeflow"));
+        assert_eq!(
+            fs::read_to_string(destination.join("SKILL.md")).unwrap(),
+            "skill"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("references/guide.md")).unwrap(),
+            "nested"
+        );
+        fs::remove_dir_all(root).expect("remove fixture");
     }
 }

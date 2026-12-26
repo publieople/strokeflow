@@ -2744,6 +2744,24 @@ impl AppShell {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    fn pick_blacklist_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_async(window, cx, settings::pick_window, |this, result, window, cx| {
+            match result {
+                Ok(settings::Pick::Process { name, .. }) if !name.trim().is_empty() => {
+                    this.blacklist_input.update(cx, |state, cx| state.set_value(name.clone(), window, cx));
+                    this.set_status(format!("已拾取进程 {name}，点击「添加」加入黑名单"), StatusKind::Info);
+                }
+                Ok(settings::Pick::Process { .. }) => this.set_status("拾取到的窗口没有进程名", StatusKind::Warn),
+                Ok(settings::Pick::OwnWindow) => this.set_status("不能把 StrokeFlow 设置窗口加入黑名单", StatusKind::Info),
+                Ok(settings::Pick::NoWindow) => this.set_status("目标位置没有窗口", StatusKind::Info),
+                Ok(settings::Pick::Timeout | settings::Pick::Cancelled) => this.set_status("已取消窗口拾取", StatusKind::Info),
+                Err(error) => this.set_status(format!("窗口拾取失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
     fn browse_test_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_async(window, cx, settings::browse_program, |this, result, window, cx| {
             match result {
