@@ -7815,6 +7815,7 @@ dependencies = [
  "libc",
  "pango 0.20.12",
  "pangocairo",
+ "png",
  "serde",
  "serde_json",
  "smithay-client-toolkit",

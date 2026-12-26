@@ -3,7 +3,8 @@
 //! 菜单与引擎通过 `EngineControl` 原子信号通信，回调里绝不调用 `Handle::update` 或 `shutdown`
 //!（ksni 在回调内调用这两个方法会 panic）；菜单项的勾选态每次读取实时状态。
 
-use std::sync::Arc;
+use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
@@ -12,9 +13,6 @@ use ksni::{Category, Icon, Status, ToolTip, Tray};
 use crate::autostart;
 use crate::control::EngineControl;
 use crate::config_file;
-
-const ACTIVE_COLOR: (u8, u8, u8) = (46, 204, 180);
-const PAUSED_COLOR: (u8, u8, u8) = (235, 170, 64);
 
 pub struct TrayHandle {
     inner: Arc<Handle<TrayItem>>,
@@ -77,13 +75,12 @@ impl Tray for TrayItem {
     }
 
     fn icon_name(&self) -> String {
-        // 留空让托盘宿主使用下面自绘的 icon_pixmap（区分运行/暂停配色）。
+        // 留空让托盘宿主使用 icon_pixmap（项目自带简化版彩色图标），不被主题单色图标替换。
         String::new()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let paused = self.is_paused();
-        vec![mouse_icon(32, paused), mouse_icon(22, paused)]
+        official_icons().clone()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -168,49 +165,46 @@ impl Tray for TrayItem {
     }
 }
 
-fn rounded_box_sdf(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (x - cx).abs() - (hx - r);
-    let qy = (y - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - r
+/// 项目官方简化版托盘图标（`icons/strokeflow-small.svg` 导出的 PNG，与 Windows `tray.ico` 同一素材）。
+/// 解码结果只算一次并缓存；暂停状态由标题、提示与菜单勾选表达，图标保持官方原样。
+fn official_icons() -> &'static Vec<Icon> {
+    static ICONS: OnceLock<Vec<Icon>> = OnceLock::new();
+    ICONS.get_or_init(|| {
+        let sources: [&[u8]; 2] = [
+            include_bytes!("../../icons/png/strokeflow-small-24.png"),
+            include_bytes!("../../icons/png/strokeflow-small-32.png"),
+        ];
+        sources.into_iter().filter_map(decode_official_png).collect()
+    })
 }
 
-fn segment_sdf(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (pax, pay) = (px - ax, py - ay);
-    let (bax, bay) = (bx - ax, by - ay);
-    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay)).clamp(0.0, 1.0);
-    (pax - bax * h).hypot(pay - bay * h)
-}
-
-/// 生成鼠标轮廓图标：运行中为青绿色（CachyTide 主色），暂停为琥珀色加斜杠。
-fn mouse_icon(size: usize, paused: bool) -> Icon {
-    let (r, g, b) = if paused { PAUSED_COLOR } else { ACTIVE_COLOR };
-    let mut data = Vec::with_capacity(size * size * 4);
-    for py in 0..size {
-        for px in 0..size {
-            let x = (px as f32 + 0.5) / size as f32;
-            let y = (py as f32 + 0.5) / size as f32;
-            let body = rounded_box_sdf(x, y, 0.5, 0.53, 0.27, 0.35, 0.17);
-            let ring = body.abs() - 0.05;
-            let wheel = rounded_box_sdf(x, y, 0.5, 0.31, 0.042, 0.09, 0.042);
-            let divider = rounded_box_sdf(x, y, 0.5, 0.42, 0.26, 0.022, 0.02).max(body + 0.01);
-            let d = ring.min(wheel).min(divider);
-            let mut alpha = (0.5 - d * size as f32).clamp(0.0, 1.0);
-            let (mut cr, mut cg, mut cb) = (r, g, b);
-            if paused {
-                let slash = segment_sdf(x, y, 0.25, 0.2, 0.75, 0.86) - 0.055;
-                let slash_alpha = (0.5 - slash * size as f32).clamp(0.0, 1.0);
-                if slash_alpha > alpha {
-                    alpha = slash_alpha;
-                    cr = 235;
-                    cg = 96;
-                    cb = 96;
-                }
-            }
-            // ARGB 网络字节序（与 ksni 文档示例一致）。
-            data.extend_from_slice(&[(alpha * 255.0).round() as u8, cr, cg, cb]);
-        }
+fn decode_official_png(bytes: &[u8]) -> Option<Icon> {
+    let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+    let capacity = reader.output_buffer_size()?;
+    let mut rgba = vec![0u8; capacity];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
     }
-    Icon { width: size as i32, height: size as i32, data }
+    let expected = (info.width as usize).checked_mul(info.height as usize)?.checked_mul(4)?;
+    if info.width <= 0 || info.height <= 0 || capacity < expected {
+        return None;
+    }
+    rgba.truncate(expected);
+    Some(Icon {
+        width: info.width as i32,
+        height: info.height as i32,
+        data: rgba_to_argb(&rgba),
+    })
+}
+
+/// SNI `IconPixmap` 要求 ARGB 网络字节序，把 RGBA 四元组重排为 ARGB。
+fn rgba_to_argb(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        out.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -218,15 +212,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icons_are_well_formed_argb_and_distinguish_paused_state() {
-        for size in [22, 32] {
-            let active = mouse_icon(size, false);
-            let paused = mouse_icon(size, true);
-            assert_eq!(active.width, size as i32);
-            assert_eq!(active.data.len(), size * size * 4);
-            assert_ne!(active.data, paused.data);
-            let opaque = active.data.chunks_exact(4).filter(|p| p[0] > 200).count();
-            assert!(opaque > size * size / 10, "图标应有可见轮廓像素，实际 {opaque}");
+    fn rgba_to_argb_moves_alpha_to_first_byte() {
+        assert_eq!(rgba_to_argb(&[0x11, 0x22, 0x33, 0x44]), vec![0x44, 0x11, 0x22, 0x33]);
+        assert_eq!(rgba_to_argb(&[0, 0, 0, 255, 255, 0, 0, 128]), vec![255, 0, 0, 0, 128, 255, 0, 0]);
+    }
+
+    #[test]
+    fn official_icons_decode_to_well_formed_argb() {
+        let icons = official_icons();
+        assert_eq!(icons.len(), 2, "应内嵌 24 与 32 两种官方小尺寸图标");
+        assert!(icons.iter().all(|i| i.width == i.height && i.data.len() == (i.width * i.height * 4) as usize));
+        for icon in icons {
+            let opaque = icon.data.chunks_exact(4).filter(|p| p[0] > 200).count();
+            assert!(opaque > (icon.width * icon.height / 8) as usize, "官方图标应有足够不透明主体像素");
         }
     }
 }

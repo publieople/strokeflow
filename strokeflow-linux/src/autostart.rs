@@ -47,18 +47,46 @@ fn quote_exec_arg(path: &Path) -> String {
     }
 }
 
-fn desktop_entry(binary: &Path) -> String {
+const APP_ICON_PNG: &[u8] = include_bytes!("../../icons/png/strokeflow-256.png");
+
+fn data_home_from_env() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// 把官方主图标写到 `$XDG_DATA_HOME/strokeflow/icon.png`（`.desktop` 用绝对路径引用，不依赖图标主题缓存）。
+pub fn ensure_app_icon() -> std::io::Result<PathBuf> {
+    let dir = data_home_from_env().join("strokeflow");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("icon.png");
+    if std::fs::read(&path).ok().as_deref() != Some(APP_ICON_PNG) {
+        std::fs::write(&path, APP_ICON_PNG)?;
+    }
+    Ok(path)
+}
+
+fn icon_ref() -> String {
+    ensure_app_icon()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "strokeflow".to_string())
+}
+
+fn desktop_entry(binary: &Path, icon: &str) -> String {
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=鼠标手势 (Strokeflow)\n\
          Comment=全局鼠标手势（niri / Wayland）\n\
          Exec={} run\n\
-         Icon=input-mouse\n\
+         Icon={}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n\
          StartupNotify=false\n",
-        quote_exec_arg(binary)
+        quote_exec_arg(binary),
+        icon
     )
 }
 
@@ -70,7 +98,7 @@ pub fn is_enabled_in(config_home: &Path) -> bool {
     }
 }
 
-pub fn set_enabled_in(config_home: &Path, binary: &Path, enabled: bool) -> std::io::Result<()> {
+pub fn set_enabled_in(config_home: &Path, binary: &Path, icon: &str, enabled: bool) -> std::io::Result<()> {
     let path = autostart_path_in(config_home);
     if !enabled {
         match std::fs::remove_file(&path) {
@@ -81,7 +109,7 @@ pub fn set_enabled_in(config_home: &Path, binary: &Path, enabled: bool) -> std::
     }
     let dir = autostart_dir(config_home);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(&path, desktop_entry(binary))?;
+    std::fs::write(&path, desktop_entry(binary, icon))?;
     Ok(())
 }
 
@@ -92,7 +120,7 @@ pub fn is_enabled() -> bool {
 pub fn set_enabled(enabled: bool) -> std::io::Result<()> {
     let binary = resolve_binary();
     let path = autostart_path();
-    set_enabled_in(&config_home_from_env(), &binary, enabled)?;
+    set_enabled_in(&config_home_from_env(), &binary, &icon_ref(), enabled)?;
     eprintln!(
         "strokeflow: 开机自动启动已{}（{}）",
         if enabled { "开启" } else { "关闭" },
@@ -102,7 +130,7 @@ pub fn set_enabled(enabled: bool) -> std::io::Result<()> {
 }
 
 /// 写一份应用菜单入口到 `applications` 目录（Exec 为 run，靠 flock 防重复）。
-pub fn write_launcher_entry_in(applications: &Path, binary: &Path) -> std::io::Result<PathBuf> {
+pub fn write_launcher_entry_in(applications: &Path, binary: &Path, icon: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(applications)?;
     let path = applications.join(AUTOSTART_FILE);
     let content = format!(
@@ -113,23 +141,20 @@ pub fn write_launcher_entry_in(applications: &Path, binary: &Path) -> std::io::R
          Comment=启动鼠标手势（已在运行时不会重复启动）\n\
          Keywords=鼠标;手势;mouse;gesture;strokeflow;\n\
          Exec={} run\n\
-         Icon=input-mouse\n\
+         Icon={}\n\
          Terminal=false\n\
          Categories=Utility;\n\
          StartupNotify=false\n",
-        quote_exec_arg(binary)
+        quote_exec_arg(binary),
+        icon
     );
     std::fs::write(&path, content)?;
     Ok(path)
 }
 
 pub fn write_launcher_entry() -> std::io::Result<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let path = write_launcher_entry_in(&data_home.join("applications"), &resolve_binary())?;
+    let data_home = data_home_from_env();
+    let path = write_launcher_entry_in(&data_home.join("applications"), &resolve_binary(), &icon_ref())?;
     let _ = Command::new("update-desktop-database").arg(data_home.join("applications")).status();
     Ok(path)
 }
@@ -156,14 +181,14 @@ mod tests {
         let dir = temp_dir("toggle");
         let bin = Path::new("/usr/local/bin/strokeflow-linux");
         assert!(!is_enabled_in(&dir));
-        set_enabled_in(&dir, bin, true).unwrap();
+        set_enabled_in(&dir, bin, "/tmp/test-icon.png", true).unwrap();
         assert!(is_enabled_in(&dir));
         let text = std::fs::read_to_string(autostart_path_in(&dir)).unwrap();
         assert!(text.contains("Exec=/usr/local/bin/strokeflow-linux run\n"));
         assert!(!text.contains("OnlyShowIn"), "不写 OnlyShowIn 以便 niri 会话直接执行");
-        set_enabled_in(&dir, bin, false).unwrap();
+        set_enabled_in(&dir, bin, "/tmp/test-icon.png", false).unwrap();
         assert!(!is_enabled_in(&dir));
-        set_enabled_in(&dir, bin, false).unwrap();
+        set_enabled_in(&dir, bin, "/tmp/test-icon.png", false).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -171,11 +196,12 @@ mod tests {
     fn launcher_entry_is_single_and_quotes_spaces() {
         let dir = temp_dir("launcher");
         let bin = Path::new("/opt/My Apps/strokeflow-linux");
-        let first = write_launcher_entry_in(&dir, bin).unwrap();
-        let second = write_launcher_entry_in(&dir, bin).unwrap();
+        let first = write_launcher_entry_in(&dir, bin, "/tmp/test-icon.png").unwrap();
+        let second = write_launcher_entry_in(&dir, bin, "/tmp/test-icon.png").unwrap();
         assert_eq!(first, second);
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1);
+        assert!(std::fs::read_to_string(&first).unwrap().contains("Icon=/tmp/test-icon.png\n"));
         let text = std::fs::read_to_string(first).unwrap();
         assert!(text.contains("Exec=\"/opt/My Apps/strokeflow-linux\" run\n"));
         let _ = std::fs::remove_dir_all(&dir);

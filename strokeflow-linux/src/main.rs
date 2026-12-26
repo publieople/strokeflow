@@ -270,6 +270,11 @@ fn run_inner(with_tray: bool) -> i32 {
     if let Err(error) = autostart::write_launcher_entry() {
         eprintln!("strokeflow: 同步启动器入口失败（{error}）");
     }
+    if autostart::is_enabled() {
+        if let Err(error) = autostart::set_enabled(true) {
+            eprintln!("strokeflow: 刷新开机自启入口失败（{error}）");
+        }
+    }
 
     let mut engine = Engine::new(load.config, discovered, vm, overlay);
     engine.set_control(control);

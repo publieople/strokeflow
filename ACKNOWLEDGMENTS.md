@@ -31,6 +31,7 @@ Linux 后端（`strokeflow-linux`）直接依赖（版本取自 `Cargo.lock`）�
 | crate | 版本 | 许可证 | 用途 |
 | --- | --- | --- | --- |
 | `ksni` | 0.4.0 | Unlicense | StatusNotifierItem 系统托盘与菜单（D-Bus） |
+| `png` | 0.18.1 | MIT OR Apache-2.0 | 解码内嵌的项目官方 PNG 图标 |
 | `evdev` | 0.13.2 | Apache-2.0 OR MIT | 输入设备事件读取 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | `EVIOCGRAB`、`uinput`、`poll` 等系统调用 |
 | `cairo-rs` | 0.22.11 | MIT | 轨迹覆盖层图形绘制 |

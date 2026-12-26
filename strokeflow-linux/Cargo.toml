@@ -19,3 +19,4 @@ cairo-rs = "0.20"
 pango = "0.20"
 pangocairo = "0.20"
 ksni = { version = "0.4", default-features = false, features = ["blocking", "tokio"] }
+png = "0.18"

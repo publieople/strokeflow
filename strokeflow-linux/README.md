@@ -47,7 +47,9 @@ cargo build -p strokeflow-linux --release
 ```
 
 `run` 在**同一个进程内**同时跑手势引擎、Wayland 覆盖层和 StatusNotifierItem 托盘（不拉起额外托盘子进程，
-也不依赖 GUI 设置窗口）。托盘菜单提供：
+也不依赖 GUI 设置窗口）。托盘与启动器图标使用项目自带的简化版彗尾图标（`icons/png/strokeflow-small-*.png`，与 Windows `tray.ico` 同一素材）及主图标（`strokeflow-256.png`）。
+
+托盘菜单提供：
 
 - **暂停/恢复鼠标手势**：勾选态实时同步；暂停时鼠标事件原样透传，与键盘暂停热键（`pause_resume_hotkey`，默认 `Ctrl+Alt+Shift+W`）双向同步；
 - **重新加载配置**：与配置文件保存自动热重载走同一条重载路径；
