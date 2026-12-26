@@ -1016,6 +1016,7 @@ async fn recording_shows_modal_dialog_that_cancels_by_button_and_escape(cx: &mut
     assert!(status.contains("取消录制"), "Esc 取消缺少反馈：{status}");
 }
 
+#[cfg(windows)]
 #[gpui::test]
 async fn elevation_takeover_updates_feedback_and_permission_without_closing(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
@@ -2816,6 +2817,7 @@ async fn interactive_controls_use_spring_transitions_for_hover_press_release_and
     assert_transition(&samples, 0.0, "准星移出");
 }
 
+#[cfg(windows)]
 #[gpui::test]
 async fn about_page_renders_update_notes_progress_ready_and_failed_states(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
@@ -2893,7 +2895,11 @@ async fn options_page_collapses_unfocused_groups_and_remembers_them_when_switchi
         assert!(h.bounds(&format!("opt-section-{id}")).is_some(), "缺少折叠分组标题 {id}");
     }
     assert!(h.bounds("opt-section-body-general").is_some(), "通用分组默认展开");
-    assert!(h.bounds("opt-elevate").is_some(), "通用分组原有控件应可见");
+    if cfg!(windows) {
+        assert!(h.bounds("opt-elevate").is_some(), "Windows 应显示提权控件");
+    } else {
+        assert!(h.bounds("opt-elevate").is_none(), "Linux 不应显示 Windows 提权控件");
+    }
     assert!(h.bounds("opt-section-body-recognizer").is_none(), "参数分组默认收起");
     assert!(h.bounds("opt-section-body-name").is_none(), "手势名称分组默认收起");
 

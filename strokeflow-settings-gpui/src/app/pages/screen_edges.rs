@@ -175,6 +175,86 @@ impl AppShell {
             ),
         );
 
+        #[cfg(target_os = "linux")]
+        {
+            let names = ["左上", "右上", "左下", "右下"];
+            let mut controls = div().flex().flex_wrap().gap_2();
+            for (index, name) in names.into_iter().enumerate() {
+                let enabled = self.niri_mask & (1 << index) != 0;
+                let view_corner = view.clone();
+                let button = Button::new(format!("niri-corner-{index}"))
+                    .small()
+                    .label(if enabled { format!("{name} ✓") } else { name.to_string() })
+                    .disabled(self.niri_config.is_none())
+                    .on_click(move |_, _window, cx| {
+                        view_corner.update(cx, |this, cx| {
+                            this.niri_mask ^= 1 << index;
+                            this.niri_message = Some("待应用到 niri；手势配置尚未改动".into());
+                            cx.notify();
+                        });
+                    });
+                controls = controls.child(button);
+            }
+            let view_reload = view.clone();
+            let reload = Button::new("niri-corners-reload")
+                .small()
+                .label("重新读取")
+                .on_click(move |_, _window, cx| {
+                    view_reload.update(cx, |this, cx| {
+                        match crate::niri_corners::Config::open() {
+                            Ok(config) => {
+                                this.niri_mask = config.mask;
+                                this.niri_config = Some(config);
+                                this.niri_message = Some("已重新读取 niri 配置".into());
+                            }
+                            Err(error) => {
+                                this.niri_config = None;
+                                this.niri_message = Some(error);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            let view_apply = view.clone();
+            let apply = Button::new("niri-corners-apply")
+                .small()
+                .primary()
+                .label("应用到 niri")
+                .disabled(self.niri_config.is_none())
+                .on_click(move |_, _window, cx| {
+                    view_apply.update(cx, |this, cx| {
+                        let result = this
+                            .niri_config
+                            .as_ref()
+                            .ok_or_else(|| "先重新读取 niri 配置".to_string())
+                            .and_then(|config| config.apply(this.niri_mask).map_err(|error| error.to_string()));
+                        match result {
+                            Ok(backup) => match crate::niri_corners::Config::open() {
+                                Ok(config) => {
+                                    this.niri_config = Some(config);
+                                    this.niri_message = Some(format!("已应用到 niri，备份：{}", backup.display()));
+                                }
+                                Err(error) => {
+                                    this.niri_config = None;
+                                    this.niri_message = Some(format!("已写入，但重新读取失败：{error}"));
+                                }
+                            },
+                            Err(error) => this.niri_message = Some(format!("应用失败：{error}")),
+                        }
+                        cx.notify();
+                    });
+                });
+            let mut niri_card = self
+                .page_card(cx)
+                .child(self.card_title("niri 原生热角", cx))
+                .child(self.hint_line("控制 niri 的原生概览触发角，与 StrokeFlow 手势槽位分开保存。上方两角可能与 Noctalia 冲突。", cx))
+                .child(div().mt_3().flex().items_center().gap_2().child(controls).child(reload).child(apply));
+            if let Some(message) = &self.niri_message {
+                niri_card = niri_card.child(self.hint_line(message.as_str(), cx));
+            }
+            content = content.child(niri_card);
+        }
+
         div()
             .relative()
             .flex_1()

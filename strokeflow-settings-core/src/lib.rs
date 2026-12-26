@@ -4,14 +4,26 @@
 pub mod conflict;
 #[cfg(windows)]
 pub mod dialogs;
+#[cfg(target_os = "linux")]
+#[path = "linux_dialogs.rs"]
+pub mod dialogs;
 #[cfg(windows)]
+pub mod key_input;
+#[cfg(target_os = "linux")]
+#[path = "linux_key_input.rs"]
 pub mod key_input;
 pub mod matching;
 pub mod onboarding;
 pub mod portable;
 #[cfg(windows)]
 pub mod record;
+#[cfg(target_os = "linux")]
+#[path = "linux_record.rs"]
+pub mod record;
 #[cfg(windows)]
+pub mod update;
+#[cfg(target_os = "linux")]
+#[path = "linux_update.rs"]
 pub mod update;
 
 #[cfg(windows)]

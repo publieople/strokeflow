@@ -110,10 +110,12 @@ impl AppShell {
             general_body =
                 general_body.child(self.setting_row(field.label(), control, option_description(field), self.option_error(field), cx));
         }
-        general_body = general_body
-            .child(self.setting_row("开机自动运行", auto_start_control, None, None, cx))
-            .child(self.setting_row("开机自启时以管理员身份运行", elevated_control, None, None, cx))
-            .child(self.setting_row("当前权限", permission_row, None, None, cx));
+        general_body = general_body.child(self.setting_row("开机自动运行", auto_start_control, None, None, cx));
+        if cfg!(windows) {
+            general_body = general_body
+                .child(self.setting_row("开机自启时以管理员身份运行", elevated_control, None, None, cx))
+                .child(self.setting_row("当前权限", permission_row, None, None, cx));
+        }
         let view_onboarding = view.clone();
         general_body = general_body.child(
             self.setting_row(
@@ -164,6 +166,9 @@ impl AppShell {
             (SwitchField::DisableInFullscreen, "全屏时自动禁用手势"),
             (SwitchField::EnableWindowsKey, "启用 Windows 键触发"),
         ] {
+            if field == SwitchField::EnableWindowsKey && !cfg!(windows) {
+                continue;
+            }
             let view_switch = view.clone();
             let switch = self.switch_control(
                 format!("opt-switch-{field:?}"),

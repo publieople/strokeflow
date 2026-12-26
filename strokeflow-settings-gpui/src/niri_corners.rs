@@ -28,7 +28,7 @@ pub fn snippet(mask: u8) -> String {
     format!("gestures {{ hot-corners {{ {} }}; }}", settings(mask))
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     root: PathBuf,
     main: String,

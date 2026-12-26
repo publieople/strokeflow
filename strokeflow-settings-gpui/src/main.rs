@@ -7,28 +7,22 @@
 //! 用户关闭窗口只隐藏不退出；引擎退出/重启发送 Quit 命令让窗口与通道优雅释放。
 //! --self-test 的保存写入隔离到临时文件，不修改传入配置副本及它的既有备份。
 
-#[cfg(windows)]
 mod app;
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod gestures;
-#[allow(dead_code)]
 mod model;
-#[cfg(windows)]
 mod screen_map;
-#[cfg(windows)]
 mod test_panel;
-#[cfg(windows)]
 mod theme;
-#[cfg(windows)]
 mod ui;
-#[cfg(windows)]
 mod transfer;
 
 #[cfg(target_os = "linux")]
-mod linux;
+mod niri_corners;
+#[cfg(target_os = "linux")]
+mod unified_entry;
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), String> {
-    linux::run()
+    unified_entry::run()
 }
 
 #[cfg(windows)]

@@ -61,7 +61,7 @@ cargo build -p strokeflow-linux --release
 `run` 在**同一个进程内**同时跑手势引擎、Wayland 覆盖层和 StatusNotifierItem 托盘（不拉起额外托盘子进程，
 也不依赖 GUI 设置窗口）。托盘与启动器图标使用项目自带的简化版彗尾图标（`icons/png/strokeflow-small-*.png`，与 Windows `tray.ico` 同一素材）及主图标（`strokeflow-256.png`）。
 
-将 `strokeflow-gpui` 与 `strokeflow-linux` 安装到同一目录。左键点击托盘图标打开设置，右键打开菜单，也可选择「手势设置」。只提供菜单的托盘宿主可以使用菜单入口。Linux 版提供规则列表、新增、删除、改名、启停、方向和常用动作编辑。保存前检查冲突、校验磁盘版本并备份。完整场景、选项、手势录制和窗口拾取还未移植。可用 `strokeflow-gpui --settings --config /路径/副本.toml` 编辑副本。只装后端时仍可编辑 TOML 文件。重载失败时，菜单和托盘提示会显示错误状态。
+将 `strokeflow-gpui` 与 `strokeflow-linux` 安装到同一目录。左键点击托盘图标打开设置，右键打开菜单，也可选择「手势设置」。Linux 复用 Windows 的完整 GPUI 页面树，可编辑规则、场景、屏幕边缘、选项、测试和导入导出；保存前检查冲突、校验磁盘版本并备份。Linux 额外提供 niri 原生热角配置。全局手势录制、拖动拾取窗口和在线更新安装尚未实现，相关入口会明确提示不可用；快捷键可在设置窗口内录入。可用 `strokeflow-gpui --settings --config /路径/副本.toml` 编辑副本。只装后端时仍可编辑 TOML 文件。重载失败时，菜单和托盘提示会显示错误状态。
 
 托盘菜单提供：
 
@@ -130,7 +130,7 @@ cargo build -p strokeflow-linux --release
 
 ## niri 原生热角
 
-左键点击托盘图标，进入「niri 热角」。选择需要的角落，点击「应用到 niri」。全部取消再应用可关闭。应用前会验证候选配置并检查外部修改，成功后显示备份路径。设置独立于手势 TOML，点击「保存」只保存手势规则。
+打开 GPUI 设置窗口，在「触发角与摩擦边」页的「niri 原生热角」面板选择角落，再点「应用到 niri」。全部取消再应用可关闭。应用前会验证候选配置并检查外部修改，成功后显示备份路径。它独立于手势 TOML；「保存」仍只保存手势规则。
 
 自动编辑支持主配置或一层 `include "./…"` 引入文件中的单个简单热角块。复杂配置会显示 KDL 片段，需手动合并到已有 `gestures` 块。不要重复添加同名块。
 

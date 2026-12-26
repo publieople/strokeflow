@@ -199,9 +199,6 @@ fn window_title_bar(
                 .child(title),
         )
         .child(probe_overlay_for(&probe_map, "titlebar-drag"));
-    #[cfg(not(target_os = "windows"))]
-    let drag = drag.on_double_click(|_, window, _| window.zoom_window());
-
     let mut controls = div().flex().flex_none().items_center().h_full();
     let buttons: [(&'static str, &'static str, &'static [u8], WindowControlArea, bool); 3] = [
         ("titlebar-minimize", "最小化", ICON_TITLEBAR_MINIMIZE, WindowControlArea::Min, false),
@@ -1598,6 +1595,12 @@ pub struct AppShell {
     confirm_overwrite_external: bool,
     overwrite_disk_state: Option<model::DiskFileState>,
     screen_slot: Option<ScreenSlot>,
+    #[cfg(target_os = "linux")]
+    niri_config: Option<crate::niri_corners::Config>,
+    #[cfg(target_os = "linux")]
+    niri_mask: u8,
+    #[cfg(target_os = "linux")]
+    niri_message: Option<String>,
     screen_name_input: Entity<InputState>,
     screen_action_input: Entity<InputState>,
     screen_action: Option<ActionDraft>,
@@ -5616,6 +5619,9 @@ impl AppShell {
     }
 
     fn auto_update_check_allowed(&self) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
         let isolated = std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some();
         let simulated = isolated && std::env::var_os("STROKEFLOW_TEST_UPDATE_RESPONSE").is_some();
         auto_update_allowed(
@@ -5934,7 +5940,11 @@ impl AppShell {
                 .filter(|folder| folder.is_dir())
                 .ok_or_else(|| "配置所在的文件夹不存在".to_string())?
                 .to_path_buf();
-            std::process::Command::new("explorer.exe")
+            #[cfg(target_os = "windows")]
+            let mut command = std::process::Command::new("explorer.exe");
+            #[cfg(target_os = "linux")]
+            let mut command = std::process::Command::new("xdg-open");
+            command
                 .arg(&folder)
                 .spawn()
                 .map_err(|error| format!("打不开文件夹（{error}）"))?;
@@ -10254,6 +10264,14 @@ pub fn mount(
     };
     let ui_probe = std::env::var_os("STROKEFLOW_UI_TEST").is_some().then(|| Rc::new(RefCell::new(HashMap::new())));
     let ui_testing = ui_probe.is_some();
+    #[cfg(target_os = "linux")]
+    let (niri_config, niri_mask, niri_message) = match crate::niri_corners::Config::open() {
+        Ok(config) => {
+            let mask = config.mask;
+            (Some(config), mask, None)
+        }
+        Err(error) => (None, 0, Some(error)),
+    };
     let shell = cx.new(|cx| AppShell {
         page: if open_scene_manager { Page::Scenes } else { start_page },
         draft,
@@ -10331,6 +10349,12 @@ pub fn mount(
         confirm_overwrite_external: false,
         overwrite_disk_state: None,
         screen_slot: Some(ScreenSlot::Corner(ScreenCorner::LeftBottom)),
+        #[cfg(target_os = "linux")]
+        niri_config,
+        #[cfg(target_os = "linux")]
+        niri_mask,
+        #[cfg(target_os = "linux")]
+        niri_message,
         screen_name_input: screen_name_input.clone(),
         screen_action_input: screen_action_input.clone(),
         screen_action: None,
