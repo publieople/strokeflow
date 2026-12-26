@@ -355,14 +355,22 @@ fn confirm(
     Ok(())
 }
 
+/// 不读配置就能回答的请求：版本号优先于帮助，否则 `--version` 会被当成“没有命令”。
+fn meta_output(a: &Args) -> Option<Value> {
+    if a.version {
+        return Some(json!(concat!("strokeflow-cli ", env!("CARGO_PKG_VERSION"))));
+    }
+    if a.help || a.words.is_empty() {
+        return Some(json!(HELP));
+    }
+    None
+}
+
 fn run(a: Args) -> Result<Value, Failure> {
     let words: Vec<_> = a.words.iter().map(String::as_str).collect();
     let cmd = words.as_slice();
-    if a.help || cmd.is_empty() {
-        return Ok(json!(HELP));
-    }
-    if a.version {
-        return Ok(json!(concat!("strokeflow-cli ", env!("CARGO_PKG_VERSION"))));
+    if let Some(meta) = meta_output(&a) {
+        return Ok(meta);
     }
     match cmd {
         ["schema"] => {
@@ -603,6 +611,30 @@ mod tests {
         assert!(Args::parse_from(os(&["--version"])).unwrap().version);
         // 没有命令时也给出帮助，而不是报“命令无效”。
         assert!(Args::parse_from(os(&[])).unwrap().words.is_empty());
+    }
+
+    #[test]
+    fn version_wins_over_help_and_missing_command() {
+        let version = Args::parse_from(os(&["--version"])).unwrap();
+        assert_eq!(
+            meta_output(&version).unwrap(),
+            json!(concat!("strokeflow-cli ", env!("CARGO_PKG_VERSION")))
+        );
+        // --help 与没有命令都给帮助；有命令时两者都不拦。
+        assert_eq!(
+            meta_output(&Args::parse_from(os(&["--help"])).unwrap()).unwrap(),
+            json!(HELP)
+        );
+        assert_eq!(meta_output(&Args::default()).unwrap(), json!(HELP));
+        let real = Args::parse_from(os(&["config", "show"])).unwrap();
+        assert!(meta_output(&real).is_none());
+        // 带命令的 --version 仍然只回版本号，不去读配置。
+        let both = Args::parse_from(os(&["config", "show", "--version"])).unwrap();
+        assert!(meta_output(&both)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("strokeflow-cli "));
     }
 
     #[test]
