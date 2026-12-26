@@ -82,7 +82,9 @@ Linux 设置窗口复用上述 GPUI 页面树，提供 niri 原生热角、窗�
 
 ## 用 AI 管理配置
 
-发行包附带 `strokeflow-cli` 和官方 Skill（`skills/strokeflow`）。把 Skill 接入自己的 AI Agent 后，可以用自然语言查询、诊断和修改配置。
+设置窗口的「AI 助手」页可以用自然语言描述改动：填入 OpenAI 兼容接口地址和模型（OpenAI、Ollama、DeepSeek 等），模型只返回结构化操作，本地校验并列出变更预览，确认后才通过版本历史写入并通知后台重载。模型设置单独保存在 `ai.toml`（Linux 上权限 0600），不写进 `config.toml`，也不会随配置导出；每次只发送手势与场景的紧凑摘要。高风险变更（删除、按键/文本/命令类动作）需要二次确认。草稿有未保存改动时不会写入。
+
+发行包附带 `strokeflow-cli` 和官方 Skill（`skills/strokeflow`）。把 Skill 接入自己的 AI Agent 后，可以用自然语言查询、诊断和修改配置；「AI 助手」页底部会显示 CLI 路径与 Skill 安装状态。
 
 ```sh
 strokeflow-cli --json config validate      # 校验当前配置

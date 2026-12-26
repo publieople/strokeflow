@@ -60,7 +60,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
 }
 
 fn usage() -> &'static str {
-    "strokeflow-gpui [--settings] [--config 路径] [--page gestures|scenes|screen-edges|options|test|transfer|about|quickstart] [--quick-start] [--no-focus] [--hold-ms N]"
+    "strokeflow-gpui [--settings] [--config 路径] [--page gestures|scenes|screen-edges|options|test|transfer|assistant|about|quickstart] [--quick-start] [--no-focus] [--hold-ms N]"
 }
 
 pub fn run() -> Result<(), String> {

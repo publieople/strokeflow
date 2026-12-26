@@ -11,6 +11,7 @@ impl Page {
             Self::Test => "试画一笔，查看匹配的手势和动作",
             Self::Options => "调整触发方式、识别参数和轨迹外观",
             Self::Transfer => "导入前可预览，导出使用当前草稿",
+            Self::Assistant => "用自然语言描述改动，核对预览后再写入",
             Self::QuickStart => "从第一笔开始，了解手势和场景",
             Self::About => "版本、更新与常驻进程",
         }

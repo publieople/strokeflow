@@ -3047,3 +3047,92 @@ async fn ui_theme_switch_previews_immediately_and_discard_or_save_respects_draft
     assert!(reopened.cx.update(|_, cx| gpui_component::Theme::global(cx).is_dark()), "重新打开应沿用深色主题");
     reopened.draw(2);
 }
+
+/// 假传输层：记录收到的消息并返回预设回复，不访问网络。
+struct ScriptedTransport {
+    reply: String,
+    seen: std::sync::Mutex<Vec<settings::ai::Message>>,
+}
+
+impl settings::ai::Transport for ScriptedTransport {
+    fn complete(
+        &self,
+        _settings: &settings::ai::Settings,
+        messages: &[settings::ai::Message],
+    ) -> Result<String, String> {
+        *self.seen.lock().expect("seen lock") = messages.to_vec();
+        Ok(self.reply.clone())
+    }
+}
+
+#[gpui::test]
+async fn assistant_page_previews_ai_changes_and_requires_confirmation(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 900.).await;
+    let reply = concat!(
+        "```json\n",
+        "{\"operations\":[{\"op\":\"add_gesture\",\"rule\":{\"stroke\":[\"N\",\"E\"],",
+        "\"trigger\":\"middle\",\"name\":\"AI 测试\",",
+        "\"action\":{\"type\":\"keys\",\"sequence\":[\"ctrl\",\"c\"]}}}]}\n",
+        "```"
+    )
+    .to_string();
+    let transport = Arc::new(ScriptedTransport {
+        reply,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let t = transport.clone();
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.ai.transport = t;
+            this.ai.settings = settings::ai::Settings {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "fake".into(),
+                api_key: String::new(),
+            };
+            cx.notify();
+        });
+    });
+    assert!(
+        h.click("nav-assistant").is_ok(),
+        "侧栏应有 AI 助手入口"
+    );
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.ai_question.update(cx, |state, cx| {
+                state.set_value("加一个中键向右上发送 Ctrl+C", window, cx)
+            });
+            this.ai_send(window, cx);
+        });
+    });
+    h.draw(3);
+    h.probe.borrow_mut().clear();
+    h.draw(1);
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.ai.pending.is_some(), "假模型给出的操作应生成待确认预览");
+        assert!(!shell.ai.busy, "请求应已完成");
+        assert!(shell.is_dirty() == false, "预览不应改动草稿");
+    });
+    assert!(h.bounds("ai-apply").is_some(), "应显示确认写入按钮");
+    h.scroll_into_view("assistant-viewport", "ai-apply").expect("滚到确认按钮");
+    let count_before = h.cx.update(|_, cx| h.shell.read(cx).draft.config.gestures.len());
+    let before = std::fs::read_to_string(&h.config_path).expect("读取隔离配置");
+    // 这批变更含按键动作（exec 风险）：第一次点击只亮出风险，不写盘。
+    h.click("ai-apply").expect("第一次点击");
+    let after_first = std::fs::read_to_string(&h.config_path).expect("读取隔离配置");
+    assert_eq!(before, after_first, "风险未确认前不应写盘");
+    h.scroll_into_view("assistant-viewport", "ai-apply").expect("滚到确认按钮");
+    h.click("ai-apply").expect("第二次点击");
+    let after = std::fs::read_to_string(&h.config_path).expect("读取隔离配置");
+    assert!(after.contains("AI 测试"), "确认后应写入配置：{after}");
+    assert!(h.config_path.with_file_name("config.toml.history").is_dir(), "应保留历史版本");
+    h.cx.update(|_, cx| {
+        let shell = h.shell.read(cx);
+        assert!(shell.ai.pending.is_none(), "写入后预览应清空");
+        assert!(!shell.is_dirty(), "写入后草稿应与磁盘一致");
+        assert_eq!(shell.draft.config.gestures.len(), count_before + 1, "应新增 1 条手势");
+    });
+    let seen = transport.seen.lock().expect("seen lock");
+    assert!(seen.iter().any(|m| m.role == settings::ai::Role::System && m.content.contains("不可信")), "系统提示应声明配置不可信");
+    assert!(seen.iter().any(|m| m.role == settings::ai::Role::User && m.content.contains("中键")), "应发送用户问题");
+}

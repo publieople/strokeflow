@@ -45,6 +45,7 @@ use crate::screen_map;
 use crate::test_panel::{self, TestPanel};
 use crate::transfer::{self, Gate, TransferState};
 
+mod ai_panel;
 mod chrome;
 mod pages;
 #[cfg(target_os = "linux")]
@@ -100,6 +101,7 @@ stroke_icon!(ICON_TEST, r##"<circle cx="12" cy="12" r="8.5"/><path d="M10 8.5 16
 stroke_icon!(ICON_TRANSFER, r##"<path d="M8 4v12M8 4 4.5 7.5M8 4l3.5 3.5M16 20V8M16 20l-3.5-3.5M16 20l3.5-3.5"/>"##);
 stroke_icon!(ICON_ABOUT, r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.5h.01"/>"##);
 stroke_icon!(ICON_QUICKSTART, r##"<circle cx="12" cy="12" r="8.5"/><path d="m15 9-1.8 4.2L9 15l1.8-4.2L15 9Z"/>"##);
+stroke_icon!(ICON_ASSISTANT, r##"<path d="M12 4.5 13.6 9 18 10.5 13.6 12 12 16.5 10.4 12 6 10.5 10.4 9 12 4.5Z"/><path d="M18.5 16.5v3M17 18h3"/>"##);
 stroke_icon!(ICON_SEARCH, r##"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>"##);
 stroke_icon!(ICON_CHEVRON, r##"<path d="m7 10 5 5 5-5"/>"##);
 stroke_icon!(ICON_COPY, r##"<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"##);
@@ -124,6 +126,7 @@ fn page_icon(page: Page) -> &'static [u8] {
         Page::About => ICON_ABOUT,
         Page::QuickStart => ICON_QUICKSTART,
         Page::ScreenEdges => ICON_CORNERS,
+        Page::Assistant => ICON_ASSISTANT,
     }
 }
 
@@ -665,6 +668,7 @@ pub enum Page {
     Options,
     Test,
     Transfer,
+    Assistant,
     About,
     QuickStart,
 }
@@ -708,7 +712,7 @@ pub(crate) fn onboarding_window_options(bounds: Bounds<Pixels>) -> WindowOptions
 /// 左侧栏按功能分三组：常用操作、全局设置、帮助；组间用轻量分隔线隔开。
 pub const SIDEBAR_GROUPS: [&[Page]; 3] = [
     &[Page::Gestures, Page::Scenes, Page::ScreenEdges, Page::Test],
-    &[Page::Options, Page::Transfer],
+    &[Page::Options, Page::Transfer, Page::Assistant],
     &[Page::QuickStart, Page::About],
 ];
 
@@ -737,13 +741,14 @@ fn sidebar_item_top(page: Page) -> f32 {
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [
+    pub const ALL: [Page; 9] = [
         Page::Gestures,
         Page::Scenes,
         Page::ScreenEdges,
         Page::Test,
         Page::Options,
         Page::Transfer,
+        Page::Assistant,
         Page::QuickStart,
         Page::About,
     ];
@@ -756,6 +761,7 @@ impl Page {
             Page::Options => "选项",
             Page::Test => "测试",
             Page::Transfer => "导入导出",
+            Page::Assistant => "AI 助手",
             Page::About => "关于",
             Page::QuickStart => "快速入门",
         }
@@ -769,6 +775,7 @@ impl Page {
             Page::Options => "options",
             Page::Test => "test",
             Page::Transfer => "transfer",
+            Page::Assistant => "assistant",
             Page::About => "about",
             Page::QuickStart => "quickstart",
         }
@@ -1649,6 +1656,11 @@ pub struct AppShell {
     update_last_finished: Option<Instant>,
     brand_logo_small: Option<Arc<gpui::RenderImage>>,
     brand_logo_main: Option<Arc<gpui::RenderImage>>,
+    ai: ai_panel::AiPanel,
+    ai_base_url: Entity<InputState>,
+    ai_model: Entity<InputState>,
+    ai_key: Entity<InputState>,
+    ai_question: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     /// 隔离 UI 命中测试：渲染时记录可点击元素的实际布局边界（仅 STROKEFLOW_UI_TEST 开启）
     ui_probe: Option<Rc<RefCell<HashMap<String, Bounds<Pixels>>>>>,
@@ -9647,6 +9659,7 @@ impl Render for AppShell {
             }
             Page::ScreenEdges => self.screen_edges_page(&view, cx).into_any_element(),
             Page::Options => self.options_page(&view, cx).into_any_element(),
+            Page::Assistant => self.assistant_page(&view, cx).into_any_element(),
             Page::About => self.about_page(&view, cx).into_any_element(),
             Page::QuickStart => self.quick_start_page(&view, cx).into_any_element(),
             Page::Test => self.test_page(&view, cx).into_any_element(),
@@ -10310,6 +10323,15 @@ pub fn mount(
         path
     });
 
+    let ai_settings = ai_panel::load_initial_settings(self_test, config_override.as_deref());
+    let ai_base_url = make_input(window, cx, "https://api.openai.com/v1", ai_settings.base_url.clone());
+    let ai_model = make_input(window, cx, "模型名，例如 gpt-4o-mini", ai_settings.model.clone());
+    let ai_key = make_input(window, cx, "API Key（本地模型可留空）", ai_settings.api_key.clone());
+    if !ai_settings.api_key.is_empty() {
+        ai_key.update(cx, |state, cx| state.set_masked(true, window, cx));
+    }
+    let ai_question = make_input(window, cx, "例如：把右键向下改成关闭当前标签", String::new());
+
     let mut options_inputs = Vec::new();
     for field in OPTION_FIELDS {
         let value = field.get(&draft.options).to_string();
@@ -10493,11 +10515,21 @@ pub fn mount(
         update_last_finished: None,
         brand_logo_small,
         brand_logo_main,
+        ai: ai_panel::AiPanel::new(ai_settings),
+        ai_base_url,
+        ai_model,
+        ai_key,
+        ai_question: ai_question.clone(),
         _subscriptions: Vec::new(),
         ui_probe: ui_probe.clone(),
     });
     shell.update(cx, |this, cx| {
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(&ai_question, window, |this, _entity, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.ai_send(window, cx);
+            }
+        }));
         subscriptions.push(cx.subscribe_in(&search, window, |this, _entity, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_search_change(window, cx);
@@ -10671,7 +10703,7 @@ mod tests {
 
     #[test]
     fn eight_pages_have_unique_ids_labels_and_scenes_without_record_tab() {
-        assert_eq!(Page::ALL.len(), 8);
+        assert_eq!(Page::ALL.len(), 9);
         for page in Page::ALL {
             assert_eq!(Page::from_id(page.id()), Some(page));
             assert!(!page.label().is_empty());
@@ -10689,7 +10721,7 @@ mod tests {
         let flatten: Vec<Page> = SIDEBAR_GROUPS.iter().flat_map(|group| group.iter().copied()).collect();
         assert_eq!(flatten, Page::ALL);
         assert_eq!(SIDEBAR_GROUPS[0], [Page::Gestures, Page::Scenes, Page::ScreenEdges, Page::Test]);
-        assert_eq!(SIDEBAR_GROUPS[1], [Page::Options, Page::Transfer]);
+        assert_eq!(SIDEBAR_GROUPS[1], [Page::Options, Page::Transfer, Page::Assistant]);
         assert_eq!(SIDEBAR_GROUPS[2], [Page::QuickStart, Page::About]);
         // 相邻项间距含分隔线；每个页面都有唯一的纵向起点。
         let mut tops: Vec<f32> = Page::ALL.iter().map(|page| sidebar_item_top(*page)).collect();

@@ -1,6 +1,7 @@
 //! strokeflow 设置界面的后端逻辑：读写配置、校验、备份、重启常驻进程。
 //! 配置模型一律用 gesture-core 的，界面层不再另立一套。
 
+pub mod ai;
 pub mod conflict;
 pub mod edit;
 pub mod history;

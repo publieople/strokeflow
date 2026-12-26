@@ -2,6 +2,7 @@
 use super::*;
 
 mod about;
+mod assistant;
 mod gesture_detail;
 mod gesture_list;
 mod options;
