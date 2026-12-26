@@ -51,8 +51,34 @@ impl TrayItem {
     }
 }
 
+fn settings_command(exe: &std::path::Path, token: Option<String>) -> std::process::Command {
+    let mut command = std::process::Command::new(exe.with_file_name("strokeflow-gpui"));
+    command.arg("--settings");
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    command
+}
+
+fn open_settings(token: Option<String>) {
+    std::thread::spawn(move || {
+        let result = std::env::current_exe().and_then(|exe| settings_command(&exe, token).status());
+        let message = match result {
+            Ok(status) if status.success() => return,
+            Ok(status) => format!("设置窗口异常退出（{status}）"),
+            Err(error) => format!("无法启动设置，请检查同目录的 strokeflow-gpui（{error}）"),
+        };
+        eprintln!("strokeflow: {message}");
+        let _ = std::process::Command::new("notify-send").args(["StrokeFlow", &message]).status();
+    });
+}
+
 impl Tray for TrayItem {
-    const MENU_ON_ACTIVATE: bool = true;
+    const MENU_ON_ACTIVATE: bool = false;
+
+    fn activate(&mut self, _: i32, _: i32, token: Option<String>) {
+        open_settings(token);
+    }
 
     fn id(&self) -> String {
         "strokeflow".to_string()
@@ -92,9 +118,9 @@ impl Tray for TrayItem {
             description: if self.control.reload_failed() {
                 "配置重载失败，已保留上一份配置，修正文件后会自动重试".to_string()
             } else if paused {
-                "手势已暂停，鼠标正常工作；左键点托盘或按暂停热键恢复".to_string()
+                "手势已暂停，左键打开设置，右键菜单或暂停热键恢复".to_string()
             } else {
-                "手势运行中（右键 / 侧键划动触发）；左键点托盘打开菜单".to_string()
+                "手势运行中，左键打开设置，右键打开菜单".to_string()
             },
         }
     }
@@ -174,14 +200,7 @@ impl Tray for TrayItem {
                 items.insert(0, StandardItem {
                     label: "手势设置".into(),
                     icon_name: "preferences-system".into(),
-                    activate: Box::new(move |_: &mut Self, _| {
-                        match std::process::Command::new(&settings).arg("--settings").spawn() {
-                            Ok(mut child) => {
-                                std::thread::spawn(move || { let _ = child.wait(); });
-                            }
-                            Err(err) => eprintln!("strokeflow: 无法打开设置：{err}"),
-                        }
-                    }),
+                    activate: Box::new(|_: &mut Self, token| open_settings(token)),
                     ..Default::default()
                 }.into());
             }
@@ -235,6 +254,15 @@ fn rgba_to_argb(rgba: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_activation_launches_the_sibling_editor() {
+        assert!(!TrayItem::MENU_ON_ACTIVATE);
+        let cmd = settings_command(std::path::Path::new("/local apps/strokeflow-linux"), Some("test".into()));
+        assert_eq!(cmd.get_program(), "/local apps/strokeflow-gpui");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--settings"]);
+        assert!(cmd.get_envs().any(|(key, val)| key == "XDG_ACTIVATION_TOKEN" && val == Some("test".as_ref())));
+    }
 
     #[test]
     fn failed_reload_is_visible_until_recovery() {

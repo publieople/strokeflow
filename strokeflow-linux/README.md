@@ -61,7 +61,7 @@ cargo build -p strokeflow-linux --release
 `run` 在**同一个进程内**同时跑手势引擎、Wayland 覆盖层和 StatusNotifierItem 托盘（不拉起额外托盘子进程，
 也不依赖 GUI 设置窗口）。托盘与启动器图标使用项目自带的简化版彗尾图标（`icons/png/strokeflow-small-*.png`，与 Windows `tray.ico` 同一素材）及主图标（`strokeflow-256.png`）。
 
-同目录安装 `strokeflow-gpui` 后，托盘菜单会增加「手势设置」。Linux 版提供规则列表、新增、删除、改名、启停、方向和常用动作编辑。保存前检查冲突、校验磁盘版本并备份。完整场景、选项、手势录制和窗口拾取还未移植。可用 `strokeflow-gpui --settings --config /路径/副本.toml` 编辑副本。只装后端时仍可编辑 TOML 文件。重载失败时，菜单和托盘提示会显示错误状态。
+将 `strokeflow-gpui` 与 `strokeflow-linux` 安装到同一目录。左键点击托盘图标打开设置，右键打开菜单，也可选择「手势设置」。只提供菜单的托盘宿主可以使用菜单入口。Linux 版提供规则列表、新增、删除、改名、启停、方向和常用动作编辑。保存前检查冲突、校验磁盘版本并备份。完整场景、选项、手势录制和窗口拾取还未移植。可用 `strokeflow-gpui --settings --config /路径/副本.toml` 编辑副本。只装后端时仍可编辑 TOML 文件。重载失败时，菜单和托盘提示会显示错误状态。
 
 托盘菜单提供：
 
@@ -72,7 +72,7 @@ cargo build -p strokeflow-linux --release
 - **退出鼠标手势**：先干净释放物理鼠标抓取、收起覆盖层输入区域并注销托盘 D-Bus 名，再退出进程。
 
 启动器只保留一个入口：每次 `run` 启动时自动把 `~/.local/share/applications/strokeflow.desktop` 写成
-`Exec=<当前二进制绝对路径> run`（`Terminal=false`），在 Noctalia / 应用菜单里搜「鼠标手势」或 `Strokeflow` 点开即后台托盘常驻。
+`Exec=<当前二进制绝对路径> run`（`Terminal=false`），在 Noctalia / 应用菜单里搜「鼠标手势」或 `Strokeflow` 点开即后台托盘常驻。支持 Desktop Actions 的启动器也可通过快捷操作「手势设置」单独打开设置窗口。开机自启只启动后台。
 若已有实例在运行，单实例锁会让新进程直接退出并提示，绝不会重复抓取鼠标。
 
 开机自启推荐直接勾选托盘菜单「开机自动启动」（XDG autostart，无需 systemd 单元、不改 niri 配置仓库）。
@@ -128,12 +128,19 @@ cargo build -p strokeflow-linux --release
 - 按应用禁用（`disabled_apps` 匹配 niri 焦点窗口的 `process` / `app_id` / 可执行文件名）与按应用场景匹配（`app_id` + `process`）
 - 窗口信息通过 `niri msg --json focused-window` 获取
 
+## niri 原生热角
+
+左键点击托盘图标，进入「niri 热角」。选择需要的角落，点击「应用到 niri」。全部取消再应用可关闭。应用前会验证候选配置并检查外部修改，成功后显示备份路径。设置独立于手势 TOML，点击「保存」只保存手势规则。
+
+自动编辑支持主配置或一层 `include "./…"` 引入文件中的单个简单热角块。复杂配置会显示 KDL 片段，需手动合并到已有 `gestures` 块。不要重复添加同名块。
+
 ## Wayland 限制与已知差异（相比 Windows 版）
 
 - **轨迹坐标依赖覆盖层指针事件**：手势期间由覆盖层 `wl_pointer` 实时读取精确位置；若覆盖层启动失败（无 `wlr-layer-shell`），
   手势仍可用，但退回按相对位移累加的估算轨迹。手势刚起手若合成器尚未派发指针 `enter`，极短瞬间可能混入一小段估算点。
 - `initial_stay_timeout_ms` 非零时，按住起手键停顿到阈值后再移出起手范围，按原生拖拽处理。起手距离使用设备相对位移，可能与桌面加速后的光标位移不同。设为 `0` 关闭停顿切换。
-- 屏幕热角（hot corners）与摩擦边（rub edges）暂未实现。
+- niri 的 `gestures` → `hot-corners` 由合成器检测屏幕角落并切换概览，可指定 `top-left`、`top-right`、`bottom-left` 和 `bottom-right`，`off` 表示关闭。使用 Noctalia 等桌面热区时，建议选择未占用的角落。暂停 StrokeFlow 不会停用合成器热角。
+- Windows 配置中的自定义热角动作与摩擦边仍未移植。niri 原生热角只能控制概览，无法直接绑定任意命令。
 - 手势中按下或释放 Ctrl、Shift、Alt、Meta 会更新修饰键快照，鼠标滚轮和按键修饰保持独立。
 - 手势进行中键盘按键不会被吞（只抓鼠标设备，不抓键盘），例如触发键按住时按 Esc 仍会传给应用。
 - 覆盖层依赖合成器支持 `wlr-layer-shell`；失败时手势仍可用，只是不显示轨迹和手势名。
@@ -165,7 +172,7 @@ cargo build -p strokeflow-linux --release
 自动测试不会动真实鼠标、键盘或窗口；以下步骤需要真人操作：
 
 1. 装权限规则后运行 `strokeflow-linux devices`（只读，不会抓鼠标），确认输出「鼠标 N 个」且 `/dev/uinput` 有写权限。
-2. `strokeflow-linux run`，确认顶栏出现托盘图标，左键点开有暂停、重载、编辑配置、开机自启和退出，同目录存在设置程序时还显示「手势设置」；启动器里只有「鼠标手势」一个入口。
+2. `strokeflow-linux run`，确认顶栏出现托盘图标，左键打开同目录的设置程序，右键显示暂停、重载、编辑配置、开机自启和退出。同目录存在设置程序时还显示「手势设置」；启动器里只有「鼠标手势」一个入口。
 3. 按住右键划出「下」再松开，确认触发对应动作，轨迹起点与终点贴合真实光标所在位置（不再漂到别处）。
 4. 按住右键划出未配置的方向再松开，确认未识别配色轨迹正常显示（`show_path_unrecognized` 开启时）且应用未收到误点击。
 5. 按住右键后不划动松开，确认在原位置补发一次右键点击；点击落在光标正下方元素上。

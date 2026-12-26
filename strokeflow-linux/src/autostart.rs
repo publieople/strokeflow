@@ -148,6 +148,14 @@ pub fn write_launcher_entry_in(applications: &Path, binary: &Path, icon: &str) -
         quote_exec_arg(binary),
         icon
     );
+    let mut content = content;
+    let settings = binary.with_file_name("strokeflow-gpui");
+    if settings.is_file() {
+        content.push_str(&format!(
+            "Actions=Settings;\n\n[Desktop Action Settings]\nName=手势设置\nExec={} --settings\n",
+            quote_exec_arg(&settings)
+        ));
+    }
     std::fs::write(&path, content)?;
     Ok(path)
 }
@@ -190,6 +198,20 @@ mod tests {
         assert!(!is_enabled_in(&dir));
         set_enabled_in(&dir, bin, "/tmp/test-icon.png", false).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_settings_action_is_only_on_the_launcher() {
+        let dir = temp_dir("settings action");
+        let bin = dir.join("strokeflow-linux");
+        let editor = dir.join("strokeflow-gpui");
+        std::fs::write(&editor, []).unwrap();
+        let file = write_launcher_entry_in(&dir, &bin, "test").unwrap();
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains("Actions=Settings;"));
+        assert!(text.contains(&format!("Exec={} --settings", quote_exec_arg(&editor))));
+        assert!(!desktop_entry(&bin, "test").contains("--settings"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

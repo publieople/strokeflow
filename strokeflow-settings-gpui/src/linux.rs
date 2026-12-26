@@ -46,7 +46,84 @@ impl Document {
     }
 }
 
+#[path = "niri_corners.rs"]
+mod niri_corners;
+
+struct Corners {
+    config: Result<niri_corners::Config, String>,
+    selected: u8,
+    message: String,
+}
+
+impl Corners {
+    fn open() -> Self {
+        let config = niri_corners::Config::open();
+        let selected = config.as_ref().map_or(0, |c| c.mask);
+        Self {
+            config,
+            selected,
+            message: String::new(),
+        }
+    }
+
+    fn render(&self, cx: &mut Context<Editor>) -> Div {
+        let mut row = div().flex().flex_wrap().gap_2();
+        for (i, label) in ["左上", "右上", "左下", "右下"].into_iter().enumerate() {
+            let bit = 1 << i;
+            row = row.child(
+                button(label, self.selected & bit != 0).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(panel) = &mut this.corners {
+                        panel.selected ^= bit;
+                        panel.message.clear();
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        let info = match &self.config {
+            Ok(config) => {
+                if self.selected != config.mask {
+                    row = row.child(button("应用到 niri", true).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(panel) = &mut this.corners {
+                            if let Ok(config) = &panel.config {
+                                panel.message = match config.apply(panel.selected) {
+                                    Ok(backup) => {
+                                        panel.config = niri_corners::Config::open();
+                                        format!("已应用，备份在 {}", backup.display())
+                                    }
+                                    Err(e) => e,
+                                };
+                                cx.notify();
+                            }
+                        }
+                    })));
+                }
+                format!("写入目标 · {}", config.target.display())
+            }
+            Err(e) => format!("仅预览，请手动合并 · {e}"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .p_3()
+            .bg(rgb(0xffffff))
+            .child("niri 原生热角 · 仅打开概览，取消全部即关闭")
+            .child(
+                div()
+                    .text_color(rgb(0x92400e))
+                    .child("上方两角可能与 Noctalia 冲突。应用会修改 niri 配置，与规则保存无关。"),
+            )
+            .child(row)
+            .child(niri_corners::snippet(self.selected))
+            .child(div().text_xs().child(info))
+            .when(!self.message.is_empty(), |view| view.child(self.message.clone()))
+    }
+}
+
 struct Editor {
+    corners: Option<Corners>,
     doc: Document,
     name: Entity<InputState>,
     action: Entity<InputState>,
@@ -99,6 +176,7 @@ impl Editor {
         })
         .detach();
         let mut this = Self {
+            corners: None,
             doc,
             name,
             action,
@@ -293,6 +371,12 @@ impl Render for Editor {
                         this.status = this.doc.save().map_or_else(|e| e, |_| "已保存".into());
                         cx.notify();
                     })))
+                    .child(
+                        button("niri 热角", self.corners.is_some()).on_click(cx.listener(|this, _, _, cx| {
+                            this.corners = this.corners.is_none().then(Corners::open);
+                            cx.notify();
+                        })),
+                    )
                     .when(draft.is_dirty(), |bar| {
                         bar.child(button("放弃更改", false).on_click(cx.listener(|this, _, window, cx| {
                             this.doc.draft.revert();
@@ -303,6 +387,7 @@ impl Render for Editor {
                         .child("未保存")
                     }),
             )
+            .when_some(self.corners.as_ref(), |view, panel| view.child(panel.render(cx)))
             .child(div().flex().flex_1().min_h_0().child(list).child(detail))
             .child(div().p_3().child(if self.status.is_empty() {
                 self.doc.path.display().to_string()

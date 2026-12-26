@@ -12,6 +12,7 @@ for exe in strokeflow-linux strokeflow-gpui; do
     ldd "./$exe" > "$exe.libs"
     if grep 'not found' "$exe.libs"; then exit 1; fi
 done
+./strokeflow-gpui --help | grep -q -- '--settings'
 test -s packaging/70-strokeflow-input.rules
 test -s packaging/strokeflow-linux.service
 test -s LICENSE
