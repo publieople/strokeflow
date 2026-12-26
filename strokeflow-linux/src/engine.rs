@@ -2,8 +2,9 @@
 //!
 //! 抓到的物理鼠标移动事件始终经 uinput 虚拟鼠标照常转发（手势中光标也不冻结，
 //! 与 Windows 钩子行为一致）；只有手势消费的按键与滚轮事件被吞掉。
-//! 光标位置只能由相对位移累加估算（Wayland 不暴露全局指针坐标），
-//! 初始位置取当前焦点输出（`niri msg --json focused-output`）的中心。
+//! 手势期间覆盖层临时放开输入区域以读取 `wl_pointer` 精确光标位置（起点与轨迹都贴合真实光标）；
+//! 空闲或需要向应用回放点击/滚轮时立即收回空输入区域。覆盖层不可用时退回相对位移累加估算，
+//! 初始估算位置取焦点输出中心。
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,13 +20,15 @@ use gesture_core::recognizer::Point;
 use gesture_core::session::{ModifierOutcome, Outcome, Session};
 
 use crate::config_file;
+use crate::control::EngineControl;
 use crate::evdev_input::{
     Discovered, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
     EV_SYN, SYN_REPORT,
 };
 use crate::executor;
 use crate::niri::{self, OutputGeometry};
-use crate::overlay::{Overlay, TrailFrame};
+use crate::overlay::{Overlay, PointerSnapshot, TrailFrame};
+use crate::tray::TrayHandle;
 
 const REL_X: u16 = 0;
 const REL_Y: u16 = 1;
@@ -152,6 +155,12 @@ pub struct Engine {
     last_wheel_modifier: Option<Instant>,
     paused: bool,
     pause_combo_latched: bool,
+    control: EngineControl,
+    tray: Option<TrayHandle>,
+    overlay_tracking: bool,
+    overlay_pointer_ok: bool,
+    overlay_synced_seq: u64,
+    input_suspend_until: Option<Instant>,
 }
 
 impl Engine {
@@ -184,7 +193,22 @@ impl Engine {
             last_wheel_modifier: None,
             paused: false,
             pause_combo_latched: false,
+            control: EngineControl::default(),
+            tray: None,
+            overlay_tracking: false,
+            overlay_pointer_ok: false,
+            overlay_synced_seq: 0,
+            input_suspend_until: None,
         }
+    }
+
+    pub fn set_control(&mut self, control: EngineControl) {
+        self.paused = control.is_paused();
+        self.control = control;
+    }
+
+    pub fn set_tray_handle(&mut self, tray: TrayHandle) {
+        self.tray = Some(tray);
     }
 
     pub fn pointer(&self) -> Point {
@@ -202,7 +226,13 @@ impl Engine {
     /// 阻塞主循环。设备断开导致没有鼠标可读时返回错误。
     pub fn run(&mut self) -> Result<(), String> {
         loop {
+            if self.control.is_quit_requested() {
+                self.abort_current_gesture();
+                return Ok(());
+            }
+            self.check_control_signals();
             self.maybe_reload_config();
+            self.resume_input_region_if_due();
             let mouse_count = self.mice.len();
             let keyboard_count = self.keyboards.len();
             let mut fds: Vec<libc::pollfd> = Vec::with_capacity(mouse_count + keyboard_count);
@@ -213,7 +243,7 @@ impl Engine {
                 fds.push(libc::pollfd { fd: keyboard.fd(), events: libc::POLLIN, revents: 0 });
             }
             let rc = unsafe {
-                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 200)
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, self.poll_timeout_ms(200))
             };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
@@ -222,54 +252,57 @@ impl Engine {
                 }
                 return Err(format!("poll 失败：{error}"));
             }
-            if rc == 0 {
-                continue;
-            }
 
-            let mut dead_mice = Vec::new();
-            for idx in 0..mouse_count {
-                let revents = fds[idx].revents;
-                if revents == 0 {
-                    continue;
-                }
-                let mut events = Vec::new();
-                match self.mice[idx].read_events(&mut events) {
-                    Ok(()) => {
-                        if revents & (libc::POLLERR | libc::POLLHUP) != 0 && events.is_empty() {
-                            dead_mice.push(idx);
-                        } else {
-                            self.process_mouse_events(&events);
+            if rc > 0 {
+                let mut dead_mice = Vec::new();
+                for idx in 0..mouse_count {
+                    let revents = fds[idx].revents;
+                    if revents == 0 {
+                        continue;
+                    }
+                    let mut events = Vec::new();
+                    match self.mice[idx].read_events(&mut events) {
+                        Ok(()) => {
+                            if revents & (libc::POLLERR | libc::POLLHUP) != 0 && events.is_empty() {
+                                dead_mice.push(idx);
+                            } else {
+                                self.process_mouse_events(&events);
+                            }
+                        }
+                        Err(error) => {
+                            if error.raw_os_error() == Some(libc::ENODEV) {
+                                dead_mice.push(idx);
+                            } else {
+                                eprintln!("strokeflow: 读取鼠标事件失败（{error}）");
+                            }
                         }
                     }
-                    Err(error) => {
-                        if error.raw_os_error() == Some(libc::ENODEV) {
-                            dead_mice.push(idx);
-                        } else {
-                            eprintln!("strokeflow: 读取鼠标事件失败（{error}）");
-                        }
+                }
+                for idx in dead_mice.into_iter().rev() {
+                    let mouse = self.mice.remove(idx);
+                    eprintln!("strokeflow: 鼠标已断开：{}", mouse.name);
+                    if let Some(active) = self.current.take() {
+                        self.finish_gesture_with(active);
                     }
                 }
-            }
-            for idx in dead_mice.into_iter().rev() {
-                let mouse = self.mice.remove(idx);
-                eprintln!("strokeflow: 鼠标已断开：{}", mouse.name);
-                if let Some(active) = self.current.take() {
-                    self.finish_gesture_with(active);
-                }
-            }
 
-            for offset in 0..keyboard_count {
-                let revents = fds[mouse_count + offset].revents;
-                if revents == 0 {
-                    continue;
-                }
-                let mut events = Vec::new();
-                if self.keyboards[offset].read_events(&mut events).is_ok() {
-                    // 键盘事件只用来清空设备队列；修饰键状态在起手时直接向内核查询。
-                    events.clear();
+                for offset in 0..keyboard_count {
+                    let revents = fds[mouse_count + offset].revents;
+                    if revents == 0 {
+                        continue;
+                    }
+                    let mut events = Vec::new();
+                    if self.keyboards[offset].read_events(&mut events).is_ok() {
+                        // 键盘事件只用来清空设备队列；修饰键状态在起手时直接向内核查询。
+                        events.clear();
+                    }
                 }
             }
             self.check_pause_hotkey();
+            if self.overlay_tracking && self.apply_overlay_sample() {
+                self.update_overlay();
+            }
+            self.resume_input_region_if_due();
 
             if self.mice.is_empty() {
                 return Err("所有鼠标设备都已断开".to_string());
@@ -300,21 +333,54 @@ impl Engine {
         });
         if pressed && !self.pause_combo_latched {
             self.pause_combo_latched = true;
-            self.paused = !self.paused;
-            if self.paused {
-                if let Some(active) = self.current.take() {
-                    let _ = active.session.finish(self.pointer, &active.config);
-                }
-                self.clear_overlay();
-            }
-            eprintln!(
-                "strokeflow: 手势已{}（暂停热键 {:?}）",
-                if self.paused { "暂停，鼠标恢复正常使用" } else { "恢复" },
-                self.config.general.pause_resume_hotkey
-            );
+            self.apply_paused(!self.paused, "暂停热键");
         } else if !pressed {
             self.pause_combo_latched = false;
         }
+    }
+
+    fn refresh_tray(&self) {
+        if let Some(tray) = &self.tray {
+            tray.refresh();
+        }
+    }
+
+    fn check_control_signals(&mut self) {
+        if self.control.take_reload_request() {
+            self.reload_config_now();
+        }
+        let paused = self.control.is_paused();
+        if paused != self.paused {
+            self.apply_paused(paused, "托盘菜单");
+        }
+    }
+
+    fn apply_paused(&mut self, paused: bool, source: &str) {
+        self.control.set_paused(paused);
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.abort_current_gesture();
+        }
+        self.refresh_tray();
+        eprintln!(
+            "strokeflow: 手势已{}（{}；暂停热键 {:?}）",
+            if self.paused { "暂停，鼠标恢复正常使用" } else { "恢复" },
+            source,
+            self.config.general.pause_resume_hotkey
+        );
+    }
+
+    fn abort_current_gesture(&mut self) {
+        if let Some(active) = self.current.take() {
+            if let Some(action) = active.session.takeover().cloned() {
+                executor::takeover_end(&action, &mut self.vm);
+            }
+        }
+        self.stop_overlay_tracking(true);
+        self.clear_overlay();
     }
 
     fn process_mouse_events(&mut self, events: &[RawEvent]) {
@@ -336,9 +402,7 @@ impl Engine {
 
     fn process_mouse_packet(&mut self, packet: &[RawEvent]) {
         if self.paused {
-            if let Err(error) = self.vm.emit_batch(packet) {
-                eprintln!("strokeflow: 暂停状态下转发鼠标事件失败（{error}）");
-            }
+            self.send_uinput_events(packet, "暂停状态下转发鼠标事件失败");
             return;
         }
         let mut forward: Vec<RawEvent> = Vec::with_capacity(packet.len());
@@ -437,7 +501,11 @@ impl Engine {
             }
         }
 
-        if moved {
+        let mut overlay_pushed = false;
+        if self.overlay_tracking {
+            overlay_pushed = self.apply_overlay_sample();
+        }
+        if !self.overlay_pointer_ok && moved {
             if let Some(active) = &mut self.current {
                 active.last = self.pointer;
                 active.trace.push(self.pointer);
@@ -446,13 +514,115 @@ impl Engine {
         }
 
         if !forward.is_empty() {
-            if let Err(error) = self.vm.emit_batch(&forward) {
-                eprintln!("strokeflow: 转发鼠标事件失败（{error}）");
-            }
+            self.send_uinput_events(&forward, "转发鼠标事件失败");
         }
-        if moved {
+        if moved || overlay_pushed {
             self.update_overlay();
         }
+    }
+
+    fn send_uinput_events(&mut self, events: &[RawEvent], context: &str) {
+        if events.is_empty() {
+            return;
+        }
+        let has_non_motion = events.iter().any(event_is_non_motion);
+        let emit = |this: &mut Self| {
+            if let Err(error) = this.vm.emit_batch(events) {
+                eprintln!("strokeflow: {context}（{error}）");
+            }
+        };
+        if has_non_motion {
+            self.with_overlay_input_transparent(emit);
+        } else {
+            emit(self);
+        }
+    }
+
+    fn stop_overlay_tracking(&mut self, wait: bool) {
+        self.overlay_tracking = false;
+        self.overlay_pointer_ok = false;
+        self.input_suspend_until = None;
+        if let Some(overlay) = &self.overlay {
+            overlay.set_input_tracking(false, wait);
+        }
+    }
+
+    fn with_overlay_input_transparent<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if !self.overlay_tracking {
+            return f(self);
+        }
+        if let Some(overlay) = self.overlay.clone() {
+            overlay.set_input_tracking(false, true);
+        }
+        self.overlay_pointer_ok = false;
+        let result = f(self);
+        if self.overlay_tracking {
+            self.input_suspend_until = Some(Instant::now() + Duration::from_millis(40));
+        }
+        result
+    }
+
+    fn resume_input_region_if_due(&mut self) {
+        let Some(until) = self.input_suspend_until else {
+            return;
+        };
+        if Instant::now() < until {
+            return;
+        }
+        self.input_suspend_until = None;
+        if self.overlay_tracking {
+            if let Some(overlay) = &self.overlay {
+                overlay.set_input_tracking(true, false);
+            }
+        }
+    }
+
+    fn poll_timeout_ms(&self, default_ms: i32) -> i32 {
+        match self.input_suspend_until {
+            Some(until) if self.overlay_tracking => {
+                let remaining = until.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
+                remaining.clamp(1, default_ms)
+            }
+            _ => default_ms,
+        }
+    }
+
+    fn apply_overlay_sample(&mut self) -> bool {
+        if !self.overlay_tracking {
+            return false;
+        }
+        let Some(overlay) = self.overlay.clone() else {
+            self.overlay_pointer_ok = false;
+            return false;
+        };
+        let sample = overlay.pointer_sample();
+        self.overlay_pointer_ok = sample.inside;
+        if !sample.inside {
+            return false;
+        }
+        self.pointer = point_from_sample(sample);
+        if sample.seq == self.overlay_synced_seq {
+            return false;
+        }
+        self.overlay_synced_seq = sample.seq;
+        if let Some(active) = &mut self.current {
+            let dist = active
+                .trace
+                .last()
+                .map(|last| (last.x - self.pointer.x).hypot(last.y - self.pointer.y))
+                .unwrap_or(f64::INFINITY);
+            if dist >= 1.0 {
+                active.last = self.pointer;
+                active.trace.push(self.pointer);
+                if active.trace.len() > 4096 {
+                    let excess = active.trace.len() - 4096;
+                    active.trace.drain(..excess);
+                }
+                active.session.push(self.pointer);
+                return true;
+            }
+        }
+        false
     }
 
     fn start_gesture(&mut self, code: u16) -> bool {
@@ -472,6 +642,17 @@ impl Engine {
         let fresh = niri::outputs();
         if !fresh.is_empty() {
             self.outputs = fresh;
+        }
+        // 临时放开覆盖层输入区域并等合成器 sync，拿到精确光标起点；覆盖层不可用则退回相对位移估算。
+        self.overlay_pointer_ok = false;
+        self.overlay_synced_seq = 0;
+        self.overlay_tracking = self
+            .overlay
+            .as_ref()
+            .map(|overlay| overlay.set_input_tracking(true, true))
+            .unwrap_or(false);
+        if self.overlay_tracking {
+            let _ = self.apply_overlay_sample();
         }
         let screen = output_at(&self.outputs, self.pointer)
             .map(|out| {
@@ -517,7 +698,9 @@ impl Engine {
             ModifierOutcome::Nothing => {}
             ModifierOutcome::Run(action) | ModifierOutcome::TakeoverModifier(action) => {
                 let (target, window_id) = self.target_snapshot();
-                executor::run(&action, target.as_ref(), window_id, &mut self.vm);
+                self.with_overlay_input_transparent(|this| {
+                    executor::run(&action, target.as_ref(), window_id, &mut this.vm);
+                });
             }
             ModifierOutcome::Takeover(action) => {
                 executor::takeover_start(&action, &mut self.vm);
@@ -544,6 +727,15 @@ impl Engine {
     }
 
     fn finish_gesture_with(&mut self, active: Active) {
+        if self.overlay_tracking {
+            if let Some(overlay) = &self.overlay {
+                let sample = overlay.pointer_sample();
+                if sample.inside {
+                    self.pointer = point_from_sample(sample);
+                }
+            }
+        }
+        self.stop_overlay_tracking(true);
         let Active { session, config, target, window_id, trigger, .. } = active;
         let takeover: Option<Action> = session.takeover().cloned();
         let outcome = session.finish(self.pointer, &config);
@@ -638,11 +830,42 @@ impl Engine {
         if self.config_mtime == Some(modified) {
             return;
         }
-        let load = config_file::load_or_create_at(path);
+        self.reload_config_now();
+    }
+
+    fn reload_config_now(&mut self) {
+        let Some(path) = self.config_file.clone() else {
+            return;
+        };
+        let load = config_file::load_or_create_at(&path);
         self.config = Arc::new(load.config);
-        self.config_mtime = Some(modified);
+        self.config_mtime = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        self.last_reload_check = Instant::now();
+        self.refresh_tray();
         eprintln!("strokeflow: 已重新加载配置 {}", path.display());
     }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Drop 里绝不阻塞等待覆盖层；全句柄释放后覆盖层线程也会随 channel Closed 退出。
+        self.overlay_tracking = false;
+        self.overlay_pointer_ok = false;
+        self.input_suspend_until = None;
+        if let Some(overlay) = &self.overlay {
+            overlay.set_input_tracking(false, false);
+            overlay.clear();
+        }
+    }
+}
+
+fn point_from_sample(sample: PointerSnapshot) -> Point {
+    Point { x: sample.position.0, y: sample.position.1 }
+}
+
+/// 除纯位移（REL_X / REL_Y）与同步包（EV_SYN）以外的事件都可能落在有焦点的窗口上。
+fn event_is_non_motion(event: &RawEvent) -> bool {
+    !(event.type_ == EV_SYN || (event.type_ == EV_REL && (event.code == REL_X || event.code == REL_Y)))
 }
 
 fn wheel_modifier(code: u16, value: i32) -> Modifier {
@@ -855,5 +1078,24 @@ mod tests {
         assert!(hotkey_groups_satisfied(&groups, |c| [97, 100, 54, 17].contains(&c)), "右修饰键同样命中");
         assert!(!hotkey_groups_satisfied(&groups, |c| [29, 56, 17].contains(&c)), "缺 Shift 不命中");
         assert!(hotkey_evdev_groups(&["ctrl".into(), "nonexistent_key".into()]).is_none());
+    }
+
+    #[test]
+    fn non_motion_classification_covers_buttons_wheels_and_keys() {
+        assert!(!event_is_non_motion(&RawEvent { type_: EV_REL, code: REL_X, value: 12 }));
+        assert!(!event_is_non_motion(&RawEvent { type_: EV_REL, code: REL_Y, value: -8 }));
+        assert!(!event_is_non_motion(&RawEvent { type_: EV_SYN, code: SYN_REPORT, value: 0 }));
+        assert!(event_is_non_motion(&RawEvent { type_: EV_KEY, code: BTN_LEFT, value: 1 }));
+        assert!(event_is_non_motion(&RawEvent { type_: EV_KEY, code: BTN_RIGHT, value: 0 }));
+        assert!(event_is_non_motion(&RawEvent { type_: EV_REL, code: REL_WHEEL, value: 1 }));
+        assert!(event_is_non_motion(&RawEvent { type_: EV_REL, code: REL_WHEEL_HI_RES, value: -120 }));
+    }
+
+    #[test]
+    fn point_from_sample_preserves_global_logical_position() {
+        let sample = PointerSnapshot { position: (1234.5, 678.25), inside: true, seq: 9 };
+        let point = point_from_sample(sample);
+        assert_eq!(point.x, 1234.5);
+        assert_eq!(point.y, 678.25);
     }
 }

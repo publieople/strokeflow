@@ -10,6 +10,7 @@
 //! run 带单实例锁：若已有实例在运行则提示后直接退出（退出码 0），不会重复独占鼠标。
 //!   strokeflow-linux --version
 
+use strokeflow_linux::{autostart, control, tray};
 use std::process::Command;
 
 use strokeflow_linux::config_file::{self, ConfigLoadState};
@@ -146,17 +147,17 @@ fn on_path(tool: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn run() -> i32 {
+fn run(with_tray: bool) -> i32 {
     // 必须全程持有文件句柄，flock 随进程退出（含异常退出）自动释放，不留死锁。
     match acquire_instance_lock() {
         Ok(Some(guard)) => {
             let _guard = guard;
-            run_inner()
+            run_inner(with_tray)
         }
         Ok(None) => 0,
         Err(error) => {
             eprintln!("strokeflow: 单实例锁不可用（{error}），继续启动");
-            run_inner()
+            run_inner(with_tray)
         }
     }
 }
@@ -205,7 +206,7 @@ fn acquire_instance_lock_at(path: &std::path::Path) -> std::io::Result<Option<st
     Ok(Some(file))
 }
 
-fn run_inner() -> i32 {
+fn run_inner(with_tray: bool) -> i32 {
     let load = config_file::load_or_create();
     match &config_file::config_path() {
         Some(path) => println!("strokeflow: 配置文件 {}", path.display()),
@@ -250,13 +251,43 @@ fn run_inner() -> i32 {
         }
     };
 
+    let control = control::EngineControl::default();
+    let tray_handle = if with_tray {
+        match tray::spawn_tray(control.clone()) {
+            Ok(handle) => {
+                handle.refresh();
+                Some(handle)
+            }
+            Err(error) => {
+                eprintln!("strokeflow: 托盘不可用，继续无托盘运行（{error}）");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // 保持启动器里只有一个“鼠标手势 (Strokeflow)”入口，并指向当前二进制。
+    if let Err(error) = autostart::write_launcher_entry() {
+        eprintln!("strokeflow: 同步启动器入口失败（{error}）");
+    }
+
     let mut engine = Engine::new(load.config, discovered, vm, overlay);
+    engine.set_control(control);
+    if let Some(handle) = &tray_handle {
+        engine.set_tray_handle(handle.clone());
+    }
     println!(
         "strokeflow: 已启动（鼠标 {} 个，键盘 {} 个）",
         engine.mouse_count(),
         engine.keyboard_count()
     );
-    match engine.run() {
+    let result = engine.run();
+    // 在 main 的 process::exit 之前显式释放鼠标抓取并干净关闭托盘。
+    drop(engine);
+    if let Some(handle) = tray_handle {
+        handle.shutdown();
+    }
+    match result {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("strokeflow: {error}");
@@ -353,7 +384,7 @@ fn adapt_cli(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        None | Some("run") => run(),
+        None | Some("run") => run(!args.iter().any(|arg| arg == "--no-tray")),
         Some("devices") => devices(),
         Some("check-config") => check_config(),
         Some("adapt") => adapt_cli(&args),
@@ -363,7 +394,7 @@ fn main() {
         }
         Some("--help") | Some("-h") => {
             println!(
-                "strokeflow-linux {VERSION}\n\n用法：strokeflow-linux [run|devices|check-config|adapt|--version]\n\n{}",
+                "strokeflow-linux {VERSION}\n\n用法：strokeflow-linux [run [--no-tray]|devices|check-config|adapt|--version]\n\n默认运行鼠标手势并显示系统托盘图标（暂停/恢复、重载配置、开机自启、退出）；--no-tray 仅后台运行。\n\n{}",
                 permission_help()
             );
             0

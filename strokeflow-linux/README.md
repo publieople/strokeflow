@@ -8,7 +8,7 @@ strokeflow 的 Linux/Wayland 后端，当前针对 **niri** 合成器适配（Ca
 识别、配置、规则匹配复用 `gesture-core`（会话状态机 `session.rs` 也已抽到 `gesture-core` 供两端共用）。
 
 > **自检安全约定**：`devices` 与 `check-config` 绝不调用 `EVIOCGRAB`、不发任何按键、不动任何窗口，
-> 可以一边正常用鼠标一边跑。只有 `run`（或 `systemd` 服务）才会独占抓取物理鼠标。
+> 可以一边正常用鼠标一边跑。只有 `run`（含默认托盘常驻模式）才会独占抓取物理鼠标。
 
 ## 依赖
 
@@ -42,21 +42,26 @@ cargo build -p strokeflow-linux --release
 ./target/release/strokeflow-linux devices        # 自检：设备、uinput、niri、wtype 是否就绪
 ./target/release/strokeflow-linux check-config   # 自检：配置能否加载
 ./target/release/strokeflow-linux adapt            # 将 Windows 导出的配置适配为 CachyOS/niri（自动备份原文件）
-./target/release/strokeflow-linux run            # 启动常驻手势服务
+./target/release/strokeflow-linux run               # 启动托盘常驻进程（默认带系统托盘图标）
+./target/release/strokeflow-linux run --no-tray     # 纯后台常驻，不显示托盘图标
 ```
 
-也可以把 `packaging/strokeflow-linux.service` 装成 systemd 用户服务（默认指向 `/usr/local/bin/strokeflow-linux`）：
+`run` 在**同一个进程内**同时跑手势引擎、Wayland 覆盖层和 StatusNotifierItem 托盘（不拉起额外托盘子进程，
+也不依赖 GUI 设置窗口）。托盘菜单提供：
 
-```fish
-sudo install -Dm755 target/release/strokeflow-linux /usr/local/bin/strokeflow-linux
-mkdir -p ~/.config/systemd/user
-cp strokeflow-linux/packaging/strokeflow-linux.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now strokeflow-linux.service
-```
+- **暂停/恢复鼠标手势**：勾选态实时同步；暂停时鼠标事件原样透传，与键盘暂停热键（`pause_resume_hotkey`，默认 `Ctrl+Alt+Shift+W`）双向同步；
+- **重新加载配置**：与配置文件保存自动热重载走同一条重载路径；
+- **编辑配置文件**：用默认程序打开 `config.toml`，保存即热重载（spawn 的子进程由后台线程回收，不留僵尸）；
+- **开机自动启动**：勾选写入 `~/.config/autostart/strokeflow.desktop`，取消勾选删除（niri 原生支持 XDG autostart）；
+- **退出鼠标手势**：先干净释放物理鼠标抓取、收起覆盖层输入区域并注销托盘 D-Bus 名，再退出进程。
 
-确认 niri 的 `graphical-session.target` 处于 `active` 时才会随登录自动拉起；也可以不用 systemd，直接在
-`~/.config/niri/cfg/autostart.kdl` 里写 `spawn-at-startup "/usr/local/bin/strokeflow-linux" "run";`。
+启动器只保留一个入口：每次 `run` 启动时自动把 `~/.local/share/applications/strokeflow.desktop` 写成
+`Exec=<当前二进制绝对路径> run`（`Terminal=false`），在 Noctalia / 应用菜单里搜「鼠标手势」或 `Strokeflow` 点开即后台托盘常驻。
+若已有实例在运行，单实例锁会让新进程直接退出并提示，绝不会重复抓取鼠标。
+
+开机自启推荐直接勾选托盘菜单「开机自动启动」（XDG autostart，无需 systemd 单元、不改 niri 配置仓库）。
+纯无托盘场景也可用 `packaging/strokeflow-linux.service`（模板已用 `run --no-tray`）；
+**不要同时开启 XDG 自启与 systemd 自启两份**。
 
 ### 配置文件与 niri 默认模板
 
@@ -97,8 +102,11 @@ systemctl --user enable --now strokeflow-linux.service
 - 按住起手键时**光标照常移动**（与 Windows 钩子一致，手势中只吞起手按键与手势消费的修饰键/滚轮）；
   原地点击（位移 ≤ `initial_move_px`）松开时补发一次完整点击，右键单击/侧键原功能照常可用
 - 轨迹与手势名覆盖层（跟随 `[display]` 的配色、名称位置与透明度设置）
-- 覆盖层永久使用**空输入区域**（`set_input_region`）与 `KeyboardInteractivity::None`，layer surface 常驻、
-  无轨迹时只画全透明缓冲（不做 `attach(NULL)` 解映射，避开 niri 解映射后的重置与 ack 竞态），绝不会挡住鼠标点击/滚轮
+- 覆盖层 layer surface 常驻、无轨迹时只画全透明缓冲（不做 `attach(NULL)` 解映射，避开 niri 解映射后的重置与 ack 竞态）；
+  空闲时恒用空输入区域（`set_input_region`）与 `KeyboardInteractivity::None`，绝不挡鼠标点击/滚轮
+- **精确光标轨迹跟踪**：按住起手键起手时覆盖层临时放开输入区域，直接从合成器 `wl_pointer` 事件读取精确光标逻辑坐标作为
+  起点与后续轨迹点；执行动作/回放点击前同步收回空输入区域并等 `wl_display.sync` 确认，回放后延迟 40ms 恢复跟踪
+- 单进程内嵌 SNI 系统托盘（`ksni`）与共享原子控制信号（暂停/重载/退出跨线程安全，不在 D-Bus 回调内调用 `ksni` `update`/`shutdown`）
 - 动作执行：按键序列、热键、发送文本、运行程序、网页搜索（取选中文字）、窗口操作（经 `niri msg action`）、音量（`wpctl` 调 OSD）、任务切换
 - 修饰键组合（手势进行中按鼠标键/滚轮作为 Modifier；Takeover 类动作如音量/任务切换在按住期间接管并实时触发）
 - 按应用禁用（`disabled_apps` 匹配 niri 焦点窗口的 `process` / `app_id` / 可执行文件名）与按应用场景匹配（`app_id` + `process`）
@@ -106,8 +114,8 @@ systemctl --user enable --now strokeflow-linux.service
 
 ## Wayland 限制与已知差异（相比 Windows 版）
 
-- **无法读全局光标坐标**：Wayland 不暴露指针位置。手势轨迹以「焦点输出中心」为起点，加上抓取到的相对位移累加；
-  长手势或触控板加速下可能与真实光标有偏差，建议 niri 配置 `input { accel-profile "flat" }` 并保持鼠标 DPI 稳定。
+- **轨迹坐标依赖覆盖层指针事件**：手势期间由覆盖层 `wl_pointer` 实时读取精确位置；若覆盖层启动失败（无 `wlr-layer-shell`），
+  手势仍可用，但退回按相对位移累加的估算轨迹。手势刚起手若合成器尚未派发指针 `enter`，极短瞬间可能混入一小段估算点。
 - `initial_stay_timeout_ms`（起手后原地停顿再划出）暂未实现。
 - 屏幕热角（hot corners）与摩擦边（rub edges）暂未实现。
 - 修饰键快照只在手势起手瞬间向内核查询键盘状态；手势进行中按下的键盘修饰键不会加入本次手势。
@@ -128,64 +136,40 @@ systemctl --user enable --now strokeflow-linux.service
 | `src/engine.rs` | 抓取、识别、转发、覆盖层刷新与配置热重载主循环 |
 | `src/config_file.rs` | 配置路径解析、默认配置生成、安全回退 |
 | `src/default_config.rs` | 首次创建配置时生成面向 niri/CachyOS 的默认模板与规则改写 |
-| `src/main.rs` | 命令行入口与自检子命令 |
+| `src/main.rs` | 命令行入口、单实例锁、信号清理退出与自检子命令 |
+| `src/adapt.rs` | 将 Windows 导出的 TOML 配置适配为 CachyOS/niri 动作与场景 |
+| `src/tray.rs` | 单进程内嵌 StatusNotifierItem 托盘（`ksni`）、自绘运行/暂停图标与菜单 |
+| `src/control.rs` | 托盘与引擎共享的原子控制信号（暂停、重载、退出） |
+| `src/autostart.rs` | XDG autostart `.desktop` 读写与唯一启动器菜单入口同步 |
 | `packaging/70-strokeflow-input.rules` | udev 规则：给本地会话用户输入设备与 uinput 权限 |
-| `packaging/strokeflow-linux.service` | systemd 用户服务示例 |
+| `packaging/strokeflow-linux.service` | 可选：无托盘（`--no-tray`）模式的 systemd 用户服务示例 |
 
 ## 真人验收清单
 
 自动测试不会动真实鼠标、键盘或窗口；以下步骤需要真人操作：
 
 1. 装权限规则后运行 `strokeflow-linux devices`（只读，不会抓鼠标），确认输出「鼠标 N 个」且 `/dev/uinput` 有写权限。
-2. `strokeflow-linux run`，按住右键划出「下」再松开，确认触发对应动作。
-3. 按住右键划出一段未配置的方向，确认轨迹仍显示（`show_path_unrecognized = true`）。
-4. 按住右键后不划动松开，确认在原位置产生一次右键点击。
-5. 按住右键划过一段再松开，确认光标跟着手势走、松手触发动作；划出未配置方向松手后确认正常点击页面不会卡键。
-6. 在应用里选中文字后做「复制/粘贴」手势，确认剪贴板正确；用网页搜索手势确认 `wl-paste` 能取到选中文字。
-7. 打开一个 `disabled_apps` 里的应用，确认手势不触发且右键正常透传。
-8. 修改 `config.toml` 保存，确认日志出现「已重新加载配置」，新手势无需重启即可生效。
-9. 需要时用 `systemctl --user status strokeflow-linux` 检查服务状态。
+2. `strokeflow-linux run`，确认顶栏出现托盘图标，左键点开有暂停、重载、编辑配置、开机自启、退出五项；启动器里只有「鼠标手势」一个入口。
+3. 按住右键划出「下」再松开，确认触发对应动作，轨迹起点与终点贴合真实光标所在位置（不再漂到别处）。
+4. 按住右键划出未配置的方向再松开，确认未识别配色轨迹正常显示（`show_path_unrecognized` 开启时）且应用未收到误点击。
+5. 按住右键后不划动松开，确认在原位置补发一次右键点击；点击落在光标正下方元素上。
+6. 在托盘菜单勾选「暂停鼠标手势」或按暂停热键，确认图标变为琥珀色带斜杠、手势不触发且鼠标完全正常；再点一次恢复。
+7. 在应用里选中文字后做「复制/粘贴」手势；打开 `disabled_apps` 里的应用确认手势不触发且右键照常透传。
+8. 通过托盘「编辑配置文件」改一条规则并保存，确认日志出现「已重新加载配置」；点「重新加载配置」同样生效。
+9. 勾选「开机自动启动」确认 `~/.config/autostart/strokeflow.desktop` 生成，取消勾选确认删除；点「退出鼠标手势」确认进程退出、托盘图标消失、鼠标立即恢复原生状态。
 
-## 安装到系统、启动器启动与开机自启动（CachyOS / niri）
+## 安装到系统与单实例说明
 
-`run` 自带单实例文件锁（`$XDG_RUNTIME_DIR/strokeflow-linux.lock` 上的 `flock`），重复启动不会重复独占鼠标，进程退出（含异常退出）后锁自动释放。
+把编译好的二进制装到固定路径：
 
-把编译好的二进制装到固定路径 `/usr/local/bin/strokeflow-linux` 后，可用 systemd 用户服务统一管理（自动继承会话的 `WAYLAND_DISPLAY`、`NIRI_SOCKET`）：
-
-```bash
+```fish
 sudo install -m 755 target/release/strokeflow-linux /usr/local/bin/strokeflow-linux
 ```
 
-~/.config/systemd/user/strokeflow.service：
+然后直接在终端或应用菜单运行一次 `/usr/local/bin/strokeflow-linux`（或 `strokeflow-linux run`），在托盘菜单里按需勾选
+「开机自动启动」即可，不需要额外 systemd 服务。若以前手工建过 `~/.config/systemd/user/strokeflow.service` 自启，建议停用并删除
+该旧单元，统一交给托盘菜单开关，保持单一自启来源。
 
-```ini
-[Unit]
-Description=Strokeflow Global Mouse Gestures (niri)
-After=graphical-session.target
-PartOf=graphical-session.target
+单实例保护：`run` 在 `$XDG_RUNTIME_DIR/strokeflow-linux.lock` 上持 `flock` 文件锁，重复启动直接退出；进程正常退出、
+崩溃或被 `kill` 后锁随文件句柄关闭自动释放，不会留下死锁。
 
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/strokeflow-linux run
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=graphical-session.target
-```
-
-启用开机自启动并立即运行：`systemctl --user daemon-reload && systemctl --user enable --now strokeflow.service`。
-
-在启动器（如 Noctalia 启动器）中点击启动，放到 `~/.local/share/applications/strokeflow.desktop`（`Terminal=false` 后台启动，不会弹终端窗口）：
-
-```ini
-[Desktop Entry]
-Type=Application
-Name=鼠标手势 (Strokeflow)
-Exec=systemctl --user start strokeflow.service
-Icon=input-mouse
-Terminal=false
-Categories=Utility;
-```
-
-日常管理命令：`systemctl --user restart strokeflow.service`（改了二进制后重启）、`systemctl --user stop strokeflow.service`（停止）、`systemctl --user disable strokeflow.service`（关闭开机自启）、`journalctl --user -u strokeflow.service -f`（看日志）。

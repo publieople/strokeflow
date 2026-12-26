@@ -8,7 +8,9 @@
 //! - [`engine`]：把以上部件接成常驻主循环。
 
 pub mod adapt;
+pub mod autostart;
 pub mod config_file;
+pub mod control;
 pub mod default_config;
 pub mod engine;
 pub mod evdev_input;
@@ -16,3 +18,4 @@ pub mod executor;
 pub mod keys;
 pub mod niri;
 pub mod overlay;
+pub mod tray;

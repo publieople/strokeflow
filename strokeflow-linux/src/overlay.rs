@@ -6,8 +6,12 @@
 //! 注意：layer surface 一旦建立就常驻，空闲时只画全透明帧，绝不用 `attach(None)` 解映射。
 //! niri 在解映射后会重置 anchor/size 并要求重新 ack `Configure`，与 channel 命令交错时极易触发
 //! `width 0 requested without setting left and right anchors` 或 `must ack the initial configure`；
-//! 只要输入区域恒为空区域，常驻全透明表面不会接收任何鼠标/键盘事件。
+//! 空闲时输入区域恒为空区域，常驻全透明表面不会接收任何鼠标/键盘事件。
+//! 仅在划手势期间临时放开全屏输入区域，借 `wl_pointer` 的 `enter`/`motion` 从合成器直接拿到
+//! 精确逻辑光标坐标（niri IPC 不提供全局光标位置）；手势结束或需要向应用回放按键前立即收回空区域。
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -16,10 +20,15 @@ use cairo::{Context, Format, ImageSurface, LineCap, LineJoin, Operator};
 use pango::FontDescription;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
     shell::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -31,8 +40,8 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    protocol::{wl_callback, wl_output, wl_seat, wl_shm, wl_surface},
+    Connection, Dispatch, QueueHandle,
 };
 
 /// 一帧覆盖层内容：轨迹点（全局逻辑坐标）、动作名与样式。
@@ -71,12 +80,27 @@ impl TrailFrame {
 enum OverlayCommand {
     Show(TrailFrame),
     Clear,
+    SetInputTracking {
+        tracking: bool,
+        reply: Option<mpsc::SyncSender<()>>,
+    },
 }
+
+/// 覆盖层从 `wl_pointer` 观测到的最新光标状态（全局逻辑坐标）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerSnapshot {
+    pub position: (f64, f64),
+    pub inside: bool,
+    pub seq: u64,
+}
+
+type SharedPointer = Arc<Mutex<PointerSnapshot>>;
 
 /// 覆盖层句柄。克隆后可在多线程间共享。
 #[derive(Clone)]
 pub struct Overlay {
     sender: calloop::channel::Sender<OverlayCommand>,
+    pointer: SharedPointer,
 }
 
 impl Overlay {
@@ -84,16 +108,18 @@ impl Overlay {
     pub fn start() -> Result<Overlay, String> {
         let (sender, receiver) = calloop::channel::channel::<OverlayCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let pointer = SharedPointer::default();
+        let thread_pointer = Arc::clone(&pointer);
         thread::Builder::new()
             .name("strokeflow-overlay".to_string())
             .spawn(move || {
-                if let Err(error) = run_overlay(receiver, ready_tx.clone()) {
+                if let Err(error) = run_overlay(receiver, ready_tx.clone(), thread_pointer) {
                     let _ = ready_tx.send(Err(error));
                 }
             })
             .map_err(|error| format!("无法启动覆盖层线程：{error}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => Ok(Overlay { sender }),
+            Ok(Ok(())) => Ok(Overlay { sender, pointer }),
             Ok(Err(error)) => Err(error),
             Err(_) => Err("覆盖层启动超时".to_string()),
         }
@@ -106,11 +132,36 @@ impl Overlay {
     pub fn clear(&self) {
         let _ = self.sender.send(OverlayCommand::Clear);
     }
+
+    /// 开启/关闭覆盖层的鼠标输入区域（开启后可从 `wl_pointer` 拿到精确光标坐标）。
+    ///
+    /// 只改输入区域与光标采样标记，不动当前轨迹帧，因此临时让行点击时轨迹不会闪一下。
+    /// `wait = true` 时阻塞等待合成器处理完（`wl_display.sync`）再返回；返回是否等到确认。
+    pub fn set_input_tracking(&self, tracking: bool, wait: bool) -> bool {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reply = if wait { Some(tx) } else { None };
+        if self
+            .sender
+            .send(OverlayCommand::SetInputTracking { tracking, reply })
+            .is_err()
+        {
+            return false;
+        }
+        if !wait {
+            return true;
+        }
+        rx.recv_timeout(Duration::from_secs(1)).is_ok()
+    }
+
+    pub fn pointer_sample(&self) -> PointerSnapshot {
+        self.pointer.lock().map(|p| *p).unwrap_or_default()
+    }
 }
 
 fn run_overlay(
     receiver: calloop::channel::Channel<OverlayCommand>,
     ready: mpsc::SyncSender<Result<(), String>>,
+    shared_pointer: SharedPointer,
 ) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|error| format!("连接 Wayland 失败：{error}"))?;
     let (globals, mut event_queue) =
@@ -122,6 +173,7 @@ fn run_overlay(
     let layer_shell = LayerShell::bind(&globals, &qh)
         .map_err(|error| format!("当前合成器不支持 wlr-layer-shell：{error}"))?;
     let shm = Shm::bind(&globals, &qh).map_err(|error| format!("绑定 wl_shm 失败：{error}"))?;
+    let seat_state = SeatState::new(&globals, &qh);
 
     let mut event_loop: calloop::EventLoop<OverlayState> =
         calloop::EventLoop::try_new().map_err(|error| format!("创建事件循环失败：{error}"))?;
@@ -131,13 +183,20 @@ fn run_overlay(
     let mut state = OverlayState {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
+        seat_state,
         shm,
         theme: Theme::default(),
         compositor,
         layer_shell,
+        display: conn.display(),
+        conn: conn.clone(),
         qh: qh.clone(),
         surfaces: Vec::new(),
+        pointers: Vec::new(),
         frame: TrailFrame::default(),
+        tracking: false,
+        shared_pointer,
+        sync_waiters: VecDeque::new(),
         signal,
     };
 
@@ -215,17 +274,20 @@ fn run_overlay(
         .map_err(|error| format!("注册 Wayland 事件源失败：{error}"))?;
     handle
         .insert_source(receiver, |event, _metadata, data: &mut OverlayState| {
-            match event {
-                calloop::channel::Event::Msg(OverlayCommand::Show(frame)) => {
-                    data.frame = frame;
-                    data.redraw_all();
+                match event {
+                    calloop::channel::Event::Msg(OverlayCommand::Show(frame)) => {
+                        data.frame = frame;
+                        data.redraw_all();
+                    }
+                    calloop::channel::Event::Msg(OverlayCommand::Clear) => {
+                        data.frame = TrailFrame::default();
+                        data.redraw_all();
+                    }
+                    calloop::channel::Event::Msg(OverlayCommand::SetInputTracking { tracking, reply }) => {
+                        data.apply_input_tracking(tracking, reply);
+                    }
+                    calloop::channel::Event::Closed => data.signal.stop(),
                 }
-                calloop::channel::Event::Msg(OverlayCommand::Clear) => {
-                    data.frame = TrailFrame::default();
-                    data.redraw_all();
-                }
-                calloop::channel::Event::Closed => data.signal.stop(),
-            }
         })
         .map_err(|error| format!("注册覆盖层命令通道失败：{error}"))?;
 
@@ -265,17 +327,58 @@ struct OutputSurface {
 struct OverlayState {
     registry_state: RegistryState,
     output_state: OutputState,
+    seat_state: SeatState,
     shm: Shm,
     theme: Theme,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    conn: Connection,
+    display: wayland_client::protocol::wl_display::WlDisplay,
     qh: QueueHandle<OverlayState>,
     surfaces: Vec<OutputSurface>,
+    pointers: Vec<(wl_seat::WlSeat, wayland_client::protocol::wl_pointer::WlPointer)>,
     frame: TrailFrame,
+    tracking: bool,
+    shared_pointer: SharedPointer,
+    sync_waiters: VecDeque<mpsc::SyncSender<()>>,
     signal: calloop::LoopSignal,
 }
 
 impl OverlayState {
+    fn apply_input_tracking(&mut self, tracking: bool, reply: Option<mpsc::SyncSender<()>>) {
+        self.tracking = tracking;
+        if !tracking {
+            if let Ok(mut shared) = self.shared_pointer.lock() {
+                shared.inside = false;
+            }
+        }
+        self.redraw_all();
+        self.display.sync(&self.qh, ());
+        if let Some(reply) = reply {
+            self.sync_waiters.push_back(reply);
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn apply_input_region(&self, idx: usize) {
+        let Some(surface) = self.surfaces.get(idx) else {
+            return;
+        };
+        let region = self.compositor.wl_compositor().create_region(&self.qh, ());
+        if self.tracking {
+            region.add(0, 0, surface.width.max(1) as i32, surface.height.max(1) as i32);
+        }
+        surface.layer.wl_surface().set_input_region(Some(&region));
+        region.destroy();
+    }
+
+    fn clear_pointer_inside(&mut self) {
+        if let Ok(mut shared) = self.shared_pointer.lock() {
+            shared.inside = false;
+            shared.seq = shared.seq.wrapping_add(1);
+        }
+    }
+
     fn redraw_all(&mut self) {
         for idx in 0..self.surfaces.len() {
             self.surface_changed(idx);
@@ -298,6 +401,7 @@ impl OverlayState {
     }
 
     fn draw_surface(&mut self, idx: usize) {
+        self.apply_input_region(idx);
         let Some(surface) = self.surfaces.get_mut(idx) else {
             return;
         };
@@ -362,10 +466,6 @@ impl OverlayState {
             }
         }
 
-        // 每次提交都重申空输入区域，确保映射状态下依然完全穿透
-        let region = self.compositor.wl_compositor().create_region(&self.qh, ());
-        wl_surface.set_input_region(Some(&region));
-        region.destroy();
         // 每次 commit 重申 anchor 与 size：即使合成器重置内部状态也不会出现
         // "width 0 requested without setting left and right anchors"
         surface
@@ -647,15 +747,120 @@ impl ShmHandler for OverlayState {
     }
 }
 
+impl SeatHandler for OverlayState {
+    fn remove_seat(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+    ) {
+        self.pointers.retain(|(entry, _)| entry != &seat);
+    }
+
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && !self.pointers.iter().any(|(existing, _)| existing == &seat)
+        {
+            if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointers.push((seat, pointer));
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            self.pointers.retain(|(existing, _)| existing != &seat);
+        }
+    }
+}
+
+impl PointerHandler for OverlayState {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wayland_client::protocol::wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            let Some(entry) = self
+                .surfaces
+                .iter()
+                .find(|s| s.layer.wl_surface() == &event.surface)
+            else {
+                continue;
+            };
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    let (ox, oy) = self
+                        .output_state
+                        .info(&entry.output)
+                        .map(|info| info.location)
+                        .unwrap_or((0, 0));
+                    if let Ok(mut shared) = self.shared_pointer.lock() {
+                        shared.position = (
+                            event.position.0 + ox as f64,
+                            event.position.1 + oy as f64,
+                        );
+                        shared.inside = true;
+                        shared.seq = shared.seq.wrapping_add(1);
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.clear_pointer_inside();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, (), OverlayState> for OverlayState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            if let Some(sender) = state.sync_waiters.pop_front() {
+                let _ = sender.send(());
+            }
+        }
+    }
+}
+
 impl ProvidesRegistryState for OverlayState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_compositor!(OverlayState);
 delegate_output!(OverlayState);
+delegate_seat!(OverlayState);
+delegate_pointer!(OverlayState);
 delegate_shm!(OverlayState);
 delegate_layer!(OverlayState);
 delegate_registry!(OverlayState);

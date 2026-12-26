@@ -10,7 +10,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1"></a>
 </p>
 
-当前版本 **v0.2.0**。Windows（x64）后端提供完整设置界面与托盘；Linux 后端（`strokeflow-linux`）面向 Wayland + niri，提供命令行常驻服务与 layer-shell 轨迹覆盖层，使用同一套 TOML 配置。Windows 设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
+当前版本 **v0.2.0**。Windows（x64）后端提供完整设置界面与托盘；Linux 后端（`strokeflow-linux`）面向 Wayland + niri，提供单进程托盘常驻程序（暂停/重载/配置/开机自启/退出均在托盘菜单）与 layer-shell 轨迹覆盖层，使用同一套 TOML 配置。Windows 设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
 ## 功能概览
 
@@ -112,7 +112,7 @@ CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含�
 | --- | --- |
 | `gesture-core` | 手势、动作、配置的数据模型与识别逻辑，不依赖平台 |
 | `strokeflow-win` | Windows 后端：鼠标/键盘钩子、轨迹覆盖层、动作执行、托盘、提权与开机自启 |
-| `strokeflow-linux` | Linux（Wayland + niri）后端：evdev/uinput 抓取转发、layer-shell 覆盖层、`niri msg action` 动作执行 |
+| `strokeflow-linux` | Linux（Wayland + niri）后端：evdev/uinput 抓取转发、单进程 SNI 托盘、layer-shell 覆盖层与精确光标跟踪、`niri msg action` 动作执行 |
 | `strokeflow-settings-core` | 设置界面共用逻辑：读写配置、校验、录制会话、导入导出、权限查询 |
 | `strokeflow-settings-gpui` | GPUI 设置界面（当前发行版使用） |
 | `strokeflow-settings-iced` | 旧版 Iced 设置界面，仅留作开发对照，发行包不包含 |

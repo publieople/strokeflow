@@ -1,11 +1,12 @@
 [Unit]
-Description=strokeflow mouse gestures (niri/Wayland)
+Description=strokeflow mouse gestures (niri/Wayland, no tray)
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/strokeflow-linux run
+# 无托盘纯后台模式；默认托盘模式请用托盘菜单里的「开机自动启动」（XDG autostart），不要两者同时启用。
+ExecStart=/usr/local/bin/strokeflow-linux run --no-tray
 Restart=on-failure
 RestartSec=2
 

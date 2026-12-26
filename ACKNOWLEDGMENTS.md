@@ -26,6 +26,19 @@ strokeflow 以 Apache-2.0 发布（见 [LICENSE](LICENSE)）。
 | serde | 1.0.230 | MIT OR Apache-2.0 | 配置序列化 |
 | embed-resource | 3.0.12 | MIT | 构建期把图标嵌进 exe |
 
+Linux 后端（`strokeflow-linux`）直接依赖（版本取自 `Cargo.lock`）：
+
+| crate | 版本 | 许可证 | 用途 |
+| --- | --- | --- | --- |
+| `ksni` | 0.4.0 | Unlicense | StatusNotifierItem 系统托盘与菜单（D-Bus） |
+| `evdev` | 0.13.2 | Apache-2.0 OR MIT | 输入设备事件读取 |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | `EVIOCGRAB`、`uinput`、`poll` 等系统调用 |
+| `cairo-rs` | 0.22.11 | MIT | 轨迹覆盖层图形绘制 |
+| `pango` / `pangocairo` | 0.22.9 / 0.20.10 | MIT | 手势名称文本排版 |
+| `smithay-client-toolkit` | 0.19.2 | MIT | layer-shell、输出与座位指针封装 |
+| `wayland-client` / `wayland-protocols-wlr` | 0.31.15 / 0.3.12 | MIT | Wayland 客户端协议 |
+| `calloop` | 0.14.5 | MIT | 覆盖层线程事件循环与命令通道 |
+
 Tauri 运行时还用到 tao 0.38.0（Apache-2.0）与 wry 0.58.2（Apache-2.0 OR MIT）。完整依赖树见 `Cargo.lock`。
 
 ## 图标
