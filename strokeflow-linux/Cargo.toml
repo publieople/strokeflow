@@ -1,6 +1,6 @@
 [package]
 name = "strokeflow-linux"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "strokeflow Linux 后端：evdev/uinput 输入、Wayland layer-shell 覆盖层与 niri 集成"

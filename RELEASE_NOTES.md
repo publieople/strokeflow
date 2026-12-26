@@ -1,12 +1,21 @@
-# strokeflow v0.2.0 发布说明
+# strokeflow v0.2.1 发布说明
 
-strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包。
+strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包，并包含 Linux + niri 构建。
 
 ## 下载文件
 
-- `strokeflow-gpui-v0.2.0-x64.zip`：便携包，解压后含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE`。
-- `strokeflow-gpui-setup-v0.2.0-x64.exe`：Inno Setup 安装包，沿用旧版单 exe 安装包的 AppId，设计为可覆盖升级。
-- `SHA256SUMS`：两个产物的 SHA-256 校验和。
+- `strokeflow-gpui-v0.2.1-x64.zip`：Windows 便携包。
+- `strokeflow-gpui-setup-v0.2.1-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
+- `strokeflow-linux-v0.2.1-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
+- `SHA256SUMS`：CI 生成的 Windows 产物校验和。
+
+## 0.2.1 更新
+
+- 修复 Linux 录制启动时 capture 握手期间普通手势可能执行的问题；capture 状态切换会取消进行中的普通手势。
+- 为 Linux 黑名单场景增加窗口拾取，并将实际进程名回填到黑名单输入框。
+- 设置界面增加将随包 Skill 安装到用户通用目录的按钮，并补充 `npx skills add publieople/strokeflow --skill strokeflow` 安装方式。
+- 修复滚轮立即修饰键的方向限流：同方向事件继续去重，切换方向立即生效，支持连续“上 → 下 → 上”操作。
+- 继续保留现有 Skill 随 Linux 和 Windows 发行包打包，并完成 Linux 构建、测试和归档校验。
 
 ## 0.2.0 更新
 

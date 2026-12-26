@@ -6043,7 +6043,7 @@ dependencies = [
 
 [[package]]
 name = "strokeflow-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gesture-core",
  "schemars",
@@ -6055,7 +6055,7 @@ dependencies = [
 
 [[package]]
 name = "strokeflow-linux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cairo-rs",
  "calloop 0.13.0",
@@ -6091,7 +6091,7 @@ dependencies = [
 
 [[package]]
 name = "strokeflow-settings-gpui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "embed-resource",
  "gesture-core",
@@ -6105,7 +6105,7 @@ dependencies = [
 
 [[package]]
 name = "strokeflow-win"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "embed-resource",
  "gesture-core",

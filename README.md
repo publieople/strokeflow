@@ -10,7 +10,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1"></a>
 </p>
 
-当前版本 **v0.2.0**。Windows（x64）后端提供完整设置界面与托盘；Linux 后端（`strokeflow-linux`）面向 Wayland + niri，提供单进程托盘常驻程序（暂停/重载/配置/开机自启/退出均在托盘菜单）与 layer-shell 轨迹覆盖层，使用同一套 TOML 配置。Windows 设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
+当前版本 **v0.2.1**。Windows（x64）后端提供完整设置界面与托盘；Linux 后端（`strokeflow-linux`）面向 Wayland + niri，提供单进程托盘常驻程序（暂停/重载/配置/开机自启/退出均在托盘菜单）与 layer-shell 轨迹覆盖层，使用同一套 TOML 配置。Windows 设置界面是 Rust + GPUI 原生窗口，不依赖 WebView2 或浏览器运行时；配置为可读的 TOML 文件，保存后常驻进程热重载、立即生效。
 
 - **Windows x64** · [下载发行包](#下载) · [使用说明](USAGE.md) · [真人复测](docs/manual-checklist.md)
 - **Linux / niri** · [依赖、权限与运行](strokeflow-linux/README.md) · [含 GPUI 设置窗口的本地安装包](strokeflow-linux/README.md#本地安装包) · [真人验收](strokeflow-linux/README.md#真人验收清单)
@@ -40,13 +40,13 @@
 
 ### 下载
 
-正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.2.0 提供：
+正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.2.1 提供：
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 安装版 | [strokeflow-gpui-setup-v0.2.0-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.2.0/strokeflow-gpui-setup-v0.2.0-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
-| 便携版 | [strokeflow-gpui-v0.2.0-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.2.0/strokeflow-gpui-v0.2.0-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
-| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.2.0/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
+| 安装版 | [strokeflow-gpui-setup-v0.2.1-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.2.1/strokeflow-gpui-setup-v0.2.1-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
+| 便携版 | [strokeflow-gpui-v0.2.1-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.2.1/strokeflow-gpui-v0.2.1-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
+| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.2.1/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
 
 ### 运行
 
