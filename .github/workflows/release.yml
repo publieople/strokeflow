@@ -18,10 +18,10 @@ jobs:
       - name: 版本一致性检查（含标签）
         shell: pwsh
         run: ./scripts/check-versions.ps1 -Tag $env:GITHUB_REF_NAME
-      - name: cargo test（发布路径四个包）
+      - name: cargo test（发布路径五个包）
         env:
           STROKEFLOW_TEST_ISOLATED: '1'
-        run: cargo test --locked -p gesture-core -p strokeflow-win -p strokeflow-settings-core -p strokeflow-settings-gpui
+        run: cargo test --locked -p gesture-core -p strokeflow-win -p strokeflow-settings-core -p strokeflow-settings-gpui -p strokeflow-cli
 
   publish:
     name: 打包并发布
@@ -48,6 +48,8 @@ jobs:
           pwsh -NoProfile -File scripts/check-pe-imports.ps1 -Path target/release/strokeflow-gpui.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File scripts/check-pe-imports.ps1 -Path target/release/strokeflow-win.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/check-pe-imports.ps1 -Path target/release/strokeflow-cli.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 发布版加载冒烟
         shell: pwsh
@@ -94,8 +96,10 @@ jobs:
           $zipPath = Join-Path 'dist' $expected[0]
           $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath).Path)
           try {
-            $wanted = @('LICENSE', 'USAGE.md', 'strokeflow.exe', 'strokeflow-gpui.exe') | Sort-Object
-            $actual = @($zip.Entries | Where-Object { $_.Length -gt 0 } | ForEach-Object { ($_.FullName -split '/')[-1] } | Sort-Object)
+            $root = [IO.Path]::GetFileNameWithoutExtension($zipPath)
+            $files = @(& ./scripts/gpui-package-files.ps1)
+            $wanted = $files | ForEach-Object { "$root/$_".Replace('\', '/') } | Sort-Object
+            $actual = @($zip.Entries | Where-Object Name | ForEach-Object { $_.FullName.Replace('\', '/') } | Sort-Object)
             if (Compare-Object $wanted $actual) { throw "unexpected zip contents: $($actual -join ', ')" }
           } finally { $zip.Dispose() }
           $assets | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |

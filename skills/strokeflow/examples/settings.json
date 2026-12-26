@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "revision": "REPLACE_WITH_CURRENT_REVISION",
+  "operations": [
+    { "op": "update_recognizer", "patch": { "allow_diagonal": true } },
+    { "op": "update_display", "patch": { "show_gesture_name": true } }
+  ]
+}

@@ -5958,6 +5958,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "strokeflow-cli"
+version = "0.2.0"
+dependencies = [
+ "gesture-core",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "strokeflow-settings-core",
+]
+
+[[package]]
 name = "strokeflow-linux"
 version = "0.2.0"
 dependencies = [

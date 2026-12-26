@@ -80,6 +80,19 @@
 
 Linux 设置窗口复用上述 GPUI 页面树，提供 niri 原生热角、窗口拾取、全局手势录制与试画。在「关于」页可查看后台状态、暂停、恢复或重启服务。快捷键在设置窗口内录入，在线更新安装尚未实现。
 
+## 用 AI 管理配置
+
+发行包附带 `strokeflow-cli` 和官方 Skill（`skills/strokeflow`）。把 Skill 接入自己的 AI Agent 后，可以用自然语言查询、诊断和修改配置。
+
+```sh
+strokeflow-cli --json config validate      # 校验当前配置
+strokeflow-cli --json config conflicts     # 查看重复与并列的手势
+strokeflow-cli --json config preview FILE  # 预览结构化变更，不写盘
+strokeflow-cli --json history list         # 查看可恢复的版本
+```
+
+所有写入都要求先生成结构化变更并预览。写入命令只接受来自终端的人工确认：CLI 打印全部改动和风险，要求输入确认码，删除和可执行动作再逐项确认，没有终端输入时拒绝写入，也不提供跳过确认的开关。每次写入前自动备份并保留最近 30 个版本，可随时恢复。
+
 ## 构建与测试
 
 工具链固定在 `rust-toolchain.toml` 的 **Rust 1.100.1**（CI 使用同一版本）；PowerShell 脚本要求 PowerShell 7。
@@ -128,8 +141,10 @@ CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含�
 | `gesture-core` | 手势、动作、配置的数据模型与识别逻辑，不依赖平台 |
 | `strokeflow-win` | Windows 后端：鼠标/键盘钩子、轨迹覆盖层、动作执行、托盘、提权与开机自启 |
 | `strokeflow-linux` | Linux（Wayland + niri）后端：evdev/uinput 抓取转发、单进程 SNI 托盘、layer-shell 覆盖层与精确光标跟踪、`niri msg action` 动作执行 |
-| `strokeflow-settings-core` | 设置界面共用逻辑：读写配置、校验、录制会话、导入导出、权限查询 |
+| `strokeflow-settings-core` | 设置界面共用逻辑：读写配置、校验、录制会话、导入导出、权限查询；批量编辑与版本历史 |
 | `strokeflow-settings-gpui` | GPUI 设置界面（当前发行版使用） |
+| `strokeflow-cli` | 配置查询、校验、变更预览、终端确认写入与历史恢复 |
+| `skills/strokeflow` | 供用户自己的 AI Agent 使用的官方 Skill |
 | `installer` | Inno Setup 安装脚本 |
 | `scripts` | 打包、版本检查、PE 导入检查与安装器验证脚本 |
 | `icons` | 原创矢量图标与导出的 PNG/ICO |

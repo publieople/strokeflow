@@ -2,6 +2,8 @@
 //! 配置模型一律用 gesture-core 的，界面层不再另立一套。
 
 pub mod conflict;
+pub mod edit;
+pub mod history;
 #[cfg(windows)]
 pub mod dialogs;
 #[cfg(target_os = "linux")]

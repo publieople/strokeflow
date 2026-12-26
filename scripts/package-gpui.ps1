@@ -1,6 +1,6 @@
 #!/usr/bin/env pwsh
-# GPUI 便携包：常驻/托盘 strokeflow.exe + GPUI 设置 strokeflow-gpui.exe + USAGE/LICENSE。
-# 构建：cargo build --release -p strokeflow-win -p strokeflow-settings-gpui
+# GPUI 便携包：常驻/托盘 strokeflow.exe + GPUI 设置 strokeflow-gpui.exe + CLI + skills/strokeflow + USAGE/LICENSE。
+# 构建：cargo build --release -p strokeflow-win -p strokeflow-settings-gpui -p strokeflow-cli
 # 用法：pwsh -File scripts/package-gpui.ps1 [-Version 0.1.0] [-SkipBuild]
 
 param(
@@ -55,7 +55,7 @@ function Enable-ReleasePathRemap {
 
 if (-not $SkipBuild) {
     Enable-ReleasePathRemap
-    cargo build --release -p strokeflow-win -p strokeflow-settings-gpui
+    cargo build --release -p strokeflow-win -p strokeflow-settings-gpui -p strokeflow-cli
     if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
 }
 
@@ -78,7 +78,8 @@ function Assert-NoLocalPaths([string]$path) {
         }
     }
 }
-foreach ($exe in @($resident, $settings)) {
+$cli = 'target/release/strokeflow-cli.exe'
+foreach ($exe in @($resident, $settings, $cli)) {
     if (-not (Test-Path -LiteralPath $exe)) { throw "缺少 $exe；先跑 cargo build --release" }
     Assert-NoLocalPaths $exe
 }
@@ -108,16 +109,22 @@ function Assert-SafeTarget([string]$path) {
 $name = "strokeflow-gpui-v$Version-$arch"
 $dir = Assert-SafeTarget (Join-Path $distFull $name)
 $zip = Assert-SafeTarget (Join-Path $distFull "$name.zip")
-$expectedNames = @('strokeflow.exe', 'strokeflow-gpui.exe', 'USAGE.md', 'LICENSE')
+$expectedNames = @(& "$PSScriptRoot/gpui-package-files.ps1")
 if (Test-Path -LiteralPath $dir) {
-    foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
-        if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-            throw "打包目录里有目录或链接（$($item.Name)），请手动清理后再打包"
-        }
-        if ($item.Name -notin $expectedNames) {
-            throw "打包目录里有意外文件（$($item.Name)），请手动清理后再打包"
-        }
-        Remove-Item -LiteralPath $item.FullName -Force
+    # 先验证完整目录，再自底向上只移除已知项，不递归删除未知内容。
+    $items = @(Get-ChildItem -LiteralPath $dir -Force -Recurse)
+    foreach ($item in $items) {
+        $relative = [IO.Path]::GetRelativePath($dir, $item.FullName)
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "拒绝操作链接：$relative" }
+        if ($item.PSIsContainer) {
+            if ($relative -ne 'skills' -and $relative -ne 'skills\strokeflow' -and -not $relative.StartsWith('skills\strokeflow\')) {
+                throw "打包目录里有意外目录：$relative"
+            }
+        } elseif ($relative -notin $expectedNames) { throw "打包目录里有意外文件：$relative" }
+    }
+    foreach ($item in $items | Sort-Object FullName -Descending) {
+        if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName) }
+        else { Remove-Item -LiteralPath $item.FullName -Force }
     }
 } else {
     New-Item -ItemType Directory -Path $dir | Out-Null
@@ -126,12 +133,18 @@ if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 
 Copy-Item -LiteralPath $resident -Destination (Join-Path $dir 'strokeflow.exe')
 Copy-Item -LiteralPath $settings -Destination (Join-Path $dir 'strokeflow-gpui.exe')
+Copy-Item -LiteralPath $cli -Destination $dir
+New-Item -ItemType Directory -Path (Join-Path $dir 'skills') | Out-Null
+Copy-Item -LiteralPath 'skills/strokeflow' -Destination (Join-Path $dir 'skills') -Recurse -Force
 Copy-Item -LiteralPath 'USAGE.md' -Destination $dir
 Copy-Item -LiteralPath 'LICENSE' -Destination $dir
 
-$actual = (Get-ChildItem -LiteralPath $dir -Recurse -File | ForEach-Object Name | Sort-Object)
+$actual = (Get-ChildItem -LiteralPath $dir -Recurse -File -Force | ForEach-Object { [IO.Path]::GetRelativePath($dir, $_.FullName) } | Sort-Object)
 if (Compare-Object ($expectedNames | Sort-Object) $actual) { throw "unexpected package contents: $($actual -join ', ')" }
-Compress-Archive -Path $dir -DestinationPath $zip
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($dir, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 Write-Host "portable package: $zip"
 Write-Host "  常驻/托盘：strokeflow.exe"
 Write-Host "  GPUI 设置：strokeflow-gpui.exe"
+Write-Host "  CLI：strokeflow-cli.exe"
+Write-Host "  技能：skills/strokeflow"

@@ -1,5 +1,5 @@
 [workspace]
-members = ["gesture-core", "strokeflow-linux", "strokeflow-win", "strokeflow-settings-core", "strokeflow-settings-gpui"]
+members = ["strokeflow-cli", "gesture-core", "strokeflow-linux", "strokeflow-win", "strokeflow-settings-core", "strokeflow-settings-gpui"]
 resolver = "2"
 
 [patch.crates-io]

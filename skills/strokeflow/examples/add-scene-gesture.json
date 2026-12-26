@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "revision": "REPLACE_WITH_CURRENT_REVISION",
+  "operations": [
+    {
+      "op": "add_scene",
+      "scene": {
+        "id": "example-firefox",
+        "name": "Firefox",
+        "enabled": true,
+        "match": [
+          { "process": "firefox.exe" },
+          { "app_id": "org.mozilla.firefox" }
+        ]
+      }
+    },
+    {
+      "op": "add_gesture",
+      "rule": {
+        "name": "新建标签页",
+        "enabled": false,
+        "scene": "example-firefox",
+        "trigger": "right",
+        "stroke": ["E", "S"],
+        "modifiers": [],
+        "execute_on_modifier": false,
+        "action": { "type": "keys", "sequence": ["ctrl", "t"] }
+      }
+    }
+  ]
+}

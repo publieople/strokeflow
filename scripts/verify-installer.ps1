@@ -66,12 +66,21 @@ function Invoke-Process {
     $psi.FileName = $FilePath
     $psi.Arguments = ($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
     $psi.UseShellExecute = $false
+    if ($Arguments -contains '--json') {
+        # --json 时标准输出必须是纯 JSON，不能混入编码或提示语。
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+    }
     $psi.CreateNoWindow = $true
     $psi.WorkingDirectory = $workFull
     $process = [System.Diagnostics.Process]::Start($psi)
     if (-not $process.WaitForExit($TimeoutMs)) {
         try { $process.Kill($true) } catch {}
         throw "$Label 超时（${TimeoutMs} ms）"
+    }
+    if ($psi.RedirectStandardOutput) {
+        $script:LastProcessOutput = $process.StandardOutput.ReadToEnd()
+        $script:LastProcessError = $process.StandardError.ReadToEnd()
     }
     return $process.ExitCode
 }
@@ -82,7 +91,7 @@ function Install-Strokeflow([string]$label) {
 }
 
 function Assert-InstalledFiles {
-    foreach ($name in @('strokeflow.exe', 'strokeflow-gpui.exe', 'USAGE.md', 'LICENSE', 'unins000.exe')) {
+    foreach ($name in ($packageFiles + 'unins000.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $installDir $name))) { throw "安装目录缺少 $name" }
     }
     foreach ($old in @('strokeflow-win.exe', 'strokeflow-settings.exe')) {
@@ -107,6 +116,7 @@ function Assert-UninstallEntry {
     }
 }
 
+$packageFiles = @(& "$PSScriptRoot/gpui-package-files.ps1")
 try {
     Install-Strokeflow '首次安装'
     Assert-InstalledFiles
@@ -115,8 +125,28 @@ try {
     $helpCode = Invoke-Process -FilePath (Join-Path $installDir 'strokeflow-gpui.exe') -Arguments @('--help') -TimeoutMs 15000 -Label 'strokeflow-gpui --help'
     if ($helpCode -ne 0) { throw "strokeflow-gpui --help 退出码 $helpCode" }
 
+    $cli = Join-Path $installDir 'strokeflow-cli.exe'
+    $helpCode = Invoke-Process -FilePath $cli -Arguments @('--help') -TimeoutMs 15000 -Label 'strokeflow-cli --help'
+    if ($helpCode -ne 0) { throw "strokeflow-cli --help 退出码 $helpCode" }
+
+    # 隔离验证只用临时目录里的配置，不碰 %APPDATA%\strokeflow。
+    $cliConfig = Join-Path $workFull 'cli-config.toml'
+    # 不带 BOM 的 UTF-8，CLI 按字节读入后交给 TOML 解析。
+    [IO.File]::WriteAllText($cliConfig, @(
+        '# 隔离验证用最小配置，只用来确认 CLI 的 JSON 契约'
+        '[recognizer]'
+        'min_segment_px = 24.0'
+        'initial_move_px = 4.0'
+    ) -join "`n`n" + "`n", [Text.UTF8Encoding]::new($false))
+    $validateCode = Invoke-Process -FilePath $cli -Arguments @('--config', $cliConfig, '--json', 'config', 'validate') -TimeoutMs 15000 -Label 'strokeflow-cli config validate'
+    # 标准输出必须是纯 JSON；这份最小配置一定能通过校验，所以退出码必须是 0 且 valid 为真。
+    try { $report = $LastProcessOutput | ConvertFrom-Json } catch { throw "strokeflow-cli --json 输出不是 JSON：$LastProcessOutput" }
+    if ($report.PSObject.Properties.Name -notcontains 'revision') { throw "config validate 输出缺少 revision：$LastProcessOutput" }
+    if ($validateCode -ne 0) { throw "strokeflow-cli config validate 退出码 $validateCode：$LastProcessOutput" }
+    if (-not $report.valid) { throw "最小配置应通过校验：$LastProcessOutput" }
+
     $baseline = @{}
-    foreach ($name in @('strokeflow.exe', 'strokeflow-gpui.exe', 'USAGE.md', 'LICENSE')) {
+    foreach ($name in $packageFiles) {
         $baseline[$name] = (Get-FileHash -LiteralPath (Join-Path $installDir $name) -Algorithm SHA256).Hash
     }
 
@@ -128,7 +158,7 @@ try {
     Install-Strokeflow '覆盖安装'
     Assert-InstalledFiles
     Assert-UninstallEntry
-    foreach ($name in @('strokeflow.exe', 'strokeflow-gpui.exe', 'USAGE.md', 'LICENSE')) {
+    foreach ($name in $packageFiles) {
         $hash = (Get-FileHash -LiteralPath (Join-Path $installDir $name) -Algorithm SHA256).Hash
         if ($hash -ne $baseline[$name]) { throw "覆盖安装后 $name 未被替换" }
     }
@@ -150,7 +180,7 @@ try {
         Start-Sleep -Milliseconds 500
     }
 
-    foreach ($name in @('strokeflow.exe', 'strokeflow-gpui.exe', 'strokeflow-win.exe', 'strokeflow-settings.exe', 'unins000.exe')) {
+    foreach ($name in ($packageFiles + @('strokeflow-win.exe', 'strokeflow-settings.exe', 'unins000.exe'))) {
         if (Test-Path -LiteralPath (Join-Path $installDir $name)) { throw "卸载后仍残留 $name" }
     }
     if (Get-UninstallEntry) { throw '卸载后仍未清理卸载注册项' }
