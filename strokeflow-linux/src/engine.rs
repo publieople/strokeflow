@@ -250,7 +250,7 @@ pub struct Engine {
     native_drag: NativeDrag,
     pointer: Point,
     outputs: Vec<OutputGeometry>,
-    last_wheel_modifier: Option<Instant>,
+    last_wheel_modifier: Option<(Modifier, Instant)>,
     paused: bool,
     pause_combo_latched: bool,
     control: EngineControl,
@@ -654,12 +654,9 @@ impl Engine {
                             continue;
                         }
                         let now = Instant::now();
-                        let allowed = self.last_wheel_modifier.is_none_or(|last| {
-                            now.duration_since(last)
-                                >= Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS)
-                        });
+                        let allowed = wheel_modifier_allowed(self.last_wheel_modifier, modifier, now);
                         if allowed {
-                            self.last_wheel_modifier = Some(now);
+                            self.last_wheel_modifier = Some((modifier, now));
                             self.handle_modifier(modifier);
                         }
                         continue;
@@ -1122,6 +1119,21 @@ fn wheel_modifier(code: u16, value: i32) -> Modifier {
     }
 }
 
+/// 同方向滚轮事件去重，换方向时立即放行。
+///
+/// 一个滚轮刻度通常会同时产生低分辨率和高分辨率事件；同方向需要短暂限流，
+/// 但不同方向代表了新的立即触发手势，不能因为上一方向的限流窗口而被吞掉。
+fn wheel_modifier_allowed(
+    last: Option<(Modifier, Instant)>,
+    modifier: Modifier,
+    now: Instant,
+) -> bool {
+    last.is_none_or(|(previous, at)| {
+        previous != modifier
+            || now.duration_since(at) >= Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS)
+    })
+}
+
 /// 把 `pause_resume_hotkey` 里的按键名映射成 evdev 键码候选组（左右修饰键互为等价候选）。
 /// 无法识别的按键名返回 None（该热键不生效，宁可不匹配也不误判）。
 fn hotkey_evdev_groups(hotkey: &[String]) -> Option<Vec<Vec<u16>>> {
@@ -1356,6 +1368,33 @@ mod tests {
         assert_eq!(wheel_modifier(REL_WHEEL, 1), Modifier::WheelBackward);
         assert_eq!(wheel_modifier(REL_HWHEEL, 1), Modifier::WheelForward);
         assert_eq!(wheel_modifier(REL_HWHEEL_HI_RES, -120), Modifier::WheelBackward);
+    }
+
+    #[test]
+    fn alternating_wheel_modifiers_are_not_rate_limited() {
+        let start = Instant::now();
+        let first = Some((Modifier::WheelForward, start));
+        assert!(!wheel_modifier_allowed(
+            first,
+            Modifier::WheelForward,
+            start + Duration::from_millis(1),
+        ));
+        assert!(wheel_modifier_allowed(
+            first,
+            Modifier::WheelBackward,
+            start + Duration::from_millis(1),
+        ));
+        let second = Some((Modifier::WheelBackward, start + Duration::from_millis(1)));
+        assert!(wheel_modifier_allowed(
+            second,
+            Modifier::WheelForward,
+            start + Duration::from_millis(2),
+        ));
+        assert!(wheel_modifier_allowed(
+            second,
+            Modifier::WheelBackward,
+            start + Duration::from_millis(WHEEL_MODIFIER_INTERVAL_MS + 1),
+        ));
     }
 
     #[test]
