@@ -1,5 +1,7 @@
 use crate::{app, model};
-use gpui::{px, size, App, Bounds, QuitMode, Window};
+use gpui::{px, size, App, Bounds, QuitMode};
+#[path = "linux_instance.rs"]
+mod linux_instance;
 use gpui_platform::application;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -61,17 +63,6 @@ fn usage() -> &'static str {
     "strokeflow-gpui [--settings] [--config 路径] [--page gestures|scenes|screen-edges|options|test|transfer|about|quickstart] [--quick-start] [--no-focus] [--hold-ms N]"
 }
 
-fn schedule_hold_deadline(window: &mut Window, deadline: Instant) {
-    window.on_next_frame(move |window, cx| {
-        if Instant::now() >= deadline {
-            cx.quit();
-        } else {
-            window.refresh();
-            schedule_hold_deadline(window, deadline);
-        }
-    });
-}
-
 pub fn run() -> Result<(), String> {
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
@@ -80,6 +71,18 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         Err(message) => return Err(format!("{message}\n{}", usage())),
+    };
+    let path = model::config_path(options.config.as_deref())?;
+    // 限时截图进程既不接收也不发送唤醒，避免干扰同一配置的交互窗口。
+    let instance = if options.hold_ms.is_some() {
+        None
+    } else {
+        match linux_instance::start(&path, options.page, options.no_focus)
+            .map_err(|e| format!("设置窗口通信失败：{e}"))?
+        {
+            Some(instance) => Some(instance),
+            None => return Ok(()),
+        }
     };
     let started = Instant::now();
     let loaded = model::load_with_baseline(options.config.as_deref());
@@ -91,7 +94,6 @@ pub fn run() -> Result<(), String> {
             Some(error),
         ),
     };
-    let path = model::config_path(options.config.as_deref()).map_err(|e| e.to_string())?;
     let path_text = path.display().to_string();
     let status = if let Some(error) = &load_error {
         format!("配置读取失败：{error}（当前使用安全空配置）")
@@ -103,36 +105,77 @@ pub fn run() -> Result<(), String> {
     let page = options.page;
     let no_focus = options.no_focus;
     let hold_ms = options.hold_ms;
-    let application = application().with_quit_mode(QuitMode::Explicit);
+    let application = application().with_quit_mode(QuitMode::LastWindowClosed);
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
-        let opened = cx.open_window(
-            app::settings_window_options(bounds, size(px(840.), px(600.)), !no_focus, true),
-            move |window, cx| {
-                let mounted = app::mount(
-                    config,
-                    baseline,
-                    options.config,
-                    path_text,
-                    page,
-                    status,
-                    false,
-                    started,
-                    None,
-                    false,
-                    false,
-                    false,
-                    load_error,
-                    window,
-                    cx,
-                );
-                if let Some(ms) = hold_ms {
-                    schedule_hold_deadline(window, Instant::now() + Duration::from_millis(ms));
-                }
-                mounted.root
-            },
-        );
+        let mut window_options =
+            app::settings_window_options(bounds, size(px(840.), px(600.)), !no_focus, true);
+        window_options.app_id = Some("strokeflow-gpui".into());
+        let opened = cx.open_window(window_options, move |window, cx| {
+            let mounted = app::mount(
+                config,
+                baseline,
+                options.config,
+                path_text,
+                page,
+                status,
+                false,
+                started,
+                None,
+                false,
+                false,
+                false,
+                load_error,
+                window,
+                cx,
+            );
+            if let Some(ms) = hold_ms {
+                // 被遮挡的 Wayland 窗口可能长时间收不到下一帧。
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+            if let Some(instance) = instance {
+                let shell = mounted.shell;
+                window
+                    .spawn(cx, async move |cx| loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        let (page, focus) = match instance.receive() {
+                            Ok(Some(request)) => request,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                eprintln!("设置窗口接收唤醒失败：{error}");
+                                break;
+                            }
+                        };
+                        if cx
+                            .update(|window, cx| {
+                                shell.update(cx, |shell, cx| {
+                                    shell.select_page(page, cx);
+                                    shell.refresh_disk_state(window, cx);
+                                });
+                                if focus {
+                                    window.activate_window();
+                                    linux_instance::focus_niri();
+                                }
+                                window.refresh();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    })
+                    .detach();
+            }
+            mounted.root
+        });
         cx.spawn(async move |cx| {
             if let Err(error) = opened.await {
                 eprintln!("打开设置窗口失败：{error}");

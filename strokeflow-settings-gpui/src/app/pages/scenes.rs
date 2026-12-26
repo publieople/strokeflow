@@ -1,5 +1,21 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod niri;
+
+fn match_summary(app: &AppRule) -> String {
+    let parts = [
+        ("应用 ID", &app.app_id),
+        ("进程", &app.process),
+        ("路径", &app.path),
+        ("标题", &app.title),
+    ]
+    .into_iter()
+    .filter_map(|(label, field)| field.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("{label}：{s}")))
+    .collect::<Vec<_>>();
+    if parts.is_empty() { "未填写".into() } else { parts.join(" · ") }
+}
+
 impl AppShell {
     fn blacklist_scene_row(&self, view: &Entity<Self>, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme();
@@ -451,13 +467,7 @@ impl AppShell {
             let mut matches = div().flex().flex_col().gap_1();
             for (index, app) in scene.matches.iter().enumerate() {
                 let view_select = view.clone();
-                let summary = app
-                    .process
-                    .clone()
-                    .or_else(|| app.path.clone())
-                    .or_else(|| app.title.clone())
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| "未填写".to_string());
+                let summary = match_summary(app);
                 let is_selected = index == self.scene_match_selected.min(scene.matches.len().saturating_sub(1));
                 let match_id = format!("scene-match-{index}");
                 let match_el = div()
@@ -535,17 +545,28 @@ impl AppShell {
                             .custom(soft_variant(pick_active, cx))
                             .w(px(30.))
                             .h(px(28.))
-                            .tooltip(SCENE_PICK_TOOLTIP)
+                            .tooltip(if cfg!(target_os = "linux") { "点击后在 niri 中选择窗口，优先填入应用 ID" } else { SCENE_PICK_TOOLTIP })
                             .tooltip_show_delay(Duration::from_millis(120))
                             .child(icon(ICON_CROSSHAIR, 15., pick_icon_ink))
-                            .on_click(move |_, _, _| {})
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                view_pick.update(cx, |this, cx| this.start_scene_match_pick(window, cx));
+                            .map(|button| {
+                                #[cfg(target_os = "linux")]
+                                let button = button.on_click(move |_, window, cx| {
+                                    view_pick.update(cx, |this, cx| this.start_scene_match_pick(window, cx));
+                                });
+                                #[cfg(not(target_os = "linux"))]
+                                let button = button.on_click(move |_, _, _| {}).on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    view_pick.update(cx, |this, cx| this.start_scene_match_pick(window, cx));
+                                });
+                                button
                             }),
                     )),
             );
             if !scene.matches.is_empty() {
+                #[cfg(target_os = "linux")]
+                { detail = detail.child(self.scene_window_list(view, cx)); }
                 for (field, label, key) in [
+                    #[cfg(target_os = "linux")]
+                    (ScopeField::AppId, "应用 ID（app_id）", "app-id"),
                     (ScopeField::Process, "进程名", "process"),
                     (ScopeField::Path, "完整路径", "path"),
                     (ScopeField::Title, "窗口标题", "title"),

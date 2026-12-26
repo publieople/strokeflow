@@ -47,6 +47,8 @@ use crate::transfer::{self, Gate, TransferState};
 
 mod chrome;
 mod pages;
+#[cfg(target_os = "linux")]
+mod linux_service;
 mod motion;
 use motion::{MotionSurface, anim_fast, anim_normal};
 #[cfg(test)]
@@ -1561,6 +1563,8 @@ pub struct AppShell {
     scene_pick_active: bool,
     scene_pick_target: Option<ScenePickTarget>,
     scene_pick_seq: u64,
+    #[cfg(target_os = "linux")]
+    scene_windows: Vec<settings::SceneWindow>,
     scene_name_input: Entity<InputState>,
     scene_inputs: Vec<(ScopeField, Entity<InputState>)>,
     blacklist_input: Entity<InputState>,
@@ -1568,6 +1572,8 @@ pub struct AppShell {
     screen_workdir_input: Entity<InputState>,
     popover_anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     test: TestPanel,
+    #[cfg(target_os = "linux")]
+    test_app_id: Entity<InputState>,
     test_process: Entity<InputState>,
     test_path: Entity<InputState>,
     test_title: Entity<InputState>,
@@ -1614,6 +1620,8 @@ pub struct AppShell {
     row_flash_seq: u64,
     scene_flash: Option<(usize, u64)>,
     scene_flash_seq: u64,
+    #[cfg(target_os = "linux")]
+    service: linux_service::Service,
     reload_error: Option<String>,
     resident: bool,
     window_width: f32,
@@ -2987,7 +2995,7 @@ impl AppShell {
         self.confirm_overwrite_external = false;
         self.overwrite_disk_state = None;
         let followup = self.overwrite_followup.take();
-        let saved = self.save_now(window, cx);
+        let saved = self.save_now(Some(current), window, cx);
         if saved && !self.is_dirty() {
             if let Some(followup) = followup {
                 self.finish_close_followup(followup, window, cx);
@@ -3018,11 +3026,11 @@ impl AppShell {
         &mut self,
         config: Config,
         note: Option<String>,
+        saved_bytes: Vec<u8>,
         path: Option<&Path>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let saved_bytes = config.to_toml().into_bytes();
         self.draft.mark_saved(config);
         self.reapply_theme(Some(window), cx);
         self.dirty_rules.clear();
@@ -3047,6 +3055,10 @@ impl AppShell {
         }
         self.note_draft_changed();
         self.sync_inputs(window, cx);
+        #[cfg(target_os = "linux")]
+        if path.is_none() || path == self.disk_config_path().as_deref() {
+            self.notify_saved(note.clone(), cx);
+        }
         match note {
             Some(note) => self.set_status(note, StatusKind::Warn),
             None => match path {
@@ -3072,11 +3084,41 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 指定路径的普通保存：校验、备份、原子写盘；自测里也用它验证备份与写盘仍有效。
-    fn save_to_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        match settings::save_to(path, &self.draft.config) {
-            Ok(()) => {
-                self.apply_saved(self.draft.config.clone(), None, Some(path), window, cx);
+    fn save_at(
+        &mut self,
+        path: Option<&Path>,
+        expected: Option<&model::DiskFileState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        let result = {
+            let expected = match expected.unwrap_or(&self.disk_baseline) {
+                model::DiskFileState::Present(bytes) => Some(bytes.as_slice()),
+                model::DiskFileState::Missing => None,
+            };
+            match path {
+                Some(path) => settings::save_if_unchanged(path, expected, &self.draft.config)
+                    .map(|bytes| (self.draft.config.clone(), None, bytes)),
+                None => settings::save_default_if_unchanged(expected, self.draft.config.clone()),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = {
+            let _ = expected;
+            match path {
+                Some(path) => settings::save_to(path, &self.draft.config)
+                    .map(|()| (self.draft.config.clone(), None)),
+                None => settings::save(self.draft.config.clone()),
+            }
+            .map(|(config, note)| {
+                let bytes = config.to_toml().into_bytes();
+                (config, note, bytes)
+            })
+        };
+        match result {
+            Ok((config, note, bytes)) => {
+                self.apply_saved(config, note, bytes, path, window, cx);
                 true
             }
             Err(issue) => {
@@ -3121,11 +3163,16 @@ impl AppShell {
                 return;
             }
         }
-        self.save_now(window, cx);
+        self.save_now(None, window, cx);
     }
 
-    /// 真正写盘的路径；调用方已检查过录制/阻塞/外部冲突或已获得显式覆盖确认。
-    fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 确认覆盖只授权替换用户核对过的版本；普通保存仍以加载时的字节为准。
+    fn save_now(
+        &mut self,
+        confirmed: Option<model::DiskFileState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let destination = match resolve_save_path(
             self.config_override.as_deref(),
             self.self_test,
@@ -3138,19 +3185,13 @@ impl AppShell {
                 return false;
             }
         };
-        match destination {
-            Some(path) => self.save_to_file(&path, window, cx),
-            None => match settings::save(self.draft.config.clone()) {
-                Ok((config, note)) => {
-                    self.apply_saved(config, note, None, window, cx);
-                    true
-                }
-                Err(issue) => {
-                    self.on_save_error(issue, window, cx);
-                    false
-                }
-            },
-        }
+        // 自测另写隔离文件，输入文件的基线不适用于该目标。
+        let expected = if self.self_test {
+            destination.as_deref().map(|path| model::disk_state(Some(path)))
+        } else {
+            confirmed
+        };
+        self.save_at(destination.as_deref(), expected.as_ref(), window, cx)
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3201,25 +3242,21 @@ impl AppShell {
         self.scene_inputs.iter().find(|(candidate, _)| *candidate == field).map(|(_, input)| input)
     }
 
-    fn sync_scene_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let (path, process, title) = match self
-            .draft
-            .config
-            .scenes
-            .get(self.scene_selected)
-            .and_then(|scene| scene.matches.get(self.scene_match_selected))
-        {
-            Some(app) => (
-                app.path.clone().unwrap_or_default(),
-                app.process.clone().unwrap_or_default(),
-                app.title.clone().unwrap_or_default(),
-            ),
-            None => (String::new(), String::new(), String::new()),
-        };
-        for (field, value) in [(ScopeField::Path, path), (ScopeField::Process, process), (ScopeField::Title, title)] {
-            if let Some(input) = self.scene_input(field) {
-                input.update(cx, |state, cx| state.set_value(value, window, cx));
-            }
+    fn sync_scene_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.scene_pick_active {
+            self.cancel_scene_pick();
+        }
+        let app = self.draft.config.scenes.get(self.scene_selected)
+            .and_then(|scene| scene.matches.get(self.scene_match_selected));
+        for (field, input) in &self.scene_inputs {
+            let value = app.and_then(|app| match field {
+                ScopeField::AppId => app.app_id.clone(),
+                ScopeField::Path => app.path.clone(),
+                ScopeField::Process => app.process.clone(),
+                ScopeField::Title => app.title.clone(),
+            }).unwrap_or_default();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
         let name = self
             .draft
@@ -3585,8 +3622,11 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 按住场景准星：从这次按下开始轮询左键，跨出设置窗口后松开读取目标窗口进程。
     fn start_scene_match_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_scene_window(false, window, cx);
+    }
+
+    fn request_scene_window(&mut self, list: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.scene_pick_active {
             return;
         }
@@ -3608,7 +3648,14 @@ impl AppShell {
         let token = self.scene_pick_seq;
         self.scene_pick_target = Some(ScenePickTarget { token, scene_id, match_index, match_before });
         self.scene_pick_active = true;
-        self.set_status("按住准星拖到目标窗口后松开；Esc 或右键取消", StatusKind::Info);
+        let hint = if list {
+            "正在读取 niri 窗口列表…"
+        } else if cfg!(target_os = "linux") {
+            "请在 niri 中点击目标窗口，Esc 取消"
+        } else {
+            "按住准星拖到目标窗口后松开；Esc 或右键取消"
+        };
+        self.set_status(hint, StatusKind::Info);
         cx.notify();
         if take_scene_pick_test_hold() {
             return;
@@ -3617,6 +3664,9 @@ impl AppShell {
             self.finish_scene_match_pick(token, result, window, cx);
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.request_niri_windows(token, list, window, cx);
+        #[cfg(not(target_os = "linux"))]
         self.run_async(window, cx, settings::pick_window_drag, move |this, result, window, cx| {
             this.finish_scene_match_pick(token, result, window, cx);
         });
@@ -3628,6 +3678,8 @@ impl AppShell {
         self.scene_pick_seq = self.scene_pick_seq.wrapping_add(1);
         self.scene_pick_active = false;
         self.scene_pick_target = None;
+        #[cfg(target_os = "linux")]
+        self.scene_windows.clear();
     }
 
     fn finish_scene_match_pick(
@@ -4304,7 +4356,7 @@ impl AppShell {
 
     /// 无窗口测试 / 自检环境下不安装系统级键盘钩子：测试用进程内按键事件走原路径，避免碰真实键盘。
     fn global_key_hook_disabled(&self) -> bool {
-        self.self_test
+        cfg!(target_os = "linux") || self.self_test
             || std::env::var_os("STROKEFLOW_UI_TEST").is_some()
             || std::env::var_os("STROKEFLOW_TEST_ISOLATED").is_some()
     }
@@ -4771,8 +4823,17 @@ impl AppShell {
         let _ = session.token;
         let mut messages = Vec::new();
         if let Ok(receiver) = session.receiver.lock() {
-            while let Ok(message) = receiver.try_recv() {
-                messages.push(message);
+            loop {
+                match receiver.try_recv() {
+                    Ok(message) => messages.push(message),
+                    #[cfg(target_os = "linux")]
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // 后台退出或空闲超时后普通手势已恢复，不能让界面继续显示录制中。
+                        messages.push(RecordMessage::Started(Err("录制连接已关闭，请重新录制".into())));
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
         }
         for message in messages {
@@ -5158,7 +5219,7 @@ impl AppShell {
             }
         }
         self.pending_close = false;
-        let saved = self.save_now(window, cx);
+        let saved = self.save_now(None, window, cx);
         if saved && !self.is_dirty() {
             self.finish_close_followup(followup, window, cx);
         } else {
@@ -6093,6 +6154,34 @@ impl AppShell {
         cx.notify();
     }
 
+    #[cfg(target_os = "linux")]
+    fn pick_test_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_status("请选择目标窗口，Esc 取消", StatusKind::Info);
+        cx.notify();
+        self.run_async(window, cx, settings::pick_scene_window, |this, result, window, cx| {
+            match result {
+                Ok(Some(picked)) => {
+                    let info = picked.info;
+                    this.test.app_id = info.app_id.unwrap_or_default();
+                    this.test.process = info.process.unwrap_or_default();
+                    this.test.path = info.path.unwrap_or_default();
+                    this.test.title = info.title.unwrap_or_default();
+                    for (input, value) in [
+                        (&this.test_app_id, &this.test.app_id), (&this.test_process, &this.test.process),
+                        (&this.test_path, &this.test.path), (&this.test_title, &this.test.title),
+                    ] {
+                        input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                    }
+                    this.set_status("已载入所选窗口的匹配信息", StatusKind::Info);
+                }
+                Ok(None) => this.set_status("已取消拾取", StatusKind::Info),
+                Err(error) => this.set_status(format!("拾取失败：{error}"), StatusKind::Error),
+            }
+            cx.notify();
+        });
+    }
+
+    #[cfg(windows)]
     fn pick_test_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_status("请在目标窗口上按住左键拖动再松开（不是点按钮的这一下）…", StatusKind::Info);
         cx.notify();
@@ -6785,7 +6874,8 @@ impl AppShell {
         if let Err(error) = std::fs::write(&normal_path, &baseline) {
             failures.push(format!("准备普通保存基线失败：{error}"));
         } else {
-            self.save_to_file(&normal_path, window, cx);
+            let expected = model::DiskFileState::Present(baseline.as_bytes().to_vec());
+            self.save_at(Some(&normal_path), Some(&expected), window, cx);
             if self.status_kind == StatusKind::Error || self.is_dirty() {
                 failures.push(format!("普通保存失败：{}", self.status));
             } else {
@@ -10245,6 +10335,8 @@ pub fn mount(
     let screen_workdir_input = make_input(window, cx, "可选；留空使用当前目录", String::new());
     let mut scene_inputs = Vec::new();
     for (field, placeholder) in [
+        #[cfg(target_os = "linux")]
+        (ScopeField::AppId, "Wayland 应用 ID（可选）"),
         (ScopeField::Path, "完整路径（可选）"),
         (ScopeField::Process, "进程名（可选）"),
         (ScopeField::Title, "窗口标题（可选）"),
@@ -10315,6 +10407,8 @@ pub fn mount(
         scene_pick_active: false,
         scene_pick_target: None,
         scene_pick_seq: 0,
+        #[cfg(target_os = "linux")]
+        scene_windows: Vec::new(),
         scene_name_input: scene_name_input.clone(),
         scene_inputs: scene_inputs.clone(),
         blacklist_input: blacklist_input.clone(),
@@ -10322,6 +10416,8 @@ pub fn mount(
         screen_workdir_input: screen_workdir_input.clone(),
         popover_anchors: Rc::new(RefCell::new(HashMap::new())),
         test: TestPanel::default(),
+        #[cfg(target_os = "linux")]
+        test_app_id: make_input(window, cx, "niri app_id", String::new()),
         test_process: test_process.clone(),
         test_path: test_path.clone(),
         test_title: test_title.clone(),
@@ -10368,6 +10464,8 @@ pub fn mount(
         row_flash_seq: 0,
         scene_flash: None,
         scene_flash_seq: 0,
+        #[cfg(target_os = "linux")]
+        service: linux_service::Service::default(),
         reload_error: initial_reload_error,
         resident,
         window_width: 1200.0,
@@ -10429,6 +10527,13 @@ pub fn mount(
         subscriptions.push(cx.subscribe_in(&opacity_input, window, |this, _entity, event, _window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_opacity_change(cx);
+            }
+        }));
+        #[cfg(target_os = "linux")]
+        subscriptions.push(cx.subscribe_in(&this.test_app_id, window, |this, input, event, _window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.test.app_id = input.read(cx).value().to_string();
+                cx.notify();
             }
         }));
         subscriptions.push(cx.subscribe_in(&test_process, window, |this, _entity, event, _window, cx| {
@@ -10518,6 +10623,8 @@ pub fn mount(
             cx.notify();
         }));
         this._subscriptions = subscriptions;
+        #[cfg(target_os = "linux")]
+        this.monitor_service(cx);
         if std::env::var_os("STROKEFLOW_TEST_DIRTY_DRAFT").is_some() {
             this.draft.set_screen_action(
                 ScreenSlot::Corner(ScreenCorner::LeftTop),

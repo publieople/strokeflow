@@ -5983,6 +5983,7 @@ version = "0.1.0"
 dependencies = [
  "gesture-core",
  "serde",
+ "serde_json",
  "sha2",
  "strokeflow-linux",
  "strokeflow-win",

@@ -15,9 +15,28 @@ struct ControlInner {
     reload: AtomicBool,
     reload_failed: AtomicBool,
     quit: AtomicBool,
+    restart: AtomicBool,
+    command: std::sync::Mutex<Option<crate::ipc::Request>>,
 }
 
 impl EngineControl {
+    pub(crate) fn enqueue(&self, request: crate::ipc::Request) {
+        *self.inner.command.lock().unwrap() = Some(request);
+    }
+
+    pub(crate) fn take_command(&self) -> Option<crate::ipc::Request> {
+        self.inner.command.lock().unwrap().take().filter(|req| req.deadline > std::time::Instant::now())
+    }
+
+    pub(crate) fn request_restart(&self) {
+        self.inner.restart.store(true, Ordering::Release);
+        self.request_quit();
+    }
+
+    pub fn restarting(&self) -> bool {
+        self.inner.restart.load(Ordering::Acquire)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.inner.paused.load(Ordering::Relaxed)
     }

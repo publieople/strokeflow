@@ -273,6 +273,8 @@ fn run_inner(with_tray: bool) -> i32 {
     };
 
     let control = control::EngineControl::default();
+    control.set_reload_failed(load.state == ConfigLoadState::Fallback);
+    control.set_paused(std::env::var_os("STROKEFLOW_RESTART_PAUSED").is_some());
     let tray_handle = if with_tray {
         match tray::spawn_tray(control.clone()) {
             Ok(handle) => {
@@ -298,7 +300,10 @@ fn run_inner(with_tray: bool) -> i32 {
     }
 
     let mut engine = Engine::new(load.config, discovered, vm, overlay);
-    engine.set_control(control);
+    engine.set_control(control.clone());
+    if let Err(error) = strokeflow_linux::ipc::start(control.clone()) {
+        eprintln!("strokeflow: 设置窗口通信不可用（{error}）");
+    }
     if let Some(handle) = &tray_handle {
         engine.set_tray_handle(handle.clone());
     }
@@ -312,6 +317,15 @@ fn run_inner(with_tray: bool) -> i32 {
     drop(engine);
     if let Some(handle) = tray_handle {
         handle.shutdown();
+    }
+    if control.restarting() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("/proc/self/exe");
+        cmd.arg0(std::env::args_os().next().unwrap_or_default())
+            .args(std::env::args_os().skip(1)).env_remove("STROKEFLOW_RESTART_PAUSED");
+        if control.is_paused() { cmd.env("STROKEFLOW_RESTART_PAUSED", "1"); }
+        eprintln!("strokeflow: 重启失败（{}）", cmd.exec());
+        return 1;
     }
     match result {
         Ok(()) => 0,

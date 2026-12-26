@@ -489,6 +489,51 @@ async fn scene_manager_scrolls_then_clicks_third_and_last_with_detail_selection(
     assert_eq!(h.process_input(), "s2a.exe", "详情未同步回第一条匹配");
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+async fn linux_copy_save_checks_loaded_and_confirmed_bytes_under_lock(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    let path = &h.config_path;
+    let original = std::fs::read(path).unwrap();
+    let external = format!("# 外部修改\n{}", scene_fixture()).into_bytes();
+    let newer = format!("# 再次修改\n{}", scene_fixture()).into_bytes();
+    h.cx.update(|window, cx| {
+        h.shell.update(cx, |this, cx| {
+            this.draft.config.gestures[0].name = Some("保留草稿".into());
+            // 模拟界面已检查通过，实际写入前另一个窗口改了文件。
+            std::fs::write(path, &external).unwrap();
+            assert!(!this.save_now(None, window, cx));
+            assert_eq!(std::fs::read(path).unwrap(), external);
+            let confirmed = model::DiskFileState::Present(external);
+            std::fs::write(path, &newer).unwrap();
+            assert!(!this.save_now(Some(confirmed), window, cx));
+            assert!(this.is_dirty());
+            assert_eq!(this.disk_baseline, model::DiskFileState::Present(original));
+            assert_eq!(std::fs::read(path).unwrap(), newer);
+            assert!(!settings::backup_path(path).exists());
+
+            this.save(window, cx);
+            assert!(this.confirm_overwrite_external);
+            this.confirm_overwrite_action(window, cx);
+            assert!(!this.is_dirty(), "{}", this.status);
+            assert_eq!(std::fs::read(settings::backup_path(path)).unwrap(), newer);
+            let saved = std::fs::read(path).unwrap();
+            assert_eq!(saved, this.draft.config.to_toml().into_bytes());
+            assert_eq!(this.disk_baseline, model::DiskFileState::Present(saved));
+
+            // 用户确认磁盘文件已删除时，Missing 与未确认覆盖是两种不同状态。
+            this.draft.config.gestures[0].name = Some("重新创建".into());
+            std::fs::remove_file(path).unwrap();
+            this.save(window, cx);
+            assert_eq!(this.overwrite_disk_state, Some(model::DiskFileState::Missing));
+            this.confirm_overwrite_action(window, cx);
+            assert!(!this.is_dirty(), "{}", this.status);
+            assert_eq!(std::fs::read(path).unwrap(), this.draft.config.to_toml().into_bytes());
+            assert_eq!(std::fs::read(settings::backup_path(path)).unwrap(), newer);
+        });
+    });
+}
+
 #[gpui::test]
 async fn scene_edit_keeps_draft_and_multi_match_saves_to_isolated_copy(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, 1200., 780.).await;
@@ -980,6 +1025,28 @@ async fn navigation_lists_scenes_tab_and_drops_record_tab(cx: &mut TestAppContex
     assert!(h.bounds("scene-list").is_some(), "场景页应显示场景列表");
     h.click("nav-gestures").expect("切回手势页");
     assert_eq!(h.cx.update(|_, cx| h.shell.read(cx).page), Page::Gestures);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+async fn recording_disconnect_releases_the_modal(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, 1200., 780.).await;
+    h.cx.update(|_, cx| {
+        h.shell.update(cx, |this, cx| {
+            let (sender, receiver) = mpsc::channel();
+            this.record_session = Some(RecordSession {
+                token: 1,
+                receiver: Arc::new(Mutex::new(receiver)),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+            sender.send(RecordMessage::Started(Ok(()))).unwrap();
+            assert!(this.poll_record_session(cx));
+            drop(sender);
+            assert!(!this.poll_record_session(cx));
+            assert!(!this.record_locked());
+            assert!(this.status.contains("录制连接已关闭"));
+        });
+    });
 }
 
 #[gpui::test]
@@ -2806,9 +2873,12 @@ async fn interactive_controls_use_spring_transitions_for_hover_press_release_and
     h.left_down_at(pick_pos);
     let samples = drive(&mut h, "scene-pick-window", 1.0);
     assert_transition(&samples, 1.0, "准星按压");
-    h.cx.update(|_, cx| assert!(h.shell.read(cx).status.contains("已取消"), "按住准星松手应走取消反馈"));
+    #[cfg(windows)]
+    h.cx.update(|_, cx| assert!(h.shell.read(cx).status.contains("已取消"), "按住准星时应启动 Windows 拖动拾取"));
     motion_trace_clear();
     h.left_up_at(pick_pos);
+    #[cfg(target_os = "linux")]
+    h.cx.update(|_, cx| assert!(h.shell.read(cx).status.contains("已取消"), "点击准星完成后应启动 niri 拾取并收到取消反馈"));
     let samples = drive(&mut h, "scene-pick-window", theme::MOTION_HOVER_TARGET);
     assert_transition(&samples, theme::MOTION_HOVER_TARGET, "准星释放回悬停");
     motion_trace_clear();

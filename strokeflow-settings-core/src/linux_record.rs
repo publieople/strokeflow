@@ -1,81 +1,73 @@
-//! 共享设置界面使用的手势录制结果形状；Linux 录制后端尚未实现。
-use gesture_core::config::{
-    Config, DisplayConfig, GestureRule, Modifier, RecognizerConfig, TriggerKey, WindowInfo,
+//! Linux 录制复用常驻引擎已抓取的设备。关闭连接会撤销当前会话。
+use gesture_core::config::{Config, DisplayConfig, RecognizerConfig, WindowInfo};
+use std::{
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::{Arc, Mutex},
 };
-use gesture_core::direction::Direction;
-use serde::Serialize;
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Recorded {
-    pub trigger: TriggerKey,
-    pub stroke: Vec<Direction>,
-    pub keyboard: Vec<Modifier>,
-    pub mouse: Option<Modifier>,
-    pub modifiers: Vec<Modifier>,
-    pub frozen: bool,
-    pub mouse_cleared: bool,
-    pub ignored_after_freeze: bool,
-}
-impl Recorded {
-    pub fn is_usable(&self) -> bool {
-        !self.stroke.is_empty() || !self.modifiers.is_empty()
-    }
-    pub fn apply_to(&self, rule: &mut GestureRule) {
-        rule.trigger = self.trigger;
-        rule.stroke = self.stroke.clone();
-        rule.modifiers = self.modifiers.clone();
-    }
-}
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
-pub enum Discarded {
-    Empty {
-        initial_move_px: f64,
-        min_segment_px: f64,
-    },
-    Dragged {
-        initial_stay_timeout_ms: u64,
-    },
-    StayTimeout {
-        stay_timeout_ms: u64,
-    },
-}
-impl Discarded {
-    pub fn describe(&self) -> String {
-        format!("录制未生成可用手势：{self:?}")
-    }
-}
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Stroke {
-    pub recorded: Option<Recorded>,
-    pub discarded: Option<Discarded>,
-    pub note: Option<String>,
-}
+use strokeflow_linux::capture::{Client, Request};
+pub use strokeflow_linux::capture::{Discarded, Recorded, Stroke};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ended {
     Recorded(Recorded),
     Discarded(Discarded),
 }
-pub fn cancel() {}
-pub fn start_recording_preview<F>(
-    _recognizer: &RecognizerConfig,
-    _display: &DisplayConfig,
-    _immediate: bool,
-    _callback: F,
-) -> Result<(), String>
-where
-    F: Fn(Stroke) + Send + 'static,
-{
-    Err("Linux 尚未实现全局鼠标手势录制".into())
+
+static SESSION: Mutex<Option<Arc<UnixStream>>> = Mutex::new(None);
+
+pub fn cancel() {
+    if let Some(socket) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
 }
-pub fn start_trial<F>(
-    _rules: &Config,
-    _window: &WindowInfo,
-    _display: &DisplayConfig,
-    _immediate: bool,
-    _callback: F,
-) -> Result<(), String>
-where
-    F: Fn(Stroke) + Send + 'static,
-{
-    Err("Linux 尚未实现手势试画".into())
+
+fn start(request: Request, callback: impl Fn(Stroke) + Send + 'static) -> Result<(), String> {
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return Err("已有录制或试画会话，请先取消".into());
+    }
+    let mut client = Client::connect(request)
+        .map_err(|e| format!("无法连接录制服务，请确认 Linux 后台正在运行：{e}"))?;
+    let socket = Arc::new(client.cancellation().map_err(|e| e.to_string())?);
+    let token = socket.clone();
+    std::thread::Builder::new()
+        .name("strokeflow-capture".into())
+        .spawn(move || {
+            let result = client.receive(&callback);
+            let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &token)) {
+                slot.take();
+                drop(slot);
+                if let Err(e) = result {
+                    callback(Stroke {
+                        recorded: None,
+                        discarded: None,
+                        note: Some(format!("录制已结束，请重新开始：{e}")),
+                    });
+                }
+            }
+        })
+        .map_err(|e| format!("无法启动录制接收线程：{e}"))?;
+    *slot = Some(socket);
+    Ok(())
+}
+
+pub fn start_recording_preview(
+    recognizer: &RecognizerConfig,
+    display: &DisplayConfig,
+    immediate: bool,
+    callback: impl Fn(Stroke) + Send + 'static,
+) -> Result<(), String> {
+    start(Request::recording(recognizer, display, immediate), callback)
+}
+
+pub fn start_trial(
+    rules: &Config,
+    window: &WindowInfo,
+    display: &DisplayConfig,
+    immediate: bool,
+    callback: impl Fn(Stroke) + Send + 'static,
+) -> Result<(), String> {
+    start(Request::trial(rules, window, display, immediate), callback)
 }

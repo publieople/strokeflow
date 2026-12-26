@@ -252,22 +252,12 @@ impl AppShell {
             cx,
         ));
 
-        let platform_cards = if cfg!(windows) {
-            div().child(update_card).child(daemon_card)
-        } else {
-            let view_folder = view.clone();
-            let open_folder = Button::new("about-open-config-folder-linux")
-                .small()
-                .label("打开配置目录")
-                .on_click(move |_, _window, cx| {
-                    view_folder.update(cx, |this, cx| this.open_config_folder(cx));
-                });
-            div().child(
-                self.page_card(cx)
-                    .child(self.card_title("Linux 后台服务", cx))
-                    .child(self.hint_line("手势后台服务由托盘控制；保存设置后会自动重载配置。", cx))
-                    .child(open_folder),
-            )
+        #[cfg(windows)]
+        let platform_cards = div().child(update_card).child(daemon_card);
+        #[cfg(target_os = "linux")]
+        let platform_cards = {
+            drop((update_card, daemon_card));
+            self.service_card(view, cx)
         };
 
         div().flex_1().min_h(px(0.)).flex().flex_col().child(

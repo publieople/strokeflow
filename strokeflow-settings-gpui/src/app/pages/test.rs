@@ -124,6 +124,8 @@ impl AppShell {
             .child(self.setting_row("模拟进程名", self.text_input_control(&self.test_process), None, None, cx))
             .child(self.setting_row("模拟完整路径", test_path_control, None, None, cx))
             .child(self.setting_row("模拟窗口标题", self.text_input_control(&self.test_title), None, None, cx));
+        #[cfg(target_os = "linux")]
+        { input_card = input_card.child(self.setting_row("模拟应用标识", self.text_input_control(&self.test_app_id), None, None, cx)); }
         let view_pick = view.clone();
         let pick_button = Button::new("test-pick")
             .small()
@@ -137,7 +139,9 @@ impl AppShell {
                 .items_center()
                 .gap_3()
                 .child(pick_button)
-                .child(self.hint_line("点「拾取窗口」后在目标窗口按住左键拖动再松开（15 秒内）。", cx)),
+                .child(self.hint_line(if cfg!(target_os = "linux") {
+                    "点「拾取窗口」后选择目标窗口，按 Esc 取消。"
+                } else { "点「拾取窗口」后在目标窗口按住左键拖动再松开（15 秒内）。" }, cx)),
         );
         content = content.child(input_card);
 

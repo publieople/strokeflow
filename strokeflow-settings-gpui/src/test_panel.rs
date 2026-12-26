@@ -24,6 +24,7 @@ pub struct TestPanel {
     pub trigger: TriggerKey,
     pub modifiers: Vec<Modifier>,
     pub stroke: Vec<Direction>,
+    pub app_id: String,
     pub process: String,
     pub path: String,
     pub title: String,
@@ -37,6 +38,7 @@ impl Default for TestPanel {
             trigger: TriggerKey::Right,
             modifiers: Vec::new(),
             stroke: Vec::new(),
+            app_id: String::new(),
             process: String::new(),
             path: String::new(),
             title: String::new(),
@@ -56,7 +58,7 @@ impl TestPanel {
         WindowInfo {
             path: field(&self.path),
             process: field(&self.process),
-            app_id: None,
+            app_id: field(&self.app_id),
             title: field(&self.title),
         }
     }
@@ -101,6 +103,9 @@ impl TestPanel {
         }
         if !self.path.trim().is_empty() {
             parts.push(format!("路径 {}", self.path.trim()));
+        }
+        if !self.app_id.trim().is_empty() {
+            parts.push(format!("应用标识 {}", self.app_id.trim()));
         }
         if !self.title.trim().is_empty() {
             parts.push(format!("标题 {}", self.title.trim()));
@@ -208,6 +213,18 @@ mod tests {
         assert_eq!(window.path, None);
         assert_eq!(window.title, None);
         assert_eq!(panel.window_text(), "模拟窗口：不限应用");
+    }
+
+    #[test]
+    fn app_id_is_independent_from_the_process_name() {
+        let panel = TestPanel { app_id: " org.example.Editor ".into(), ..Default::default() };
+        assert_eq!(panel.window().app_id.as_deref(), Some("org.example.Editor"));
+        assert_eq!(panel.window().process, None);
+        assert!(panel.window_text().contains("org.example.Editor"));
+        let mut config = config();
+        config.gestures[0].app = Some(AppRule { app_id: panel.window().app_id, ..Default::default() });
+        let panel = TestPanel { stroke: vec![Direction::E], ..panel };
+        assert!(matches!(panel.result(&config), GestureMatch::Hit(_)));
     }
 
     #[test]

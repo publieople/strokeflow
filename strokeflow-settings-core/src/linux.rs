@@ -1,5 +1,6 @@
 use super::*;
 use std::path::{Path, PathBuf};
+pub use strokeflow_linux::ipc;
 use std::process::Command;
 
 pub fn config_path() -> Result<PathBuf, String> {
@@ -61,11 +62,31 @@ pub fn system_animations_enabled() -> bool {
     true
 }
 pub fn save(config: Config) -> Result<(Config, Option<String>), Issue> {
-    validate(&config)?;
-    let mut config = config;
+    let path = config_path().map_err(Issue::general)?;
+    let expected = match read_current_disk(&path)? {
+        CurrentDisk::Missing => None,
+        CurrentDisk::Present(bytes) => Some(bytes),
+    };
+    let (config, note, _) = save_with_autostart(&path, expected.as_deref(), config)?;
+    Ok((config, note))
+}
+
+/// 仅用于正式配置。副本直接调用 save_if_unchanged，不改系统自启动项。
+pub fn save_default_if_unchanged(
+    expected: Option<&[u8]>,
+    config: Config,
+) -> Result<(Config, Option<String>, Vec<u8>), Issue> {
+    save_with_autostart(&config_path().map_err(Issue::general)?, expected, config)
+}
+
+fn save_with_autostart(
+    path: &Path,
+    expected: Option<&[u8]>,
+    mut config: Config,
+) -> Result<(Config, Option<String>, Vec<u8>), Issue> {
     let requested_elevation = config.general.auto_start_elevated;
     config.general.auto_start_elevated = false;
-    save_to(&config_path().map_err(Issue::general)?, &config)?;
+    let bytes = save_if_unchanged(path, expected, &config)?;
     let mut note = apply_autostart(&mut config);
     if requested_elevation {
         let message = "Linux 不支持以管理员身份开机自启，已关闭提权选项";
@@ -74,7 +95,7 @@ pub fn save(config: Config) -> Result<(Config, Option<String>), Issue> {
             None => message.into(),
         });
     }
-    Ok((config, note))
+    Ok((config, note, bytes))
 }
 pub fn apply_autostart(config: &mut Config) -> Option<String> {
     let Some(config_home) = autostart_home() else {
@@ -154,12 +175,10 @@ pub fn key_names() -> Vec<String> {
     .map(str::to_string)
     .collect()
 }
-pub fn pick_window() -> Result<Pick, String> {
-    Err("Linux 尚未实现按住拾取窗口".into())
-}
-pub fn pick_window_drag() -> Result<Pick, String> {
-    Err("Linux 尚未实现拖动拾取窗口".into())
-}
+mod picker;
+pub use picker::{list_scene_windows, pick_scene_window, pick_window, SceneWindow};
+// Linux 由合成器接管下一次点击，不模拟拖放或全局输入。
+pub use picker::pick_window as pick_window_drag;
 pub fn app_label(path: &str) -> String {
     Path::new(path)
         .file_name()

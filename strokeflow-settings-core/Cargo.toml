@@ -11,6 +11,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 strokeflow-linux = { path = "../strokeflow-linux" }
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 strokeflow-win = { path = "../strokeflow-win" }

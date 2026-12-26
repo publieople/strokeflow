@@ -184,8 +184,40 @@ impl NativeDrag {
     }
 }
 
+/// 取消时起手键仍按着，吞掉后续组合键直到松手，防止误触动作。
+/// 如果设备丢失抬起事件，重复按下或保护期结束也可以恢复。
+fn canceled_event(trigger: &mut Option<(u16, Instant)>, event: &RawEvent) -> bool {
+    let Some((code, _)) = *trigger else { return false };
+    if event.type_ == EV_KEY && event.code == code && event.value != 2 {
+        *trigger = None;
+        return event.value == 0;
+    }
+    event_is_non_motion(event)
+}
+
+enum Track {
+    Gesture(Session),
+    Capture(crate::capture::Pen),
+}
+
+impl Track {
+    fn push(&mut self, point: Point) {
+        match self {
+            Self::Gesture(session) => session.push(point),
+            Self::Capture(pen) => pen.push(point, Instant::now()),
+        }
+    }
+
+    fn update_keyboard(&mut self, keys: Vec<Modifier>) {
+        match self {
+            Self::Gesture(session) => session.update_keyboard(keys),
+            Self::Capture(pen) => pen.keyboard(keys),
+        }
+    }
+}
+
 struct Active {
-    session: Session,
+    session: Track,
     initial_stay: Option<InitialStay>,
     config: Arc<Config>,
     target: WindowInfo,
@@ -209,6 +241,8 @@ pub struct Engine {
     overlay: Option<Overlay>,
     overlay_content: bool,
     current: Option<Active>,
+    capture: Option<crate::capture::Server>,
+    canceled_trigger: Option<(u16, Instant)>,
     native_drag: NativeDrag,
     pointer: Point,
     outputs: Vec<OutputGeometry>,
@@ -248,6 +282,10 @@ impl Engine {
             overlay,
             overlay_content: false,
             current: None,
+            canceled_trigger: None,
+            capture: crate::capture::Server::open().map_err(|error| {
+                eprintln!("strokeflow: 录制服务不可用（{error}）");
+            }).ok(),
             native_drag: NativeDrag::default(),
             pointer,
             outputs,
@@ -303,6 +341,9 @@ impl Engine {
             for keyboard in &self.keyboards {
                 fds.push(libc::pollfd { fd: keyboard.fd(), events: libc::POLLIN, revents: 0 });
             }
+            if let Some(server) = &self.capture {
+                server.poll_fds(&mut fds);
+            }
             let rc = unsafe {
                 libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, self.poll_timeout_ms(200))
             };
@@ -314,6 +355,24 @@ impl Engine {
                 return Err(format!("poll 失败：{error}"));
             }
 
+            // 先确认录制租约，再分发同一轮到达的鼠标事件。断开时丢弃整笔。
+            if let Some(server) = &mut self.capture {
+                if self.canceled_trigger.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
+                    self.canceled_trigger = None;
+                }
+                let capturing = server.options().is_some();
+                let ready = fds[mouse_count + keyboard_count..].iter().any(|fd| fd.revents != 0);
+                if ready || server.expired() {
+                    server.tick(self.current.is_some() || self.native_drag.0.is_some() || self.canceled_trigger.is_some());
+                }
+                if capturing && server.options().is_none() && self.current.is_some() {
+                    self.canceled_trigger = self.current.as_ref().map(|active| {
+                        (executor::trigger_button_code(active.trigger), Instant::now() + Duration::from_secs(5))
+                    });
+                    self.last_wheel_modifier = None;
+                    self.abort_current_gesture();
+                }
+            }
             if rc > 0 {
                 let mut dead_mice = Vec::new();
                 for idx in 0..mouse_count {
@@ -340,10 +399,16 @@ impl Engine {
                     }
                 }
                 for idx in dead_mice.into_iter().rev() {
+                    self.canceled_trigger = None;
                     let mouse = self.mice.remove(idx);
                     eprintln!("strokeflow: 鼠标已断开：{}", mouse.name);
-                    if let Some(active) = self.current.take() {
-                        self.finish_gesture_with(active);
+                    if self.capture_options().is_some() {
+                        self.abort_current_gesture();
+                        if let Some(server) = &mut self.capture {
+                            server.close();
+                        }
+                    } else {
+                        self.finish_gesture();
                     }
                     if let Some(up) = self.native_drag.release() {
                         self.send_uinput_events(&[up], "鼠标断开后释放拖拽按键失败");
@@ -417,6 +482,23 @@ impl Engine {
     }
 
     fn check_control_signals(&mut self) {
+        if let Some(request) = self.control.take_command() {
+            use crate::ipc::{Command, Status};
+            match request.command {
+                Command::Pause => self.apply_paused(true, "设置窗口"),
+                Command::Resume => self.apply_paused(false, "设置窗口"),
+                Command::Reload => self.reload_config_now(),
+                Command::Status | Command::Restart => {}
+            }
+            static INSTANCE: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+            let _ = request.reply.send(Status {
+                paused: self.paused,
+                reload_failed: self.control.reload_failed() || self.config_file.is_none(),
+                config: self.config_file.clone(),
+                instance: *INSTANCE.get_or_init(|| std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()),
+            });
+        }
         if self.control.take_reload_request() {
             self.reload_config_now();
         }
@@ -432,7 +514,7 @@ impl Engine {
             return;
         }
         self.paused = paused;
-        if paused {
+        if paused && self.capture_options().is_none() {
             self.abort_current_gesture();
         }
         self.refresh_tray();
@@ -445,8 +527,8 @@ impl Engine {
     }
 
     fn abort_current_gesture(&mut self) {
-        if let Some(active) = self.current.take() {
-            if let Some(action) = active.session.takeover().cloned() {
+        if let Some(Active { session: Track::Gesture(session), .. }) = self.current.take() {
+            if let Some(action) = session.takeover().cloned() {
                 executor::takeover_end(&action, &mut self.vm);
             }
         }
@@ -478,8 +560,12 @@ impl Engine {
         }
     }
 
+    fn capture_options(&self) -> Option<&crate::capture::Options> {
+        self.capture.as_ref()?.options()
+    }
+
     fn process_mouse_packet(&mut self, packet: &[RawEvent]) {
-        if self.paused {
+        if self.paused && self.capture_options().is_none() && self.canceled_trigger.is_none() {
             for event in packet {
                 self.native_drag.forward(event);
             }
@@ -504,6 +590,7 @@ impl Engine {
                         moved = true;
                     }
                 }
+                _ if canceled_event(&mut self.canceled_trigger, event) => continue,
                 (EV_KEY, code) => {
                     if self.native_drag.forward(event) {
                         forward.push(*event);
@@ -713,7 +800,9 @@ impl Engine {
                 }
                 active.session.push(self.pointer);
                 // 加速后的真实光标可能比相对位移更早越过起手阈值。
-                if active.session.started() && active.initial_stay.take().is_some_and(|stay| stay.timed_out) {
+                if matches!(&active.session, Track::Gesture(session) if session.started())
+                    && active.initial_stay.take().is_some_and(|stay| stay.timed_out)
+                {
                     let trigger = active.trigger;
                     self.begin_native_drag(trigger);
                 }
@@ -727,17 +816,22 @@ impl Engine {
         let Some(trigger) = trigger_for_code(code) else {
             return false;
         };
-        let config = Arc::clone(&self.config);
-        if !config.triggers().contains(&trigger) {
-            return false;
-        }
-        let initial_stay = InitialStay::new(config.recognizer.initial_stay_timeout_ms, Instant::now());
-        let window = niri::focused_window();
-        let window_id = window.as_ref().map(|window| window.id);
-        let target = window.as_ref().map(|window| window.info()).unwrap_or_default();
-        if window_app_disabled(&config.general.disabled_apps, &target) {
-            return false;
-        }
+        let (config, target, window_id, initial_stay, capture) = if let Some(options) = self.capture_options() {
+            (options.config.clone(), options.window.clone().unwrap_or_default(), None, None, Some(options.immediate))
+        } else {
+            let config = Arc::clone(&self.config);
+            if self.paused || !config.triggers().contains(&trigger) {
+                return false;
+            }
+            let stay = InitialStay::new(config.recognizer.initial_stay_timeout_ms, Instant::now());
+            let window = niri::focused_window();
+            let window_id = window.as_ref().map(|window| window.id);
+            let target = window.as_ref().map(|window| window.info()).unwrap_or_default();
+            if window_app_disabled(&config.general.disabled_apps, &target) {
+                return false;
+            }
+            (config, target, window_id, stay, None)
+        };
         let fresh = niri::outputs();
         if !fresh.is_empty() {
             self.outputs = fresh;
@@ -763,14 +857,17 @@ impl Engine {
                 )
             })
             .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
-        let session = Session::new(
-            &config.recognizer,
-            self.pointer,
-            trigger,
-            self.keyboard_modifiers(),
-            target.clone(),
-            Some(screen.2),
-        );
+        let keys = self.keyboard_modifiers();
+        let session = if let Some(immediate) = capture {
+            self.last_wheel_modifier = None;
+            Track::Capture(crate::capture::Pen::new(
+                &config.recognizer, immediate, trigger, self.pointer, screen.2, keys,
+            ))
+        } else {
+            Track::Gesture(Session::new(
+                &config.recognizer, self.pointer, trigger, keys, target.clone(), Some(screen.2),
+            ))
+        };
         self.current = Some(Active {
             initial_stay,
             session,
@@ -795,7 +892,13 @@ impl Engine {
             };
             active.initial_stay = None;
             active.session.update_keyboard(keys);
-            active.session.modifier_event(modifier, &active.config)
+            match &mut active.session {
+                Track::Gesture(session) => session.modifier_event(modifier, &active.config),
+                Track::Capture(pen) => {
+                    pen.modifier(modifier, Instant::now());
+                    ModifierOutcome::Nothing
+                }
+            }
         };
         match outcome {
             ModifierOutcome::Nothing => {}
@@ -842,6 +945,17 @@ impl Engine {
         let Active { mut session, config, target, window_id, trigger, .. } = active;
         // 同一次 poll 可能先收到鼠标抬起，再处理键盘队列。
         session.update_keyboard(self.keyboard_modifiers());
+        let mut session = match session {
+            Track::Capture(pen) => {
+                self.clear_overlay();
+                self.last_wheel_modifier = None;
+                if let Some(server) = &mut self.capture {
+                    server.deliver(pen.finish(self.pointer, Instant::now()));
+                }
+                return;
+            }
+            Track::Gesture(session) => session,
+        };
         let takeover: Option<Action> = session.takeover().cloned();
         let outcome = session.finish(self.pointer, &config);
         if let Some(action) = takeover {
@@ -869,14 +983,23 @@ impl Engine {
             return;
         };
         let display = &active.config.display;
-        let rule = active.session.lookup(&active.config);
+        let recording = self.capture_options().is_some_and(|options| options.window.is_none());
+        let rule = match &active.session {
+            Track::Gesture(session) => session.lookup(&active.config),
+            Track::Capture(_) if recording => None,
+            Track::Capture(pen) => pen.lookup(&active.config, &active.target),
+        };
         let recognized = rule.is_some();
         let name = if display.show_gesture_name {
             rule.and_then(|rule| rule.name.clone()).filter(|name| !name.is_empty())
         } else {
             None
         };
-        let trail_color = display.trail(active.trigger, recognized);
+        let trail_color = if recording {
+            Some(display.path_color_unrecognized)
+        } else {
+            display.trail(active.trigger, recognized)
+        };
 
         let mut frame = TrailFrame::default();
         if let Some(color) = trail_color {
@@ -1097,6 +1220,16 @@ pub fn diagnose_permissions(discovered: &Discovered) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canceled_capture_consumes_the_rest_of_the_chord_but_not_motion() {
+        let mut canceled = Some((BTN_RIGHT, Instant::now() + Duration::from_secs(5)));
+        let side = RawEvent { type_: EV_KEY, code: BTN_SIDE, value: 1 };
+        assert!(canceled_event(&mut canceled, &side));
+        assert!(!canceled_event(&mut canceled, &RawEvent { type_: EV_REL, code: REL_X, value: 5 }));
+        assert!(canceled_event(&mut canceled, &RawEvent { type_: EV_KEY, code: BTN_RIGHT, value: 0 }));
+        assert!(!canceled_event(&mut canceled, &side));
+    }
 
     #[test]
     fn initial_stay_latches_timeout_and_pairs_the_native_drag() {
