@@ -40,13 +40,14 @@
 
 ### 下载
 
-正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.2.1 提供：
+正式产物发布在 [GitHub Releases](https://github.com/publieople/strokeflow/releases/latest)，当前 v0.2.2 提供：
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 安装版 | [strokeflow-gpui-setup-v0.2.1-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.2.1/strokeflow-gpui-setup-v0.2.1-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
-| 便携版 | [strokeflow-gpui-v0.2.1-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.2.1/strokeflow-gpui-v0.2.1-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
-| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.2.1/SHA256SUMS) | 两个产物的 SHA-256 校验和 |
+| 安装版 | [strokeflow-gpui-setup-v0.2.2-x64.exe](https://github.com/publieople/strokeflow/releases/download/v0.2.2/strokeflow-gpui-setup-v0.2.2-x64.exe) | Inno Setup 安装包，默认装到 `Program Files\strokeflow`，可改为仅当前用户；沿用旧版 AppId，可覆盖升级 |
+| 便携版 | [strokeflow-gpui-v0.2.2-x64.zip](https://github.com/publieople/strokeflow/releases/download/v0.2.2/strokeflow-gpui-v0.2.2-x64.zip) | 解压即用，含 `strokeflow.exe`、`strokeflow-gpui.exe`、`USAGE.md`、`LICENSE` |
+| Linux 归档 | [strokeflow-linux-v0.2.2-x86_64-release.tar.gz](https://github.com/publieople/strokeflow/releases/download/v0.2.2/strokeflow-linux-v0.2.2-x86_64-release.tar.gz) | Linux x86_64 发行包，含引擎、设置界面、CLI、Skill、udev 规则与 systemd 服务 |
+| 校验 | [SHA256SUMS](https://github.com/publieople/strokeflow/releases/download/v0.2.2/SHA256SUMS) | 全部发布产物的 SHA-256 校验和 |
 
 ### 运行
 

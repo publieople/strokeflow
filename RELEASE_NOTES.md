@@ -1,13 +1,19 @@
-# strokeflow v0.2.1 发布说明
+# strokeflow v0.2.2 发布说明
 
-strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包，并包含 Linux + niri 构建。
+strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包，以及 Linux x86_64 发行归档。
 
 ## 下载文件
 
-- `strokeflow-gpui-v0.2.1-x64.zip`：Windows 便携包。
-- `strokeflow-gpui-setup-v0.2.1-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
-- `strokeflow-linux-v0.2.1-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
-- `SHA256SUMS`：CI 生成的 Windows 产物校验和。
+- `strokeflow-gpui-v0.2.2-x64.zip`：Windows 便携包。
+- `strokeflow-gpui-setup-v0.2.2-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
+- `strokeflow-linux-v0.2.2-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
+- `SHA256SUMS`：CI 生成的 Windows 与 Linux 产物校验和。
+
+## 0.2.2 更新
+
+- Release 工作流新增 Linux 任务：标签发布时在 `ubuntu-latest` 上构建并校验 `strokeflow-linux` release 归档，再上传到 GitHub Release。
+- `SHA256SUMS` 合并 Windows 与 Linux 产物的 SHA-256 校验和。
+- 文档补充 Linux 归档随标签自动发布的说明。
 
 ## 0.2.1 更新
 
