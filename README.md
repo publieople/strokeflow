@@ -128,7 +128,7 @@ cargo run -p strokeflow-settings-gpui -- --settings # 打开 GPUI 设置窗口
 
 - 便携版：`pwsh -File scripts/package-gpui.ps1`，在 `dist/` 下产出含两个 exe、`USAGE.md`、`LICENSE` 的 zip。
 - 安装版：用 Inno Setup 6.7.4 编译 `installer/strokeflow-gpui.iss`（CI 隔离下载固定版本，不全局安装），产出 `strokeflow-gpui-setup-v<版本>-x64.exe`。
-- 版本一致性检查：`pwsh -File scripts/check-versions.ps1`；推 `v*` 标签触发 Release 工作流，自动测试、打包、校验产物并创建 GitHub Release。
+- 版本一致性检查：`pwsh -File scripts/check-versions.ps1`；推 `v*` 标签触发 Release 工作流，自动测试、打包并校验 Windows 与 Linux 产物、汇总 `SHA256SUMS`，再上传到 GitHub Release。
 
 CI 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，包含工作流静态检查、发布路径四个 crate 的测试、打包与隔离静默安装/升级/卸载验证；发布流程见 [`.github/workflows/release.yml`](.github/workflows/release.yml)。
 

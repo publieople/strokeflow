@@ -37,7 +37,7 @@ sudo udevadm trigger --action=add --subsystem-match=input
 
 ## 本地安装包
 
-在仓库根目录运行 `bash scripts/package-linux.sh`，在 `dist/` 生成当前 CPU 架构的 tar.gz 与校验文件。开发验证可追加 `debug`。对本地构建的单个包运行 `bash scripts/verify-linux.sh dist/strokeflow-linux-*-debug.tar.gz` 可核对校验和、动态库、默认配置和损坏文件保护。脚本不安装程序，也不改权限。包依赖系统的 Wayland、Pango、Cairo 及上文列出的运行工具。
+在仓库根目录运行 `bash scripts/package-linux.sh`，在 `dist/` 生成当前 CPU 架构的 tar.gz 与校验文件。开发验证可追加 `debug`。对本地构建的单个包运行 `bash scripts/verify-linux.sh dist/strokeflow-linux-*-debug.tar.gz` 可核对校验和、动态库、默认配置和损坏文件保护。脚本不安装程序，也不改权限。包依赖系统的 Wayland、Pango、Cairo 及上文列出的运行工具。推送 `v*` 标签时，Release 工作流会在 `ubuntu-latest` 上构建 `strokeflow-linux-v<版本>-x86_64-release.tar.gz`、运行同样的归档校验，再与 Windows 产物一起上传并合并到 `SHA256SUMS`。
 
 解压后可在包目录运行 `./strokeflow-linux check-config`。要同时安装设置窗口和常驻程序，在包目录运行 `sudo install -m755 strokeflow-linux strokeflow-gpui /usr/local/bin/`。升级时先从托盘退出旧程序，安装后重新启动。权限规则位于包内 `packaging/`，只有首次配置权限时才需要处理。
 
