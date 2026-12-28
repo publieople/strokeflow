@@ -6271,6 +6271,19 @@ impl AppShell {
         transfer::machine_autostart_of(target, &self.draft.saved)
     }
 
+    fn transfer_default_preview(&mut self, cx: &mut Context<Self>) {
+        self.transfer.clear_confirmations();
+        self.transfer.error = None;
+        self.transfer.note = None;
+        let preview = portable::factory_preview();
+        let machine = model::config_path(self.config_override.as_deref())
+            .map(|target| self.machine_autostart(&target))
+            .unwrap_or((self.draft.saved.general.auto_start, self.draft.saved.general.auto_start_elevated));
+        self.transfer.preview = Some(transfer::import_with_machine_autostart(&preview, machine));
+        self.set_status("已读取出厂默认配置；确认应用前不会改动文件", StatusKind::Warn);
+        cx.notify();
+    }
+
     fn transfer_preview(&mut self, cx: &mut Context<Self>) {
         let path = self.transfer.import_path.trim().to_string();
         if path.is_empty() {
@@ -7322,16 +7335,16 @@ impl AppShell {
                 if self.draft.config.scenes != scenes_before {
                     failures.push("放弃修改没有还原场景改动".to_string());
                 }
-                // 恢复默认手势：确认后只写草稿、默认 66 条/3 场景且校验通过；放弃可还原
+                // 恢复默认手势：确认后只写草稿、默认通用手势且校验通过；放弃可还原
                 let before_restore = self.draft.config.clone();
                 self.restore_default_action(window, cx);
                 let default_config = settings::default_config();
-                if self.draft.config.gestures.len() != 66
-                    || self.draft.config.scenes.len() != 3
+                if self.draft.config.gestures.len() != default_config.gestures.len()
+                    || self.draft.config.scenes.len() != default_config.scenes.len()
                     || self.draft.config.gestures != default_config.gestures
                     || self.draft.config.scenes != default_config.scenes
                 {
-                    failures.push("恢复默认手势没有写入默认 66 条与 3 个场景".to_string());
+                    failures.push("恢复默认手势没有写入出厂手势与场景".to_string());
                 } else if let Err(issue) = settings::validate(&self.draft.config) {
                     failures.push(format!("恢复默认手势后校验失败：{}", issue.message));
                 }

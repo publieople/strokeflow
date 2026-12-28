@@ -84,6 +84,17 @@ pub fn apply_import(config_path: &Path, preview: &ImportPreview) -> Result<(), I
 }
 
 /// 配置的数量摘要：只数数量与类别，不看具体内容。
+pub fn factory_preview() -> ImportPreview {
+    let config = crate::default_config();
+    ImportPreview {
+        path: "出厂默认配置（不是外部文件）".into(),
+        summary: summarize(&config),
+        issues: validate_all(&config),
+        config,
+    }
+}
+
+/// 配置的统计摘要，不包含规则内容。
 pub fn summarize(config: &Config) -> ConfigSummary {
     let rules = config.gestures.len();
     let enabled = config.gestures.iter().filter(|rule| rule.enabled).count();
@@ -113,6 +124,29 @@ mod tests {
     use gesture_core::config::{GestureRule, Modifier, TriggerKey};
     use gesture_core::direction::Direction::*;
     use gesture_core::action::{Action, WindowOp};
+
+    #[test]
+    fn factory_preview_and_apply_preserves_previous_file_and_autostart() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-factory-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut prior = sample();
+        prior.general.auto_start = true;
+        prior.general.auto_start_elevated = true;
+        let original = prior.to_toml();
+        std::fs::write(&path, &original).unwrap();
+        let preview = factory_preview();
+        assert!(preview.issues.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        apply_import(&path, &preview).unwrap();
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), original);
+        let actual = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut expected = preview.config;
+        expected.general.auto_start = true;
+        expected.general.auto_start_elevated = true;
+        assert_eq!(actual, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn sample() -> Config {
         Config::from_toml(

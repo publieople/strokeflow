@@ -1,20 +1,11 @@
-//! 出厂默认手势库：按 WGestures 开源版出厂默认库的行为重写成 strokeflow 配置。
+//! 出厂默认手势库：精选常用、无需第三方软件的 Windows 手势。
 //!
-//! 只在配置文件不存在时写出，或用户在设置界面点「恢复默认」时写入；平时不碰用户的配置。
+//! 已有配置不改写；首次创建或明确恢复默认才使用。
 
 use crate::config::{Config, GestureRule};
 
-pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置，改完保存即可，strokeflow 会自动重新加载，不用重启。
-# 方向：N 上、S 下、W 左、E 右，另有 NE / SE / SW / NW 四个斜向。
-# 动作类型：keys（按键序列）、send_text（发送文本）、shell（命令行）、window（窗口操作）、
-#           launch（启动应用）、web_search（网页搜索）、volume（音量）、task_switcher（任务切换）。
-#
-# 这份默认库按 WGestures 开源版出厂默认库的行为重写：
-# 全局 52 条，另有三个应用专属（cmd.exe 6 条、dllhost.exe「图片查看」6 条、explorer.exe「文件管理器」2 条）。
-# 触发角与摩擦边默认动作按 WGestures 出厂库改写，但出于安全考虑：
-# 上边缘（锁屏）与下边缘（立即关机）出厂设为「什么也不做」，不会让用户仅靠摩擦屏幕边缘就锁屏或关机；
-# 左/右摩擦边与四个触发角保留 WGestures 的默认动作。已有用户配置不会被改写。
-
+pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置：67 条通用全局手势，无个人路径或应用专属操作。
+# 方向：N 上、S 下、W 左、E 右，以及 NE / SE / SW / NW。
 [recognizer]
 
 # 一段方向至少要移动的像素数；实际取它与「起手屏幕宽度的 2.5%」的较大者
@@ -40,7 +31,7 @@ right_bottom = { name = "显示桌面", action = { type = "keys", sequence = ["w
 left = { name = "控制面板", action = { type = "shell", command = "control" } }
 right = { name = "任务管理器", action = { type = "shell", command = "taskmgr" } }
 
-# ── 全局 ──────────────────────────────────────────────
+# ── 通用全局手势 ───────────────────
 
 [[gestures]]
 stroke = ["N"]
@@ -51,6 +42,13 @@ action = { type = "keys", sequence = ["ctrl", "c"] }
 stroke = ["S"]
 name = "粘贴"
 action = { type = "keys", sequence = ["ctrl", "v"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["x1"]
+execute_on_modifier = true
+name = "剪贴板"
+action = { type = "keys", sequence = ["win", "v"] }
 
 [[gestures]]
 stroke = ["S"]
@@ -67,7 +65,7 @@ action = { type = "keys", sequence = ["ctrl", "x"] }
 
 [[gestures]]
 stroke = ["N", "S"]
-name = "Web搜索"
+name = "搜索"
 action = { type = "web_search", template = "https://bing.com/search?q={query}" }
 
 [[gestures]]
@@ -81,13 +79,7 @@ name = "退出"
 action = { type = "keys", sequence = ["alt", "f4"] }
 
 [[gestures]]
-stroke = ["S", "W"]
-modifiers = ["left_button_down"]
-name = "强制退出"
-action = { type = "shell", command = "taskkill /f /pid %WG_PROCID% /s localhost" }
-
-[[gestures]]
-stroke = ["S", "E", "N", "E", "S"]
+stroke = ["N", "W"]
 name = "撤销"
 action = { type = "keys", sequence = ["ctrl", "z"] }
 
@@ -97,7 +89,9 @@ name = "退格"
 action = { type = "keys", sequence = ["backspace"] }
 
 [[gestures]]
-stroke = ["W", "E", "W", "E"]
+stroke = ["W", "E"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
 name = "删除"
 action = { type = "keys", sequence = ["delete"] }
 
@@ -112,16 +106,14 @@ name = "最小化"
 action = { type = "window", op = "minimize" }
 
 [[gestures]]
-stroke = ["NE"]
-modifiers = ["middle_button_down"]
-execute_on_modifier = true
-name = "全屏"
-action = { type = "keys", sequence = ["f11"] }
+stroke = ["S", "E", "S"]
+name = "Enter"
+action = { type = "keys", sequence = ["enter"] }
 
 [[gestures]]
 stroke = ["NW"]
-name = "开始"
-action = { type = "keys", sequence = ["win"] }
+name = "切换窗口"
+action = { type = "keys", sequence = ["ctrl", "alt", "tab"] }
 
 [[gestures]]
 stroke = ["SE"]
@@ -129,52 +121,24 @@ name = "切换到桌面"
 action = { type = "keys", sequence = ["win", "d"] }
 
 [[gestures]]
-stroke = ["S", "E", "S"]
+stroke = ["S", "W"]
+trigger = "x1"
 name = "Enter"
 action = { type = "keys", sequence = ["enter"] }
 
 [[gestures]]
-stroke = ["N", "E", "S"]
+stroke = ["NW"]
+trigger = "x1"
+name = "Esc"
+action = { type = "keys", sequence = ["esc"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["middle_button_down"]
+trigger = "x1"
+execute_on_modifier = true
 name = "静音切换"
 action = { type = "volume", delta = 1 }
-
-[[gestures]]
-stroke = ["N", "E", "S"]
-modifiers = ["wheel_forward"]
-execute_on_modifier = true
-name = "音量"
-action = { type = "volume", delta = 1 }
-
-[[gestures]]
-stroke = ["S", "E", "N", "E"]
-name = "下一首"
-action = { type = "keys", sequence = ["ctrl", "alt", "right"] }
-
-[[gestures]]
-stroke = ["S", "E", "N", "E"]
-modifiers = ["middle_button_down"]
-execute_on_modifier = true
-name = "播放/暂停"
-action = { type = "keys", sequence = ["ctrl", "alt", "p"] }
-
-[[gestures]]
-stroke = ["S", "E", "N", "E"]
-modifiers = ["wheel_backward"]
-execute_on_modifier = true
-name = "下一首"
-action = { type = "keys", sequence = ["ctrl", "alt", "right"] }
-
-[[gestures]]
-stroke = ["S", "E", "N", "E"]
-modifiers = ["wheel_forward"]
-execute_on_modifier = true
-name = "上一首"
-action = { type = "keys", sequence = ["ctrl", "alt", "left"] }
-
-[[gestures]]
-stroke = ["E", "S", "E"]
-name = "切换任务"
-action = { type = "keys", sequence = ["alt", "tab"] }
 
 [[gestures]]
 stroke = ["E", "S", "E"]
@@ -184,42 +148,21 @@ name = "任务选择"
 action = { type = "task_switcher" }
 
 [[gestures]]
-stroke = ["E", "S", "E", "S"]
-name = "Dir"
-action = { type = "shell", command = "dir", show_window = true, auto_set_working_dir = true }
-
-[[gestures]]
-stroke = ["E"]
-name = "前进"
-action = { type = "keys", sequence = ["alt", "right"] }
-
-[[gestures]]
-stroke = ["W"]
-name = "后退"
-action = { type = "keys", sequence = ["alt", "left"] }
-
-[[gestures]]
-stroke = ["E", "N"]
-name = "地址栏"
-action = { type = "keys", sequence = ["ctrl", "l"] }
-
-[[gestures]]
 stroke = ["E", "N"]
 modifiers = ["middle_button_down"]
 name = "添加书签"
 action = { type = "keys", sequence = ["ctrl", "d"] }
 
 [[gestures]]
-stroke = ["E", "S"]
-name = "新标签"
-action = { type = "keys", sequence = ["ctrl", "t"] }
+stroke = ["E", "N"]
+modifiers = ["x1"]
+name = "添加书签"
+action = { type = "keys", sequence = ["ctrl", "d"] }
 
 [[gestures]]
-stroke = ["E", "S"]
-modifiers = ["left_button_down"]
-execute_on_modifier = true
-name = "撤销关闭标签"
-action = { type = "keys", sequence = ["ctrl", "shift", "t"] }
+stroke = ["E", "N"]
+name = "地址栏"
+action = { type = "keys", sequence = ["ctrl", "l"] }
 
 [[gestures]]
 stroke = ["W", "N", "E"]
@@ -237,45 +180,23 @@ name = "End"
 action = { type = "keys", sequence = ["end"] }
 
 [[gestures]]
-stroke = []
-modifiers = ["wheel_forward"]
-execute_on_modifier = true
-name = "上一个标签"
-action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+stroke = ["E", "S"]
+name = "保存"
+action = { type = "keys", sequence = ["ctrl", "s"] }
 
 [[gestures]]
-stroke = []
-modifiers = ["wheel_backward"]
-execute_on_modifier = true
-name = "下一个标签"
-action = { type = "keys", sequence = ["ctrl", "tab"] }
-
-[[gestures]]
-stroke = []
+stroke = ["E", "S"]
 modifiers = ["left_button_down"]
 execute_on_modifier = true
-name = "新标签"
-action = { type = "keys", sequence = ["ctrl", "t"] }
-
-[[gestures]]
-stroke = []
-modifiers = ["middle_button_down"]
-execute_on_modifier = true
-name = "关闭"
-action = { type = "keys", sequence = ["ctrl", "w"] }
+name = "另存为"
+action = { type = "keys", sequence = ["ctrl", "shift", "s"] }
 
 [[gestures]]
 stroke = ["W", "N", "E"]
 modifiers = ["left_button_down"]
+execute_on_modifier = true
 name = "强制刷新"
-action = { type = "keys", sequence = ["ctrl", "shift", "r"] }
-
-[[gestures]]
-stroke = []
-modifiers = ["wheel_forward"]
-trigger = "middle"
-name = "上个标签"
-action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+action = { type = "keys", sequence = ["ctrl", "f5"] }
 
 [[gestures]]
 stroke = []
@@ -285,29 +206,46 @@ name = "下个标签"
 action = { type = "keys", sequence = ["ctrl", "tab"] }
 
 [[gestures]]
-stroke = ["E"]
-trigger = "middle"
-name = "下一首"
-action = { type = "keys", sequence = ["ctrl", "alt", "right"] }
-
-[[gestures]]
 stroke = ["W"]
-trigger = "middle"
-name = "上一首"
-action = { type = "keys", sequence = ["ctrl", "alt", "left"] }
-
-[[gestures]]
-stroke = ["N", "W"]
 name = "上一个标签"
-action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+action = { type = "keys", sequence = ["shift", "ctrl", "tab"] }
 
 [[gestures]]
-stroke = ["N", "E"]
+stroke = ["E"]
 name = "下一个标签"
 action = { type = "keys", sequence = ["ctrl", "tab"] }
 
 [[gestures]]
-stroke = ["N", "E", "N"]
+stroke = []
+modifiers = ["wheel_forward"]
+trigger = "middle"
+name = "上个标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = ["left_button_down"]
+trigger = "x1"
+execute_on_modifier = true
+name = "暂停"
+action = { type = "keys", sequence = ["media_play_pause"] }
+
+[[gestures]]
+stroke = ["N", "E"]
+trigger = "x1"
+name = "下一首"
+action = { type = "keys", sequence = ["media_next_track"] }
+
+[[gestures]]
+stroke = ["N", "W"]
+trigger = "x1"
+name = "上一首"
+action = { type = "keys", sequence = ["media_prev_track"] }
+
+[[gestures]]
+stroke = ["N", "E"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
 name = "窗口置顶"
 action = { type = "window", op = "top_most" }
 
@@ -322,6 +260,32 @@ stroke = ["W"]
 trigger = "x1"
 name = "上一个桌面"
 action = { type = "keys", sequence = ["ctrl", "win", "left"] }
+
+[[gestures]]
+stroke = ["N", "E", "N"]
+name = "窗口置顶"
+action = { type = "window", op = "top_most" }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = ["middle_button_down"]
+execute_on_modifier = true
+name = "重置缩放"
+action = { type = "keys", sequence = ["ctrl", "0"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["wheel_forward"]
+execute_on_modifier = true
+name = "输入法切换"
+action = { type = "keys", sequence = ["win", "space"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["wheel_backward"]
+execute_on_modifier = true
+name = "输入法切换"
+action = { type = "keys", sequence = ["win", "space"] }
 
 [[gestures]]
 stroke = ["N"]
@@ -339,109 +303,143 @@ action = { type = "keys", sequence = ["ctrl", "oem_minus"] }
 
 [[gestures]]
 stroke = ["N"]
-modifiers = ["middle_button_down"]
-execute_on_modifier = true
-name = "重置缩放"
-action = { type = "keys", sequence = ["ctrl", "0"] }
-
-# ── cmd.exe：控制台窗口的系统菜单与关闭 ──────────────────
+trigger = "x1"
+name = "全屏"
+action = { type = "keys", sequence = ["f11"] }
 
 [[gestures]]
-stroke = ["S", "E"]
-name = "关闭"
-app = { path = 'C:\Windows\System32\cmd.exe' }
-action = { type = "window", op = "close" }
+stroke = ["N", "E", "S"]
+name = "主页"
+action = { type = "keys", sequence = ["alt", "home"] }
 
 [[gestures]]
-stroke = []
-modifiers = ["middle_button_down"]
-name = "关闭"
-app = { path = 'C:\Windows\System32\cmd.exe' }
-action = { type = "window", op = "close" }
+stroke = ["N", "E"]
+name = "重做"
+action = { type = "keys", sequence = ["ctrl", "shift", "z"] }
+
+[[gestures]]
+stroke = ["E", "W"]
+name = "Del"
+action = { type = "keys", sequence = ["delete"] }
 
 [[gestures]]
 stroke = ["S", "W"]
-name = "Quit"
-app = { path = 'C:\Windows\System32\cmd.exe' }
-action = { type = "window", op = "close" }
+modifiers = ["left_button_down"]
+trigger = "x1"
+execute_on_modifier = true
+name = "Ctrl+Enter"
+action = { type = "keys", sequence = ["ctrl", "enter"] }
+
+[[gestures]]
+stroke = ["S", "N"]
+name = "全选"
+action = { type = "keys", sequence = ["ctrl", "a"] }
 
 [[gestures]]
 stroke = []
-modifiers = ["left_button_down"]
+modifiers = ["wheel_forward"]
+trigger = "x1"
 execute_on_modifier = true
-name = "标记"
-app = { path = 'C:\Windows\System32\cmd.exe' }
-action = { type = "keys", sequence = ["alt", "space", "e", "k"] }
-
-[[gestures]]
-stroke = ["N"]
-name = "复制"
-app = { path = 'C:\Windows\System32\cmd.exe' }
-action = { type = "keys", sequence = ["alt", "space", "e", "y"] }
-
-[[gestures]]
-stroke = ["S"]
-name = "粘贴"
-app = { path = 'C:\Windows\System32\cmd.exe' }
-action = { type = "keys", sequence = ["alt", "space", "e", "p"] }
-
-# ── dllhost.exe「图片查看」：翻页与关闭 ──────────────────
+name = "Page Up"
+action = { type = "keys", sequence = ["pageup"] }
 
 [[gestures]]
 stroke = []
 modifiers = ["wheel_backward"]
+trigger = "x1"
 execute_on_modifier = true
-name = "下一张"
-app = { path = 'C:\Windows\System32\dllhost.exe' }
-action = { type = "keys", sequence = ["right"] }
+name = "Page Down"
+action = { type = "keys", sequence = ["pagedown"] }
+
+[[gestures]]
+stroke = ["S"]
+trigger = "x1"
+name = "符号表情"
+action = { type = "keys", sequence = ["win", "oem_period"] }
+
+[[gestures]]
+stroke = ["NE"]
+trigger = "x1"
+name = "任务视图"
+action = { type = "keys", sequence = ["win", "tab"] }
+
+[[gestures]]
+stroke = ["S", "N"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "全复制"
+action = { type = "keys", sequence = [["ctrl", "a"], ["ctrl", "c"]] }
+
+[[gestures]]
+stroke = ["E", "N"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "复制地址"
+action = { type = "keys", sequence = [["ctrl", "l"], ["ctrl", "c"]] }
+
+[[gestures]]
+stroke = ["W", "N"]
+trigger = "x1"
+name = "上移到"
+action = { type = "keys", sequence = ["alt", "up"] }
+
+[[gestures]]
+stroke = ["E", "N", "S"]
+name = "粘贴到地址栏"
+action = { type = "keys", sequence = [["ctrl", "l"], ["ctrl", "v"]] }
+
+[[gestures]]
+stroke = ["W", "S"]
+trigger = "x1"
+name = "属性"
+action = { type = "keys", sequence = ["alt", "enter"] }
+
+[[gestures]]
+stroke = ["SE"]
+trigger = "x1"
+name = "日历"
+action = { type = "keys", sequence = ["alt", "win", "d"] }
 
 [[gestures]]
 stroke = []
 modifiers = ["wheel_forward"]
 execute_on_modifier = true
-name = "上一张"
-app = { path = 'C:\Windows\System32\dllhost.exe' }
-action = { type = "keys", sequence = ["left"] }
-
-[[gestures]]
-stroke = ["S", "E"]
-name = "关闭"
-app = { path = 'C:\Windows\System32\dllhost.exe' }
-action = { type = "keys", sequence = ["alt", "f4"] }
+name = "放大"
+action = { type = "keys", sequence = ["ctrl", "oem_plus"] }
 
 [[gestures]]
 stroke = []
-modifiers = ["middle_button_down"]
+modifiers = ["wheel_backward"]
 execute_on_modifier = true
-name = "关闭"
-app = { path = 'C:\Windows\System32\dllhost.exe' }
-action = { type = "keys", sequence = ["alt", "f4"] }
+name = "缩小"
+action = { type = "keys", sequence = ["ctrl", "oem_minus"] }
 
 [[gestures]]
-stroke = ["E"]
-name = "→"
-app = { path = 'C:\Windows\System32\dllhost.exe' }
-action = { type = "keys", sequence = ["right"] }
+stroke = ["N", "S"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "查找"
+action = { type = "keys", sequence = ["ctrl", "f"] }
 
 [[gestures]]
-stroke = ["W"]
-name = "←"
-app = { path = 'C:\Windows\System32\dllhost.exe' }
-action = { type = "keys", sequence = ["left"] }
-
-# ── explorer.exe「文件管理器」：新窗口与重命名 ────────────
+stroke = ["E", "W"]
+trigger = "x1"
+name = "预览窗格"
+action = { type = "keys", sequence = ["alt", "p"] }
 
 [[gestures]]
-stroke = ["E", "S"]
-name = "新窗口"
-app = { path = 'C:\Windows\explorer.exe' }
-action = { type = "keys", sequence = ["ctrl", "n"] }
+stroke = []
+modifiers = ["x1"]
+execute_on_modifier = true
+name = "文件"
+action = { type = "keys", sequence = ["win", "e"] }
 
 [[gestures]]
-stroke = ["E", "N", "W"]
-name = "重命名"
-app = { path = 'C:\Windows\explorer.exe' }
-action = { type = "keys", sequence = ["f2"] }
+stroke = ["NE"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "窗口排列"
+action = { type = "keys", sequence = ["win", "z"] }
 "#;
 
 /// 安全空配置：没有任何手势、触发角或摩擦边动作，用于配置损坏/读取失败时不执行未预期动作。
@@ -449,7 +447,7 @@ pub fn empty_config() -> Config {
     Config::from_toml("# 配置无法读取或解析时的安全空配置：不加载任何手势、触发角或摩擦边动作\n").expect("空配置必须能解析")
 }
 
-/// 出厂默认配置：全局 52 条手势加三个应用专属共 14 条，触发角 4 个与左/右摩擦边。
+/// 出厂默认配置：67 条通用全局手势，安全边角动作及独立轨迹配色。
 pub fn default_config() -> Config {
     Config::from_toml(DEFAULT_CONFIG).expect("内置默认配置必须能解析")
 }
@@ -473,24 +471,13 @@ mod tests {
             .map(|rule| rule.action.clone())
     }
 
-    fn scoped_to(config: &Config, file: &str) -> usize {
-        config
-            .gestures
-            .iter()
-            .filter(|rule| rule.app.as_ref().and_then(|app| app.path.as_deref()) == Some(file))
-            .count()
-    }
-
     #[test]
-    fn the_library_has_the_wgestures_factory_shape() {
+    fn the_library_has_only_general_gestures() {
         let config = default_config();
-        let scoped = config.gestures.iter().filter(|rule| rule.app.is_some()).count();
-        assert_eq!(config.gestures.len(), 66);
-        assert_eq!(config.gestures.len() - scoped, 52);
-        assert_eq!(scoped, 14);
-        assert_eq!(scoped_to(&config, "C:\\Windows\\System32\\cmd.exe"), 6);
-        assert_eq!(scoped_to(&config, "C:\\Windows\\System32\\dllhost.exe"), 6);
-        assert_eq!(scoped_to(&config, "C:\\Windows\\explorer.exe"), 2);
+        assert_eq!(config.gestures.len(), 67);
+        assert!(config.scenes.is_empty());
+        assert!(config.gestures.iter().all(|rule| rule.app.is_none() && rule.scene.is_none()));
+        assert!(config.gestures.iter().all(|rule| !matches!(rule.action, Action::Shell { .. } | Action::Launch { .. } | Action::SendText { .. })));
     }
 
     #[test]
@@ -585,11 +572,11 @@ mod tests {
     }
 
     #[test]
-    fn the_global_gestures_keep_their_wgestures_behaviour() {
+    fn common_gestures_follow_the_new_defaults() {
         let config = default_config();
         assert_eq!(
             lookup(&config, &[W]),
-            Some(Action::Keys { sequence: KeySequence::Chord(vec!["alt".into(), "left".into()]) })
+            Some(Action::Keys { sequence: KeySequence::Chord(vec!["shift".into(), "ctrl".into(), "tab".into()]) })
         );
         assert_eq!(
             lookup(&config, &[S, E]),
@@ -608,29 +595,12 @@ mod tests {
     }
 
     #[test]
-    fn an_app_rule_wins_over_the_global_one_for_the_same_stroke() {
-        let config = default_config();
-        let cmd = WindowInfo {
-            path: Some("C:\\Windows\\System32\\cmd.exe".into()),
-            process: Some("cmd.exe".into()),
-            ..Default::default()
-        };
-        // 全局的「下再右」是 Ctrl+W；cmd 里是关窗口
-        let rule = config.lookup(&[S, E], &[], TriggerKey::Right, &cmd).unwrap();
-        assert_eq!(rule.action, Action::Window { op: WindowOp::Close });
-        assert_eq!(rule.name.as_deref(), Some("关闭"));
-        // 上：cmd 里是系统菜单的复制（Alt+空格、E、Y），全局是 Ctrl+C
-        let copy = config.lookup(&[N], &[], TriggerKey::Right, &cmd).unwrap();
-        assert_eq!(
-            copy.action,
-            Action::Keys { sequence: KeySequence::Chord(vec!["alt".into(), "space".into(), "e".into(), "y".into()]) }
-        );
-        // 别的程序照旧走全局
-        let other = WindowInfo { process: Some("notepad.exe".into()), ..Default::default() };
-        assert_eq!(
-            config.lookup(&[N], &[], TriggerKey::Right, &other).unwrap().action,
-            Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".into(), "c".into()]) }
-        );
+    fn the_factory_trail_colors_distinguish_buttons() {
+        let display = default_config().display;
+        assert_eq!(display.path_color_right, [39, 217, 248, 255]);
+        assert_eq!(display.path_color_middle, [45, 221, 0, 255]);
+        assert_eq!(display.path_color_x, [255, 128, 64, 255]);
+        assert_eq!(display.path_color_unrecognized, [102, 121, 153, 255]);
     }
 
     #[test]

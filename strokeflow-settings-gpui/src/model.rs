@@ -2731,10 +2731,10 @@ action = { type = "send_text", text = "你好" }
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("missing.toml");
         let config = load(Some(&path)).expect("不存在的副本路径按出厂默认读取");
-        assert_eq!(config.gestures.len(), 66);
-        assert_eq!(config.scenes.len(), 3);
+        assert_eq!(config.gestures.len(), 67);
+        assert!(config.scenes.is_empty());
         assert!(config.gestures.iter().all(|rule| rule.app.is_none()));
-        assert_eq!(config.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 14);
+        assert_eq!(config.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 0);
         assert!(settings::validate(&config).is_ok());
         // 保存后再读必须一致（首次打开和再次打开不会一个 0 场景一个 3 场景）
         settings::save_to(&path, &config).unwrap();

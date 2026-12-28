@@ -278,8 +278,23 @@ unsafe fn run(commands: Receiver<DrawCmd>, display: DisplayConfig) {
                 }
             }
         }
+        // WS_EX_TOPMOST only chooses the topmost band, not the relative order
+        // inside that band. Reassert the visible trail above other topmost
+        // windows, then the hint above the trail, without stealing focus.
+        for hwnd in visible_overlay_order(trail_window, layer.is_some(), hint.hwnd, hint.visible).into_iter().flatten() {
+            raise_overlay(hwnd);
+        }
         drain_messages();
     }
+}
+
+fn visible_overlay_order<T: Copy>(trail: T, trail_visible: bool, hint: T, hint_visible: bool) -> [Option<T>; 2] {
+    [trail_visible.then_some(trail), hint_visible.then_some(hint)]
+}
+
+unsafe fn raise_overlay(hwnd: HWND) {
+    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 /// 把自上次绘制以来新增的轨迹画进位图并整窗贴一次；位图装不下新包围盒就重建并整条重画。
@@ -814,6 +829,14 @@ fn premultiplied(pixel: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visible_layers_are_raised_trail_first_then_hint() {
+        assert_eq!(super::visible_overlay_order(1, true, 2, true), [Some(1), Some(2)]);
+        assert_eq!(super::visible_overlay_order(1, false, 2, true), [None, Some(2)]);
+        assert_eq!(super::visible_overlay_order(1, true, 2, false), [Some(1), None]);
+        assert_eq!(super::visible_overlay_order(1, false, 2, false), [None, None]);
+    }
+
     use super::*;
 
     #[test]

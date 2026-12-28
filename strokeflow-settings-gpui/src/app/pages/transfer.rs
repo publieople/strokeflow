@@ -11,6 +11,14 @@ impl AppShell {
             Err(_) => (self.draft.saved.general.auto_start, self.draft.saved.general.auto_start_elevated),
         };
 
+        let view_defaults = view.clone();
+        content = content.child(self.page_card(cx)
+            .child(self.card_heading("恢复默认配置", "恢复手势、场景、识别参数、轨迹颜色、边角与通用设置；保留本机开机自启。", cx))
+            .child(Button::new("transfer-defaults").small().label("预览出厂默认…").on_click(move |_, _window, cx| {
+                view_defaults.update(cx, |this, cx| this.transfer_default_preview(cx));
+            }))
+            .child(self.hint_line("预览后使用下方「确认应用」；原文件先备份，未保存草稿会额外确认。", cx)));
+
         // 导入
         let mut import_card = self
             .page_card(cx)
