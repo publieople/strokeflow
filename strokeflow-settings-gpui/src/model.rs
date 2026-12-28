@@ -1849,7 +1849,7 @@ impl Draft {
         self.refresh();
     }
 
-    /// 恢复默认手势库（66 条与默认场景），只改草稿，保留当前选项/显示/通用设置；保存前可放弃还原。
+    /// 恢复当前平台默认手势库（手势与场景），只改草稿，保留当前选项/显示/通用设置；保存前可放弃还原。
     pub fn restore_default_gestures(&mut self) {
         let defaults = settings::default_config();
         self.config.gestures = defaults.gestures;
@@ -2731,12 +2731,16 @@ action = { type = "send_text", text = "你好" }
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("missing.toml");
         let config = load(Some(&path)).expect("不存在的副本路径按出厂默认读取");
-        assert_eq!(config.gestures.len(), 67);
-        assert!(config.scenes.is_empty());
-        assert!(config.gestures.iter().all(|rule| rule.app.is_none()));
-        assert_eq!(config.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 0);
+        assert_eq!(config, settings::default_config());
+        #[cfg(windows)]
+        {
+            assert_eq!(config.gestures.len(), 89);
+            assert_eq!(config.scenes.len(), 6);
+            assert!(config.gestures.iter().all(|rule| rule.app.is_none()));
+            assert_eq!(config.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 22);
+        }
         assert!(settings::validate(&config).is_ok());
-        // 保存后再读必须一致（首次打开和再次打开不会一个 0 场景一个 3 场景）
+        // 保存后再读必须一致（首次打开和再次打开的场景数量保持一致）
         settings::save_to(&path, &config).unwrap();
         let reopened = load(Some(&path)).unwrap();
         assert_eq!(reopened, config);

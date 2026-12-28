@@ -137,6 +137,11 @@ mod tests {
         std::fs::write(&path, &original).unwrap();
         let preview = factory_preview();
         assert!(preview.issues.is_empty());
+        #[cfg(windows)]
+        {
+            assert_eq!(preview.config.scenes.len(), 6);
+            assert_eq!(preview.config.gestures.iter().filter(|r| r.scene.is_some()).count(), 22);
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         apply_import(&path, &preview).unwrap();
         assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), original);

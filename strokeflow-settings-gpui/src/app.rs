@@ -8350,7 +8350,7 @@ impl AppShell {
                     .gap_3()
                     .child(div().text_lg().font_semibold().child("恢复默认手势"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "会把当前手势和场景替换为默认的 66 条手势与 3 个默认场景；选项、显示和通用设置不变。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
+                        "会把当前手势和场景替换为当前平台的默认手势和场景；选项、显示和通用设置不变。确认后只写入草稿，底栏「保存」才落盘，仍可点「放弃修改」还原。",
                     ))
                     .child(
                         div()
@@ -8402,7 +8402,7 @@ impl AppShell {
                     .gap_3()
                     .child(div().text_lg().font_semibold().child("用默认配置覆盖损坏的配置？"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "会先核对配置文件是否仍与故障时一致；如果期间被外部修改或无法读取，不会覆盖。损坏原件会另存为不重名的 config.toml.conflict-*，已有 config.toml.bak 保持原样。确认后写入出厂默认配置：66 条手势、3 个默认场景、4 个触发角与左/右摩擦边；上/下摩擦边默认什么也不做。默认配置不改变已登记的开机自启选项。如检测到可用的 config.toml.bak，建议先取消并从备份恢复。",
+                        "会先核对配置文件是否仍与故障时一致；如果期间被外部修改或无法读取，不会覆盖。损坏原件会另存为不重名的 config.toml.conflict-*，已有 config.toml.bak 保持原样。确认后写入出厂默认配置（当前平台的默认手势、场景及边角设置）。默认配置不改变已登记的开机自启选项。如检测到可用的 config.toml.bak，建议先取消并从备份恢复。",
                     ))
                     .child(
                         div()

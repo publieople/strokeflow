@@ -4,7 +4,7 @@
 
 use crate::config::{Config, GestureRule};
 
-pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置：67 条通用全局手势，无个人路径或应用专属操作。
+pub const DEFAULT_CONFIG: &str = r#"# strokeflow 出厂默认配置：67 条全局手势、22 条常用应用场景手势，无个人路径或命令。
 # 方向：N 上、S 下、W 左、E 右，以及 NE / SE / SW / NW。
 [recognizer]
 
@@ -440,6 +440,190 @@ modifiers = ["left_button_down"]
 execute_on_modifier = true
 name = "窗口排列"
 action = { type = "keys", sequence = ["win", "z"] }
+
+# 常用 Windows 应用场景：仅使用进程文件名与标准快捷键。
+# 专属手势优先于同轨迹全局手势；未命中时仍使用全局规则。
+
+[[scenes]]
+id = "explorer"
+name = "文件资源管理器"
+match = [{ process = "explorer.exe" }]
+
+[[gestures]]
+scene = "explorer"
+stroke = ["E", "S"]
+name = "新窗口"
+action = { type = "keys", sequence = ["ctrl", "n"] }
+
+[[gestures]]
+scene = "explorer"
+stroke = ["E", "N", "W"]
+name = "重命名"
+action = { type = "keys", sequence = ["f2"] }
+
+[[gestures]]
+scene = "explorer"
+stroke = ["E", "W"]
+trigger = "x1"
+name = "预览窗格"
+action = { type = "keys", sequence = ["alt", "p"] }
+
+[[gestures]]
+scene = "explorer"
+stroke = []
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "新标签"
+action = { type = "keys", sequence = ["ctrl", "t"] }
+
+[[scenes]]
+id = "browsers"
+name = "浏览器"
+match = [{ process = "msedge.exe" }, { process = "chrome.exe" }, { process = "firefox.exe" }, { process = "brave.exe" }, { process = "vivaldi.exe" }, { process = "ego.exe" }]
+
+[[gestures]]
+scene = "browsers"
+stroke = []
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "新标签"
+action = { type = "keys", sequence = ["ctrl", "t"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = ["N", "S"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "页面查找"
+action = { type = "keys", sequence = ["ctrl", "f"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = ["N", "W"]
+name = "恢复标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "t"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = ["N", "E"]
+name = "历史记录"
+action = { type = "keys", sequence = ["ctrl", "h"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = ["E", "N"]
+name = "地址栏"
+action = { type = "keys", sequence = ["ctrl", "l"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = []
+modifiers = ["wheel_forward"]
+execute_on_modifier = true
+name = "放大"
+action = { type = "keys", sequence = ["ctrl", "oem_plus"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = []
+modifiers = ["wheel_backward"]
+execute_on_modifier = true
+name = "缩小"
+action = { type = "keys", sequence = ["ctrl", "oem_minus"] }
+
+[[gestures]]
+scene = "browsers"
+stroke = ["N"]
+modifiers = ["middle_button_down"]
+execute_on_modifier = true
+name = "重置缩放"
+action = { type = "keys", sequence = ["ctrl", "0"] }
+
+[[scenes]]
+id = "windowsterminal"
+name = "Windows Terminal"
+match = [{ process = "windowsterminal.exe" }]
+
+[[gestures]]
+scene = "windowsterminal"
+stroke = []
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "新标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "t"] }
+
+[[gestures]]
+scene = "windowsterminal"
+stroke = ["S", "E"]
+name = "关闭窗格或标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "w"] }
+
+[[gestures]]
+scene = "windowsterminal"
+stroke = ["S", "N"]
+name = "全选"
+action = { type = "keys", sequence = ["ctrl", "shift", "a"] }
+
+[[gestures]]
+scene = "windowsterminal"
+stroke = ["N"]
+name = "复制"
+action = { type = "keys", sequence = ["ctrl", "shift", "c"] }
+
+[[gestures]]
+scene = "windowsterminal"
+stroke = ["S"]
+name = "粘贴"
+action = { type = "keys", sequence = ["ctrl", "shift", "v"] }
+
+[[scenes]]
+id = "code"
+name = "Visual Studio Code"
+match = [{ process = "code.exe" }, { process = "Code - Insiders.exe" }]
+
+[[gestures]]
+scene = "code"
+stroke = []
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "新建文件"
+action = { type = "keys", sequence = ["ctrl", "n"] }
+
+[[gestures]]
+scene = "code"
+stroke = ["N", "E"]
+name = "重做"
+action = { type = "keys", sequence = ["ctrl", "y"] }
+
+[[scenes]]
+id = "notepad"
+name = "记事本"
+match = [{ process = "notepad.exe" }]
+
+[[gestures]]
+scene = "notepad"
+stroke = ["N", "S"]
+name = "查找"
+action = { type = "keys", sequence = ["ctrl", "f"] }
+
+[[gestures]]
+scene = "notepad"
+stroke = ["N", "S"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+name = "替换"
+action = { type = "keys", sequence = ["ctrl", "h"] }
+
+[[scenes]]
+id = "excel"
+name = "Excel"
+match = [{ process = "excel.exe" }]
+
+[[gestures]]
+scene = "excel"
+stroke = ["N", "E"]
+name = "重做"
+action = { type = "keys", sequence = ["ctrl", "y"] }
 "#;
 
 /// 安全空配置：没有任何手势、触发角或摩擦边动作，用于配置损坏/读取失败时不执行未预期动作。
@@ -447,7 +631,7 @@ pub fn empty_config() -> Config {
     Config::from_toml("# 配置无法读取或解析时的安全空配置：不加载任何手势、触发角或摩擦边动作\n").expect("空配置必须能解析")
 }
 
-/// 出厂默认配置：67 条通用全局手势，安全边角动作及独立轨迹配色。
+/// 出厂默认配置：67 条全局手势、22 条应用场景手势、安全边角动作及独立轨迹配色。
 pub fn default_config() -> Config {
     Config::from_toml(DEFAULT_CONFIG).expect("内置默认配置必须能解析")
 }
@@ -472,11 +656,16 @@ mod tests {
     }
 
     #[test]
-    fn the_library_has_only_general_gestures() {
+    fn the_library_has_only_portable_gestures() {
         let config = default_config();
-        assert_eq!(config.gestures.len(), 67);
-        assert!(config.scenes.is_empty());
-        assert!(config.gestures.iter().all(|rule| rule.app.is_none() && rule.scene.is_none()));
+        assert_eq!(config.gestures.len(), 89);
+        assert_eq!(config.scenes.len(), 6);
+        assert_eq!(config.gestures.iter().filter(|rule| rule.scene.is_none()).count(), 67);
+        assert!(config.gestures.iter().all(|rule| rule.app.is_none()));
+        for scene in &config.scenes {
+            assert!(scene.enabled && !scene.matches.is_empty());
+            assert!(scene.matches.iter().all(|app| app.process.is_some() && app.path.is_none() && app.title.is_none() && app.app_id.is_none()));
+        }
         assert!(config.gestures.iter().all(|rule| !matches!(rule.action, Action::Shell { .. } | Action::Launch { .. } | Action::SendText { .. })));
     }
 
@@ -566,9 +755,38 @@ mod tests {
             assert!(rule.name.as_deref().is_some_and(|name| !name.is_empty()), "第 {} 条没有名字", index + 1);
             assert!(rule.enabled, "第 {} 条默认应当启用", index + 1);
             assert!(!rule.stroke.is_empty() || !rule.modifiers.is_empty(), "第 {} 条既没有方向也没有修饰键", index + 1);
-            let key = format!("{:?}|{}|{:?}|{:?}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke, rule.app);
+            let key = format!("{:?}|{}|{:?}|{:?}|{:?}", rule.trigger, modifier_mask(&rule.modifiers), rule.stroke, rule.app, rule.scene);
             assert!(seen.insert(key), "第 {} 条与前面某条完全相同", index + 1);
         }
+    }
+
+    #[test]
+    fn scene_rules_override_globally_only_in_matching_apps() {
+        let mut config = default_config();
+        let mut processes = HashSet::new();
+        for scene in &config.scenes {
+            let rules: Vec<_> = config.gestures.iter().filter(|r| r.scene.as_ref() == Some(&scene.id)).collect();
+            assert!(!rules.is_empty());
+            for app in &scene.matches {
+                let process = app.process.as_ref().unwrap().to_uppercase();
+                assert!(processes.insert(process.clone()), "overlapping scene process {process}");
+                let window = WindowInfo { process: Some(process), ..Default::default() };
+                for rule in &rules {
+                    assert_eq!(config.lookup(&rule.stroke, &rule.modifiers, rule.trigger, &window), Some(*rule));
+                    let other = WindowInfo { process: Some("unrelated.exe".into()), ..Default::default() };
+                    let global = config.gestures.iter().find(|g| g.scene.is_none() && g.stroke == rule.stroke && modifier_mask(&g.modifiers) == modifier_mask(&rule.modifiers) && g.trigger == rule.trigger);
+                    assert_eq!(config.lookup(&rule.stroke, &rule.modifiers, rule.trigger, &other), global);
+                }
+                // A global gesture that is not overridden still works in every scene.
+                assert!(matches!(config.lookup(&[NE], &[], TriggerKey::Right, &window).unwrap().action, Action::Window { op: WindowOp::Maximize }));
+            }
+        }
+        let terminal = WindowInfo { process: Some("WindowsTerminal.exe".into()), ..Default::default() };
+        assert_eq!(config.lookup(&[N], &[], TriggerKey::Right, &terminal).unwrap().action,
+            Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".into(), "shift".into(), "c".into()]) });
+        config.scenes.iter_mut().find(|s| s.id == "windowsterminal").unwrap().enabled = false;
+        assert_eq!(config.lookup(&[N], &[], TriggerKey::Right, &terminal).unwrap().action,
+            Action::Keys { sequence: KeySequence::Chord(vec!["ctrl".into(), "c".into()]) });
     }
 
     #[test]

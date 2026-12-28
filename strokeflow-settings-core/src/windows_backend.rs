@@ -1180,7 +1180,7 @@ action = { type = "task_switcher" }
     #[test]
     fn the_factory_library_passes_validation() {
         let config = gesture_core::defaults::default_config();
-        assert_eq!(config.gestures.len(), 67);
+        assert_eq!(config.gestures.len(), 89);
         validate(&config).unwrap();
     }
 

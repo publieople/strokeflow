@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn the_default_config_is_the_full_factory_library() {
         let config = defaults();
-        assert_eq!(config.gestures.len(), 67);
+        assert_eq!(config.gestures.len(), 89);
         assert_eq!(
             lookup(&config, &[W]),
             Some(Action::Keys {
@@ -180,10 +180,10 @@ mod tests {
         assert!(!path.exists());
         let first = load_or_create_at(&path);
         assert_eq!(first, defaults());
-        // 首次创建立刻就是场景形式：66 条规则、3 个场景，和重开与界面一致
-        assert_eq!(first.gestures.len(), 67);
-        assert!(first.scenes.is_empty());
-        assert_eq!(first.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 0);
+        // 首次创建立刻就是场景形式：89 条规则、6 个场景，和重开与界面一致
+        assert_eq!(first.gestures.len(), 89);
+        assert_eq!(first.scenes.len(), 6);
+        assert_eq!(first.gestures.iter().filter(|rule| rule.scene.is_some()).count(), 22);
         assert!(first.gestures.iter().all(|rule| rule.app.is_none()));
         // 安全默认值：出厂摩擦边上/下什么也不做，不自动锁屏/关机
         assert!(first.rub_edges.top.is_none());
@@ -205,8 +205,8 @@ mod tests {
         let second = load_or_create_at(&path);
         assert_ne!(second, defaults());
         assert_eq!(second.gestures[0].stroke, vec![NW]);
-        assert_eq!(second.gestures.len(), 67);
-        assert!(second.scenes.is_empty());
+        assert_eq!(second.gestures.len(), 89);
+        assert_eq!(second.scenes.len(), 6);
 
         // 旧文件里的显式按应用规则保持原样加载：不自动并进多匹配场景、不扩权也不换模式
         let legacy = r#"
