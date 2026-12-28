@@ -1,13 +1,20 @@
-# strokeflow v0.2.2 发布说明
+# strokeflow v0.2.3 发布说明
 
 strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包，以及 Linux x86_64 发行归档。
 
 ## 下载文件
 
-- `strokeflow-gpui-v0.2.2-x64.zip`：Windows 便携包。
-- `strokeflow-gpui-setup-v0.2.2-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
-- `strokeflow-linux-v0.2.2-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
+- `strokeflow-gpui-v0.2.3-x64.zip`：Windows 便携包。
+- `strokeflow-gpui-setup-v0.2.3-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
+- `strokeflow-linux-v0.2.3-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
 - `SHA256SUMS`：CI 生成的 Windows 与 Linux 产物校验和。
+
+## 0.2.3 更新
+
+- Windows 出厂默认配置包含 67 条全局手势、22 条应用手势，覆盖文件资源管理器、浏览器、Windows Terminal、Visual Studio Code、记事本和 Excel；场景规则优先，未匹配时回退到全局规则。
+- 右键、中键、侧键和未识别状态采用不同轨迹颜色；默认配置只影响首次运行或主动恢复，升级不覆盖个人配置。
+- 导入导出页新增完整恢复出厂配置：预览、确认、自动备份，保留已保存的开机自启选项。
+- 修复普通置顶窗口遮挡手势轨迹；保持覆盖层不抢焦点。实际鼠标手感、特殊系统窗口及 UAC 界面仍需真人复测。
 
 ## 0.2.2 更新
 
@@ -40,7 +47,7 @@ strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本�
 
 - 新界面、主题切换与折叠菜单已通过隔离截图和无头 UI 测试验证，仍建议按 `docs/manual-checklist.md` 实机检查真实键鼠、托盘、UAC 与安装升级流程。
 - 发布资产无代码签名；`SHA256SUMS` 与资产同源，只能发现传输损坏或中途替换，不能替代发布账号与 CI 安全。
-- 当前仅提供 Windows（x64）构建目标。
+- 当前提供 Windows x64 与 Linux x86_64 发行包。
 
 ---
 
