@@ -1,20 +1,10 @@
 //! 首次生成配置时使用的 Linux + niri 默认模板。
 //!
-//! 基于 `gesture_core::defaults::default_config()` 做行为等价改写：
-//! - 只改 Windows 专属按键/命令（alt+f4、win+d、taskkill、dir、alt+space 菜单键等），
-//!   其余手势轨迹与修饰键保持和跨平台默认一致，方便对照文档与设置页。
-//! - 原本写死 `C:\Windows\...` 路径的应用规则改挂到 Linux 场景（Scene）：
-//!   终端、看图、文件管理器。场景规则优先级（rank 1）高于全局（rank 0），
-//!   因此终端里的「复制/粘贴」会变成 `ctrl+shift+c/v` 而不是向 shell 发 SIGINT。
-//!
-//! 本模块只在 `config_file` 首次创建 `config.toml` 时调用，绝不覆盖已有配置。
+//! Linux 独立维护既有 66 条手势和 3 个场景，不跟随 Windows 默认库变化。
+//! 本模块只在首次生成配置或主动恢复默认时使用，不覆盖已有配置。
 
 use gesture_core::action::{Action, KeySequence, WindowOp};
-use gesture_core::config::{AppRule, Config, GestureRule, Scene, ScreenAction};
-
-const TERMINAL_SCENE_ID: &str = "linux-terminals";
-const VIEWER_SCENE_ID: &str = "linux-image-viewers";
-const FILE_MANAGER_SCENE_ID: &str = "linux-file-managers";
+use gesture_core::config::Config;
 
 /// 开始菜单动作：优先本机已装的 Noctalia，再退回常见 Wayland 启动器。
 const LAUNCHER_COMMAND: &str = "if command -v noctalia >/dev/null 2>&1; then noctalia msg panel-toggle launcher; elif command -v fuzzel >/dev/null 2>&1; then fuzzel; elif command -v rofi >/dev/null 2>&1; then rofi -show drun; fi";
@@ -87,116 +77,10 @@ pub fn adapt_action(action: &Action) -> Action {
     }
 }
 
-fn scene_matches(app_ids: &[&str], processes: &[&str]) -> Vec<AppRule> {
-    let mut rules: Vec<AppRule> = Vec::new();
-    for value in app_ids {
-        let mut entry = AppRule { path: None, process: None, app_id: None, title: None };
-        entry.app_id = Some((*value).to_string());
-        rules.push(entry);
-    }
-    for value in processes {
-        let mut entry = AppRule { path: None, process: None, app_id: None, title: None };
-        entry.process = Some((*value).to_string());
-        rules.push(entry);
-    }
-    rules
-}
-
-fn scene(id: &str, name: &str, app_ids: &[&str], processes: &[&str]) -> Scene {
-    Scene {
-        id: id.to_string(),
-        name: name.to_string(),
-        enabled: true,
-        matches: scene_matches(app_ids, processes),
-    }
-}
-
-fn app_scene() -> Vec<Scene> {
-    vec![
-        scene(
-            TERMINAL_SCENE_ID,
-            "终端",
-            &[
-                "com.mitchellh.ghostty", "ghostty", "foot", "alacritty", "Alacritty", "kitty",
-                "org.kde.konsole", "konsole", "org.gnome.Console", "kgx", "Ptyxis",
-                "wezterm", "org.wezfurlong.wezterm", "xterm", "tilix", "st",
-            ],
-            &[
-                "ghostty", "foot", "alacritty", "kitty", "konsole", "kgx", "ptyxis",
-                "wezterm-gui", "xterm", "tilix",
-            ],
-        ),
-        scene(
-            VIEWER_SCENE_ID,
-            "看图",
-            &[
-                "loupe", "org.gnome.Loupe", "eog", "org.gnome.Eye", "gwenview",
-                "org.kde.gwenview", "ristretto", "feh", "imv", "xviewer", "qview",
-                "nomacs", "sxiv", "nsxiv",
-            ],
-            &[
-                "loupe", "eog", "gwenview", "ristretto", "feh", "imv", "xviewer",
-                "qview", "nomacs", "sxiv", "nsxiv",
-            ],
-        ),
-        scene(
-            FILE_MANAGER_SCENE_ID,
-            "文件管理器",
-            &[
-                "dolphin", "org.kde.dolphin", "nautilus", "org.gnome.Nautilus", "nemo",
-                "thunar", "Thunar", "pcmanfm", "caja", "krusader",
-            ],
-            &[
-                "dolphin", "nautilus", "nemo", "thunar", "pcmanfm", "caja", "krusader",
-            ],
-        ),
-    ]
-}
-
-fn adapt_rule(rule: &mut GestureRule) {
-    rule.action = adapt_action(&rule.action);
-    let Some(app) = &rule.app else { return };
-    let path = app.path.as_deref().unwrap_or("").to_ascii_lowercase();
-    let scene = if path.ends_with("cmd.exe") {
-        // Windows 控制台里「标记」只是开标记模式；终端下改为直接复制选区。
-        if rule.name.as_deref() == Some("标记") {
-            rule.name = Some("复制".to_string());
-        }
-        TERMINAL_SCENE_ID
-    } else if path.ends_with("dllhost.exe") {
-        VIEWER_SCENE_ID
-    } else if path.ends_with("explorer.exe") {
-        FILE_MANAGER_SCENE_ID
-    } else {
-        return;
-    };
-    rule.app = None;
-    rule.scene = Some(scene.to_string());
-}
-
 /// 生成 Linux + niri 的初始配置（66 条手势 + 3 个 Linux 场景）。
 pub fn linux_default_config() -> Config {
-    let mut config = gesture_core::defaults::default_config();
-    for rule in &mut config.gestures {
-        adapt_rule(rule);
-    }
-    config.hot_corners.left_bottom = adapt_screen_action(config.hot_corners.left_bottom.take());
-    config.hot_corners.left_top = adapt_screen_action(config.hot_corners.left_top.take());
-    config.hot_corners.right_top = adapt_screen_action(config.hot_corners.right_top.take());
-    config.hot_corners.right_bottom = adapt_screen_action(config.hot_corners.right_bottom.take());
-    config.rub_edges.left = adapt_screen_action(config.rub_edges.left.take());
-    config.rub_edges.top = adapt_screen_action(config.rub_edges.top.take());
-    config.rub_edges.right = adapt_screen_action(config.rub_edges.right.take());
-    config.rub_edges.bottom = adapt_screen_action(config.rub_edges.bottom.take());
-    config.scenes = app_scene();
-    config
-}
-
-fn adapt_screen_action(slot: Option<ScreenAction>) -> Option<ScreenAction> {
-    slot.map(|mut item| {
-        item.action = adapt_action(&item.action);
-        item
-    })
+    Config::from_toml(include_str!("default_config.toml"))
+        .expect("内置 Linux 出厂配置必须能够解析")
 }
 
 pub fn linux_default_toml() -> String {
@@ -272,6 +156,11 @@ mod tests {
         let config = linux_default_config();
         assert_eq!(config.gestures.len(), 66);
         assert_eq!(config.scenes.len(), 3);
+        for rule in &config.gestures {
+            assert!(rule.scene.as_ref().is_none_or(|id| config.scenes.iter().any(|scene| &scene.id == id)),
+                "不能携带未定义的 Windows 场景");
+        }
+        assert_eq!(config.display.path_color_right, [47, 91, 255, 255]);
         for rule in &config.gestures {
             let path = rule.app.as_ref().and_then(|a| a.path.as_deref()).unwrap_or("");
             assert!(!path.contains(":\\"), "仍有 Windows 路径规则：{path}");

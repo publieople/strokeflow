@@ -131,7 +131,7 @@ mod tests {
         let first = load_or_create_at(&path);
         assert_eq!(first.state, ConfigLoadState::Created);
         assert!(path.exists());
-        assert_eq!(first.config.gestures.len(), gesture_core::defaults::default_config().gestures.len());
+        assert_eq!(first.config, crate::default_config::linux_default_config());
 
         std::fs::write(&path, "[general]\n").unwrap();
         let second = load_or_create_at(&path);

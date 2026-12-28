@@ -1,0 +1,598 @@
+# Linux + niri 出厂默认配置（v0.2.2 的原生 Linux 默认库）。
+# 与 Windows 默认库独立维护，避免 Windows 快捷键和场景意外覆盖 Linux。
+
+[recognizer]
+min_segment_px = 24.0
+fuzz = 0
+initial_move_px = 4.0
+allow_diagonal = true
+disable_in_fullscreen = false
+enable_windows_key = false
+enable_hot_corners = true
+enable_rub_edges = true
+
+[display]
+show_path_right = false
+show_path_middle = false
+show_path_x1 = false
+show_path_x2 = false
+show_path_unrecognized = true
+path_color_right = [47, 91, 255, 255]
+path_color_middle = [47, 91, 255, 255]
+path_color_x = [47, 91, 255, 255]
+path_color_unrecognized = [47, 91, 255, 255]
+show_gesture_name = true
+gesture_name_position = "bottom_center"
+gesture_name_opacity = 0.85
+fade_out = true
+
+[general]
+pause_resume_hotkey = ["ctrl", "shift", "alt", "w"]
+auto_start = false
+
+[hot_corners]
+left_bottom = { name = "开始", action = { type = "shell", command = "if command -v noctalia >/dev/null 2>&1; then noctalia msg panel-toggle launcher; elif command -v fuzzel >/dev/null 2>&1; then fuzzel; elif command -v rofi >/dev/null 2>&1; then rofi -show drun; fi", show_window = false, auto_set_working_dir = false } }
+left_top = { name = "切换任务", action = { type = "task_switcher" } }
+right_top = { name = "任务视图", action = { type = "window", op = "show_desktop" } }
+right_bottom = { name = "显示桌面", action = { type = "window", op = "show_desktop" } }
+
+[rub_edges]
+left = { name = "控制面板", action = { type = "shell", command = "control", show_window = false, auto_set_working_dir = false } }
+right = { name = "任务管理器", action = { type = "shell", command = "taskmgr", show_window = false, auto_set_working_dir = false } }
+
+[[scenes]]
+id = "linux-terminals"
+name = "终端"
+match = [{ app_id = "com.mitchellh.ghostty" }, { app_id = "ghostty" }, { app_id = "foot" }, { app_id = "alacritty" }, { app_id = "Alacritty" }, { app_id = "kitty" }, { app_id = "org.kde.konsole" }, { app_id = "konsole" }, { app_id = "org.gnome.Console" }, { app_id = "kgx" }, { app_id = "Ptyxis" }, { app_id = "wezterm" }, { app_id = "org.wezfurlong.wezterm" }, { app_id = "xterm" }, { app_id = "tilix" }, { app_id = "st" }, { process = "ghostty" }, { process = "foot" }, { process = "alacritty" }, { process = "kitty" }, { process = "konsole" }, { process = "kgx" }, { process = "ptyxis" }, { process = "wezterm-gui" }, { process = "xterm" }, { process = "tilix" }]
+
+[[scenes]]
+id = "linux-image-viewers"
+name = "看图"
+match = [{ app_id = "loupe" }, { app_id = "org.gnome.Loupe" }, { app_id = "eog" }, { app_id = "org.gnome.Eye" }, { app_id = "gwenview" }, { app_id = "org.kde.gwenview" }, { app_id = "ristretto" }, { app_id = "feh" }, { app_id = "imv" }, { app_id = "xviewer" }, { app_id = "qview" }, { app_id = "nomacs" }, { app_id = "sxiv" }, { app_id = "nsxiv" }, { process = "loupe" }, { process = "eog" }, { process = "gwenview" }, { process = "ristretto" }, { process = "feh" }, { process = "imv" }, { process = "xviewer" }, { process = "qview" }, { process = "nomacs" }, { process = "sxiv" }, { process = "nsxiv" }]
+
+[[scenes]]
+id = "linux-file-managers"
+name = "文件管理器"
+match = [{ app_id = "dolphin" }, { app_id = "org.kde.dolphin" }, { app_id = "nautilus" }, { app_id = "org.gnome.Nautilus" }, { app_id = "nemo" }, { app_id = "thunar" }, { app_id = "Thunar" }, { app_id = "pcmanfm" }, { app_id = "caja" }, { app_id = "krusader" }, { process = "dolphin" }, { process = "nautilus" }, { process = "nemo" }, { process = "thunar" }, { process = "pcmanfm" }, { process = "caja" }, { process = "krusader" }]
+
+[[gestures]]
+stroke = ["N"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "复制"
+action = { type = "keys", sequence = ["ctrl", "c"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "粘贴"
+action = { type = "keys", sequence = ["ctrl", "v"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = false
+name = "粘贴并回车"
+action = { type = "keys", sequence = [["ctrl", "v"], ["enter"]] }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "剪切"
+action = { type = "keys", sequence = ["ctrl", "x"] }
+
+[[gestures]]
+stroke = ["N", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "Web搜索"
+action = { type = "web_search", template = "https://bing.com/search?q={query}" }
+
+[[gestures]]
+stroke = ["S", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "关闭"
+action = { type = "keys", sequence = ["ctrl", "w"] }
+
+[[gestures]]
+stroke = ["S", "W"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "退出"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["S", "W"]
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = false
+name = "强制退出"
+action = { type = "shell", command = "kill -9 %WG_PROCID%", show_window = false, auto_set_working_dir = false }
+
+[[gestures]]
+stroke = ["S", "E", "N", "E", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "撤销"
+action = { type = "keys", sequence = ["ctrl", "z"] }
+
+[[gestures]]
+stroke = ["W", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "退格"
+action = { type = "keys", sequence = ["backspace"] }
+
+[[gestures]]
+stroke = ["W", "E", "W", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "删除"
+action = { type = "keys", sequence = ["delete"] }
+
+[[gestures]]
+stroke = ["NE"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "最大化"
+action = { type = "window", op = "maximize" }
+
+[[gestures]]
+stroke = ["SW"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "最小化"
+action = { type = "window", op = "minimize" }
+
+[[gestures]]
+stroke = ["NE"]
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "全屏"
+action = { type = "keys", sequence = ["f11"] }
+
+[[gestures]]
+stroke = ["NW"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "开始"
+action = { type = "shell", command = "if command -v noctalia >/dev/null 2>&1; then noctalia msg panel-toggle launcher; elif command -v fuzzel >/dev/null 2>&1; then fuzzel; elif command -v rofi >/dev/null 2>&1; then rofi -show drun; fi", show_window = false, auto_set_working_dir = false }
+
+[[gestures]]
+stroke = ["SE"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "切换到桌面"
+action = { type = "window", op = "show_desktop" }
+
+[[gestures]]
+stroke = ["S", "E", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "Enter"
+action = { type = "keys", sequence = ["enter"] }
+
+[[gestures]]
+stroke = ["N", "E", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "静音切换"
+action = { type = "volume", delta = 1 }
+
+[[gestures]]
+stroke = ["N", "E", "S"]
+modifiers = ["wheel_forward"]
+trigger = "right"
+execute_on_modifier = true
+name = "音量"
+action = { type = "volume", delta = 1 }
+
+[[gestures]]
+stroke = ["S", "E", "N", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "下一首"
+action = { type = "keys", sequence = ["media_next"] }
+
+[[gestures]]
+stroke = ["S", "E", "N", "E"]
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "播放/暂停"
+action = { type = "keys", sequence = ["media_play"] }
+
+[[gestures]]
+stroke = ["S", "E", "N", "E"]
+modifiers = ["wheel_backward"]
+trigger = "right"
+execute_on_modifier = true
+name = "下一首"
+action = { type = "keys", sequence = ["media_next"] }
+
+[[gestures]]
+stroke = ["S", "E", "N", "E"]
+modifiers = ["wheel_forward"]
+trigger = "right"
+execute_on_modifier = true
+name = "上一首"
+action = { type = "keys", sequence = ["media_prev"] }
+
+[[gestures]]
+stroke = ["E", "S", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "切换任务"
+action = { type = "task_switcher" }
+
+[[gestures]]
+stroke = ["E", "S", "E"]
+modifiers = ["wheel_forward"]
+trigger = "right"
+execute_on_modifier = true
+name = "任务选择"
+action = { type = "task_switcher" }
+
+[[gestures]]
+stroke = ["E", "S", "E", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "Dir"
+action = { type = "shell", command = "ls -la", show_window = true, auto_set_working_dir = false }
+
+[[gestures]]
+stroke = ["E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "前进"
+action = { type = "keys", sequence = ["alt", "right"] }
+
+[[gestures]]
+stroke = ["W"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "后退"
+action = { type = "keys", sequence = ["alt", "left"] }
+
+[[gestures]]
+stroke = ["E", "N"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "地址栏"
+action = { type = "keys", sequence = ["ctrl", "l"] }
+
+[[gestures]]
+stroke = ["E", "N"]
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = false
+name = "添加书签"
+action = { type = "keys", sequence = ["ctrl", "d"] }
+
+[[gestures]]
+stroke = ["E", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "新标签"
+action = { type = "keys", sequence = ["ctrl", "t"] }
+
+[[gestures]]
+stroke = ["E", "S"]
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "撤销关闭标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "t"] }
+
+[[gestures]]
+stroke = ["W", "N", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "刷新"
+action = { type = "keys", sequence = ["f5"] }
+
+[[gestures]]
+stroke = ["W", "N"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "Home"
+action = { type = "keys", sequence = ["home"] }
+
+[[gestures]]
+stroke = ["W", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "End"
+action = { type = "keys", sequence = ["end"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_forward"]
+trigger = "right"
+execute_on_modifier = true
+name = "上一个标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_backward"]
+trigger = "right"
+execute_on_modifier = true
+name = "下一个标签"
+action = { type = "keys", sequence = ["ctrl", "tab"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "新标签"
+action = { type = "keys", sequence = ["ctrl", "t"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "关闭"
+action = { type = "keys", sequence = ["ctrl", "w"] }
+
+[[gestures]]
+stroke = ["W", "N", "E"]
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = false
+name = "强制刷新"
+action = { type = "keys", sequence = ["ctrl", "shift", "r"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_forward"]
+trigger = "middle"
+execute_on_modifier = false
+name = "上个标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_backward"]
+trigger = "middle"
+execute_on_modifier = false
+name = "下个标签"
+action = { type = "keys", sequence = ["ctrl", "tab"] }
+
+[[gestures]]
+stroke = ["E"]
+modifiers = []
+trigger = "middle"
+execute_on_modifier = false
+name = "下一首"
+action = { type = "keys", sequence = ["media_next"] }
+
+[[gestures]]
+stroke = ["W"]
+modifiers = []
+trigger = "middle"
+execute_on_modifier = false
+name = "上一首"
+action = { type = "keys", sequence = ["media_prev"] }
+
+[[gestures]]
+stroke = ["N", "W"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "上一个标签"
+action = { type = "keys", sequence = ["ctrl", "shift", "tab"] }
+
+[[gestures]]
+stroke = ["N", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "下一个标签"
+action = { type = "keys", sequence = ["ctrl", "tab"] }
+
+[[gestures]]
+stroke = ["N", "E", "N"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "窗口置顶"
+action = { type = "window", op = "top_most" }
+
+[[gestures]]
+stroke = ["E"]
+modifiers = []
+trigger = "x1"
+execute_on_modifier = false
+name = "下一个桌面"
+action = { type = "shell", command = "niri msg action focus-workspace-down", show_window = false, auto_set_working_dir = false }
+
+[[gestures]]
+stroke = ["W"]
+modifiers = []
+trigger = "x1"
+execute_on_modifier = false
+name = "上一个桌面"
+action = { type = "shell", command = "niri msg action focus-workspace-up", show_window = false, auto_set_working_dir = false }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = ["wheel_forward"]
+trigger = "right"
+execute_on_modifier = true
+name = "放大"
+action = { type = "keys", sequence = ["ctrl", "equal"] }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = ["wheel_backward"]
+trigger = "right"
+execute_on_modifier = true
+name = "缩小"
+action = { type = "keys", sequence = ["ctrl", "minus"] }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "重置缩放"
+action = { type = "keys", sequence = ["ctrl", "0"] }
+
+[[gestures]]
+stroke = ["S", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "关闭"
+scene = "linux-terminals"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = []
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = false
+name = "关闭"
+scene = "linux-terminals"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["S", "W"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "Quit"
+scene = "linux-terminals"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = []
+modifiers = ["left_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "复制"
+scene = "linux-terminals"
+action = { type = "keys", sequence = ["ctrl", "shift", "c"] }
+
+[[gestures]]
+stroke = ["N"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "复制"
+scene = "linux-terminals"
+action = { type = "keys", sequence = ["ctrl", "shift", "c"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "粘贴"
+scene = "linux-terminals"
+action = { type = "keys", sequence = ["ctrl", "shift", "v"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_backward"]
+trigger = "right"
+execute_on_modifier = true
+name = "下一张"
+scene = "linux-image-viewers"
+action = { type = "keys", sequence = ["right"] }
+
+[[gestures]]
+stroke = []
+modifiers = ["wheel_forward"]
+trigger = "right"
+execute_on_modifier = true
+name = "上一张"
+scene = "linux-image-viewers"
+action = { type = "keys", sequence = ["left"] }
+
+[[gestures]]
+stroke = ["S", "E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "关闭"
+scene = "linux-image-viewers"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = []
+modifiers = ["middle_button_down"]
+trigger = "right"
+execute_on_modifier = true
+name = "关闭"
+scene = "linux-image-viewers"
+action = { type = "window", op = "close" }
+
+[[gestures]]
+stroke = ["E"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "→"
+scene = "linux-image-viewers"
+action = { type = "keys", sequence = ["right"] }
+
+[[gestures]]
+stroke = ["W"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "←"
+scene = "linux-image-viewers"
+action = { type = "keys", sequence = ["left"] }
+
+[[gestures]]
+stroke = ["E", "S"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "新窗口"
+scene = "linux-file-managers"
+action = { type = "keys", sequence = ["ctrl", "n"] }
+
+[[gestures]]
+stroke = ["E", "N", "W"]
+modifiers = []
+trigger = "right"
+execute_on_modifier = false
+name = "重命名"
+scene = "linux-file-managers"
+action = { type = "keys", sequence = ["f2"] }
