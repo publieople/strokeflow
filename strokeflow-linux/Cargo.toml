@@ -29,6 +29,6 @@ smithay-client-toolkit = { version = "0.19", default-features = false, features 
 calloop = "0.13"
 cairo-rs = "0.20"
 pango = "0.20"
-pangocairo = "0.20"
+pangocairo = "0.22"
 ksni = { version = "0.4", default-features = false, features = ["blocking", "tokio"] }
 png = "0.18"
