@@ -377,6 +377,9 @@ impl Engine {
             if !self.vm.failed() {
                 self.refresh_inputs_if_due(false);
             }
+            // The rescan may have failed while releasing a disconnected button.
+            // Release any remaining grabs before entering poll.
+            self.retire_failed_virtual_mouse();
             let mouse_count = self.mice.len();
             let keyboard_count = self.keyboards.len();
             let mut fds: Vec<libc::pollfd> = Vec::with_capacity(mouse_count + keyboard_count);
@@ -557,18 +560,26 @@ impl Engine {
         }
     }
 
+    fn retire_failed_virtual_mouse(&mut self) {
+        if self.vm.failed() && !self.recovering_uinput {
+            // 先 drop 鼠标抓取，再尽力释放按键并关闭旧虚拟设备。
+            // 即使创建替代设备失败，旧设备也不能继续保持按下状态。
+            self.mice.clear();
+            self.reset_mouse_state();
+            self.vm.retire();
+            self.recovering_uinput = true;
+            self.last_input_scan = Instant::now() - INPUT_SCAN_INTERVAL;
+            eprintln!("strokeflow: 虚拟鼠标写入失败，已解除物理鼠标抓取，等待恢复");
+        }
+    }
+
     fn recover_virtual_mouse_if_due(&mut self) {
         if !self.vm.failed() {
             return;
         }
-        if !self.recovering_uinput {
-            // 先 drop 鼠标抓取，再尝试新虚拟设备；失败期间鼠标由合成器直接接管。
-            self.mice.clear();
-            self.reset_mouse_state();
-            self.recovering_uinput = true;
-            eprintln!("strokeflow: 虚拟鼠标写入失败，已解除物理鼠标抓取，等待恢复");
-            // 首次立即尝试创建，之后最多每秒一次。
-        } else if self.last_input_scan.elapsed() < INPUT_SCAN_INTERVAL {
+        self.retire_failed_virtual_mouse();
+        // 首次立即尝试创建，之后最多每秒一次。
+        if self.last_input_scan.elapsed() < INPUT_SCAN_INTERVAL {
             return;
         }
         self.last_input_scan = Instant::now();
@@ -581,6 +592,10 @@ impl Engine {
     }
 
     fn refresh_inputs_if_due(&mut self, force: bool) {
+        if self.vm.failed() {
+            self.retire_failed_virtual_mouse();
+            return;
+        }
         if !force && self.last_input_scan.elapsed() < INPUT_SCAN_INTERVAL {
             return;
         }
@@ -595,6 +610,10 @@ impl Engine {
         });
         if self.mice.len() != before {
             self.reset_mouse_state();
+            if self.vm.failed() {
+                self.retire_failed_virtual_mouse();
+                return;
+            }
         }
         let before_keyboards = self.keyboards.len();
         self.keyboards.retain(|keyboard| keyboard.is_current());

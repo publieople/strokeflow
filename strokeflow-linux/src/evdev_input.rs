@@ -463,9 +463,37 @@ fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>) -> Discovered {
     Discovered { mice, keyboards, errors }
 }
 
-pub struct VirtualMouse {
-    device: VirtualDevice,
+/// Owns the live output until a failed device is explicitly retired. Keeping
+/// the state separate permits exercising failed writes without opening uinput.
+struct VirtualOutput<T> {
+    device: Option<T>,
     failed: bool,
+}
+
+impl<T> VirtualOutput<T> {
+    fn new(device: T) -> Self {
+        Self { device: Some(device), failed: false }
+    }
+
+    fn emit(&mut self, write: impl FnOnce(&mut T) -> io::Result<()>) -> io::Result<()> {
+        let result = match self.device.as_mut() {
+            Some(device) => write(device),
+            None => Err(io::Error::new(io::ErrorKind::NotConnected, "虚拟鼠标不可用")),
+        };
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn retire(&mut self) {
+        // Closing the old uinput fd unregisters the device, even if its last
+        // button-up write failed and no replacement can be created.
+        self.device = None;
+        self.failed = true;
+    }
+}
+
+pub struct VirtualMouse {
+    output: VirtualOutput<VirtualDevice>,
 }
 
 impl VirtualMouse {
@@ -487,11 +515,15 @@ impl VirtualMouse {
             .with_keys(&keys)?
             .with_relative_axes(&axes)?
             .build()?;
-        Ok(Self { device, failed: false })
+        Ok(Self { output: VirtualOutput::new(device) })
     }
 
     pub(crate) fn failed(&self) -> bool {
-        self.failed
+        self.output.failed
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.output.retire();
     }
 
     /// 发送一批原始事件（不含 SYN_REPORT，emit 会自动补上）。
@@ -504,9 +536,7 @@ impl VirtualMouse {
         if converted.is_empty() {
             return Ok(());
         }
-        let result = self.device.emit(&converted);
-        self.failed |= result.is_err();
-        result
+        self.output.emit(|device| device.emit(&converted))
     }
 
     /// 注入一次完整的按键点击（按下、短暂停顿、松开）。
@@ -632,6 +662,47 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_virtual_output_is_dropped_before_retry_even_when_retry_fails() {
+        use std::cell::Cell;
+        struct FakeDevice<'a> {
+            dropped: &'a Cell<usize>,
+            button_down: bool,
+        }
+        impl Drop for FakeDevice<'_> {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() + 1);
+            }
+        }
+
+        let dropped = Cell::new(0);
+        let mut output = VirtualOutput::new(FakeDevice { dropped: &dropped, button_down: false });
+        output.emit(|device| { device.button_down = true; Ok(()) }).unwrap();
+        assert!(output.emit(|device| {
+            assert!(device.button_down);
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "injected failure"))
+        }).is_err());
+        assert!(output.failed);
+        assert_eq!(dropped.get(), 0);
+        // The best-effort release can fail too. Retire before any retry.
+        assert!(output.emit(|_| Err(io::Error::new(io::ErrorKind::BrokenPipe, "release failed"))).is_err());
+        output.retire();
+        assert_eq!(dropped.get(), 1);
+        assert!(output.failed);
+        for _ in 0..3 {
+            let failed_retry: io::Result<FakeDevice<'_>> = Err(io::Error::new(io::ErrorKind::PermissionDenied, "creation failed"));
+            if let Ok(replacement) = failed_retry {
+                output = VirtualOutput::new(replacement);
+            }
+            assert!(output.failed);
+            assert_eq!(dropped.get(), 1);
+            assert_eq!(output.emit(|_| panic!("retired device must not be written")).unwrap_err().kind(), io::ErrorKind::NotConnected);
+        }
+        output = VirtualOutput::new(FakeDevice { dropped: &dropped, button_down: false });
+        assert!(!output.failed);
+        output.emit(|device| { assert!(!device.button_down); Ok(()) }).unwrap();
     }
 
     #[test]
