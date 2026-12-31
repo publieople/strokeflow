@@ -6,11 +6,13 @@
 //!
 //! 需要当前用户能读 `/dev/input/event*`，见 `packaging/70-strokeflow-input.rules`。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use evdev::{
@@ -23,6 +25,8 @@ pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const SYN_REPORT: u16 = 0x00;
+const SYN_DROPPED: u16 = 0x03;
+
 
 const VIRTUAL_MOUSE_NAME: &str = "strokeflow virtual mouse";
 
@@ -148,12 +152,66 @@ pub fn is_mouse_capability(
         && !has_tool_finger
 }
 
+/// 路径可能在拔插/唤醒时被重新用于另一个 event 节点。比较已打开 fd
+/// 与当前路径的 inode，而不是只依赖 event 编号或设备名。
+fn input_path_is_current(path: &Path, fd: RawFd) -> bool {
+    let opened = match fs::metadata(format!("/proc/self/fd/{fd}")) {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    match fs::metadata(path) {
+        Ok(current) => {
+            opened.dev() == current.dev()
+                && opened.ino() == current.ino()
+                && opened.rdev() == current.rdev()
+        }
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+pub(crate) fn input_poll_failed(revents: libc::c_short) -> bool {
+    revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+}
+
+/// evdev 队列溢出后丢弃所有事件直到下一次 SYN_REPORT。
+/// 此读批中若出现 SYN_DROPPED，前面的半笔也不能执行；同步之后的完整数据可继续使用。
+#[derive(Default)]
+struct InputSync {
+    dropping: bool,
+}
+
+impl InputSync {
+    fn filter(&mut self, events: &mut Vec<RawEvent>) -> bool {
+        if !self.dropping && !events.iter().any(|e| e.type_ == EV_SYN && e.code == SYN_DROPPED) {
+            return false;
+        }
+        let mut lost = false;
+        let mut kept = Vec::new();
+        for event in events.drain(..) {
+            if event.type_ == EV_SYN && event.code == SYN_DROPPED {
+                self.dropping = true;
+                lost = true;
+                kept.clear();
+            } else if self.dropping {
+                if event.type_ == EV_SYN && event.code == SYN_REPORT {
+                    self.dropping = false;
+                }
+            } else {
+                kept.push(event);
+            }
+        }
+        *events = kept;
+        lost
+    }
+}
+
 pub struct PhysicalMouse {
     pub name: String,
     path: PathBuf,
     fd: RawFd,
     device: Device,
     grabbed: bool,
+    sync: InputSync,
 }
 
 impl PhysicalMouse {
@@ -161,8 +219,17 @@ impl PhysicalMouse {
         self.fd
     }
 
-    pub fn read_events(&self, out: &mut Vec<RawEvent>) -> io::Result<()> {
-        read_raw_events(self.fd, out)
+    pub fn read_events(&mut self, out: &mut Vec<RawEvent>) -> io::Result<bool> {
+        read_raw_events(self.fd, out)?;
+        Ok(self.sync.filter(out))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        input_path_is_current(&self.path, self.fd)
     }
 }
 
@@ -182,6 +249,7 @@ impl std::fmt::Debug for PhysicalMouse {
 
 pub struct KeyboardDevice {
     pub name: String,
+    path: PathBuf,
     fd: RawFd,
     device: Device,
 }
@@ -193,6 +261,14 @@ impl KeyboardDevice {
 
     pub fn read_events(&self, out: &mut Vec<RawEvent>) -> io::Result<()> {
         read_raw_events(self.fd, out)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        input_path_is_current(&self.path, self.fd)
     }
 
     pub fn initial_modifiers(&self) -> ModifierTracker {
@@ -218,7 +294,8 @@ impl std::fmt::Debug for KeyboardDevice {
 }
 
 fn read_raw_events(fd: RawFd, out: &mut Vec<RawEvent>) -> io::Result<()> {
-    loop {
+    // 保持单轮读取有界；极高频设备也不能饿死热插拔/退出/IPC。
+    for _ in 0..16 {
         let mut buf: [MaybeUninit<RawInputEvent>; 64] = [MaybeUninit::uninit(); 64];
         let n = unsafe {
             libc::read(
@@ -236,7 +313,10 @@ fn read_raw_events(fd: RawFd, out: &mut Vec<RawEvent>) -> io::Result<()> {
             }
         }
         if n == 0 {
-            break;
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "输入设备已关闭"));
+        }
+        if n as usize % size_of::<RawInputEvent>() != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "输入事件长度不完整"));
         }
         let count = n as usize / size_of::<RawInputEvent>();
         for item in buf.iter().take(count) {
@@ -258,36 +338,44 @@ pub struct Discovered {
 /// 扫描 /dev/input/event*，独占抓取鼠标（EVIOCGRAB）并打开键盘用于修饰键跟踪。
 /// 仅供正式常驻服务调用；自检请用 [`probe_inputs`]。
 pub fn discover_inputs() -> Discovered {
-    scan_inputs(true)
+    discover_new_inputs(&HashSet::new())
+}
+
+/// 只打开尚未持有的设备路径，健康的鼠标保持原 grab，避免每轮抢占或松开鼠标。
+pub(crate) fn discover_new_inputs(opened: &HashSet<PathBuf>) -> Discovered {
+    scan_inputs(true, opened)
 }
 
 /// 只读扫描 /dev/input/event*：绝不执行 EVIOCGRAB，不影响正在使用鼠标的桌面会话。
 pub fn probe_inputs() -> Discovered {
-    scan_inputs(false)
+    scan_inputs(false, &HashSet::new())
 }
 
-fn scan_inputs(grab: bool) -> Discovered {
+fn unopened_event_paths(dir: &Path, opened: &HashSet<PathBuf>) -> io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("event"))
+                && !opened.contains(path)
+        })
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>) -> Discovered {
     let mut mice = Vec::new();
     let mut keyboards = Vec::new();
     let mut errors = Vec::new();
-    let mut paths: Vec<PathBuf> = match fs::read_dir("/dev/input") {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with("event"))
-                    .unwrap_or(false)
-            })
-            .collect(),
+    let paths = match unopened_event_paths(Path::new("/dev/input"), opened) {
+        Ok(paths) => paths,
         Err(error) => {
             errors.push(format!("读取 /dev/input 失败：{error}"));
             return Discovered { mice, keyboards, errors };
         }
     };
-    paths.sort();
-
     for path in paths {
         let mut device = match Device::open(&path) {
             Ok(device) => device,
@@ -358,7 +446,7 @@ fn scan_inputs(grab: bool) -> Discovered {
             match result {
                 Ok(()) => {
                     let fd = device.as_raw_fd();
-                    mice.push(PhysicalMouse { name, path, fd, device, grabbed: grab });
+                    mice.push(PhysicalMouse { name, path, fd, device, grabbed: grab, sync: InputSync::default() });
                 }
                 Err(error) => {
                     errors.push(format!("打开鼠标 {} 失败：{error}", path.display()));
@@ -367,7 +455,7 @@ fn scan_inputs(grab: bool) -> Discovered {
         } else if is_keyboard {
             if device.set_nonblocking(true).is_ok() {
                 let fd = device.as_raw_fd();
-                keyboards.push(KeyboardDevice { name, fd, device });
+                keyboards.push(KeyboardDevice { name, path, fd, device });
             }
         }
     }
@@ -377,6 +465,7 @@ fn scan_inputs(grab: bool) -> Discovered {
 
 pub struct VirtualMouse {
     device: VirtualDevice,
+    failed: bool,
 }
 
 impl VirtualMouse {
@@ -398,7 +487,11 @@ impl VirtualMouse {
             .with_keys(&keys)?
             .with_relative_axes(&axes)?
             .build()?;
-        Ok(Self { device })
+        Ok(Self { device, failed: false })
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
     }
 
     /// 发送一批原始事件（不含 SYN_REPORT，emit 会自动补上）。
@@ -411,7 +504,9 @@ impl VirtualMouse {
         if converted.is_empty() {
             return Ok(());
         }
-        self.device.emit(&converted)
+        let result = self.device.emit(&converted);
+        self.failed |= result.is_err();
+        result
     }
 
     /// 注入一次完整的按键点击（按下、短暂停顿、松开）。
@@ -473,6 +568,86 @@ mod tests {
         assert!(!is_mouse_capability("ydotoold Virtual Device", true, true, false, false, false));
         // 键盘没有 REL_X/Y 和 BTN_LEFT
         assert!(!is_mouse_capability("AT Translated Set 2 keyboard", false, false, false, false, false));
+    }
+
+    #[test]
+    fn sync_loss_discards_old_events_until_report_even_across_reads() {
+        let motion = RawEvent { type_: EV_REL, code: 0, value: 1 };
+        let drop = RawEvent { type_: EV_SYN, code: SYN_DROPPED, value: 0 };
+        let report = RawEvent { type_: EV_SYN, code: SYN_REPORT, value: 0 };
+        let mut sync = InputSync::default();
+        let mut first = vec![motion, drop, motion];
+        assert!(sync.filter(&mut first));
+        assert!(first.is_empty());
+        let mut second = vec![motion, report, motion, report];
+        assert!(!sync.filter(&mut second));
+        assert_eq!(second, vec![motion, report]);
+        assert!(!sync.dropping);
+    }
+
+    #[test]
+    fn replaced_event_path_is_not_the_same_open_device() {
+        let dir = std::env::temp_dir().join(format!(
+            "strokeflow-input-test-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("event7");
+        let replacement = dir.join("replacement");
+        let opened = fs::File::create(&path).unwrap();
+        assert!(input_path_is_current(&path, opened.as_raw_fd()));
+        fs::File::create(&replacement).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(!input_path_is_current(&path, opened.as_raw_fd()));
+        let new_fd = fs::File::open(&path).unwrap();
+        assert!(input_path_is_current(&path, new_fd.as_raw_fd()));
+        fs::remove_file(&path).unwrap();
+        assert!(!input_path_is_current(&path, new_fd.as_raw_fd()));
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn discovery_keeps_healthy_paths_and_recovers_after_last_path_disappears() {
+        let dir = std::env::temp_dir().join(format!(
+            "strokeflow-discovery-test-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let first = dir.join("event7");
+        let next = dir.join("event8");
+        fs::File::create(&first).unwrap();
+        let mut opened = HashSet::from([first.clone()]);
+        assert!(unopened_event_paths(&dir, &opened).unwrap().is_empty());
+        // No physical device remains; the next scan must still be possible.
+        fs::remove_file(&first).unwrap();
+        opened.clear();
+        assert!(unopened_event_paths(&dir, &opened).unwrap().is_empty());
+        fs::File::create(&next).unwrap();
+        assert_eq!(unopened_event_paths(&dir, &opened).unwrap(), vec![next.clone()]);
+        opened.insert(next.clone());
+        assert!(unopened_event_paths(&dir, &opened).unwrap().is_empty());
+        fs::File::create(&first).unwrap();
+        assert_eq!(unopened_event_paths(&dir, &opened).unwrap(), vec![first.clone()]);
+        for path in [first, next] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn input_fault_flags_and_eof_do_not_look_like_idle_input() {
+        assert!(!input_poll_failed(libc::POLLIN));
+        assert!(!input_poll_failed(0));
+        for fault in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL] {
+            assert!(input_poll_failed(fault | libc::POLLIN));
+        }
+
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[1]) };
+        let result = read_raw_events(fds[0], &mut Vec::new());
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

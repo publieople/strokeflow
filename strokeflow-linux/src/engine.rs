@@ -22,7 +22,7 @@ use gesture_core::session::{ModifierOutcome, Outcome, Session};
 use crate::config_file;
 use crate::control::EngineControl;
 use crate::evdev_input::{
-    Discovered, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
+    discover_new_inputs, input_poll_failed, open_virtual_mouse, Discovered, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
     EV_SYN, SYN_REPORT,
 };
 use crate::executor;
@@ -42,6 +42,34 @@ const BTN_RIGHT: u16 = 273;
 const BTN_MIDDLE: u16 = 274;
 const BTN_SIDE: u16 = 275;
 const BTN_EXTRA: u16 = 276;
+const INPUT_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// BOOTTIME 包含系统休眠，MONOTONIC（Rust Instant）不包含。差值跳变表示恢复。
+/// 取两次时钟差，仅在明显跳变（>250ms）时重置；普通调度延迟不会触发。
+fn suspend_offset() -> Option<Duration> {
+    fn clock(id: libc::clockid_t) -> Option<Duration> {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(id, &mut ts) } != 0 {
+            return None;
+        }
+        Some(Duration::new(ts.tv_sec.try_into().ok()?, ts.tv_nsec.try_into().ok()?))
+    }
+    let before = clock(libc::CLOCK_MONOTONIC)?;
+    let boottime = clock(libc::CLOCK_BOOTTIME)?;
+    let after = clock(libc::CLOCK_MONOTONIC)?;
+    if after.saturating_sub(before) > Duration::from_millis(20) {
+        return None;
+    }
+    Some(boottime.saturating_sub(before))
+}
+
+fn resumed(previous: Option<Duration>, now: Option<Duration>) -> bool {
+    match (previous, now) {
+        (Some(old), Some(new)) => new.saturating_sub(old) > Duration::from_millis(250),
+        _ => false,
+    }
+}
+
 
 /// 鼠标按键（除起手键外）在手势中对应的修饰键。
 fn button_modifier(code: u16) -> Option<Modifier> {
@@ -259,6 +287,10 @@ pub struct Engine {
     overlay_pointer_ok: bool,
     overlay_synced_seq: u64,
     input_suspend_until: Option<Instant>,
+    last_input_scan: Instant,
+    suspend_offset: Option<Duration>,
+    last_input_errors: Vec<String>,
+    recovering_uinput: bool,
 }
 
 impl Engine {
@@ -302,12 +334,17 @@ impl Engine {
             overlay_pointer_ok: false,
             overlay_synced_seq: 0,
             input_suspend_until: None,
+            last_input_scan: Instant::now(),
+            suspend_offset: suspend_offset(),
+            last_input_errors: discovered.errors,
+            recovering_uinput: false,
         }
     }
 
     pub fn set_control(&mut self, control: EngineControl) {
         self.paused = control.is_paused();
         self.control = control;
+        self.pause_combo_latched = self.pause_hotkey_pressed();
     }
 
     pub fn set_tray_handle(&mut self, tray: TrayHandle) {
@@ -326,7 +363,7 @@ impl Engine {
         self.keyboards.len()
     }
 
-    /// 阻塞主循环。设备断开导致没有鼠标可读时返回错误。
+    /// 阻塞主循环。没有鼠标时也保留托盘、配置和 IPC，等待热插拔/休眠恢复。
     pub fn run(&mut self) -> Result<(), String> {
         loop {
             if self.control.is_quit_requested() {
@@ -336,6 +373,10 @@ impl Engine {
             self.check_control_signals();
             self.maybe_reload_config();
             self.resume_input_region_if_due();
+            self.recover_virtual_mouse_if_due();
+            if !self.vm.failed() {
+                self.refresh_inputs_if_due(false);
+            }
             let mouse_count = self.mice.len();
             let keyboard_count = self.keyboards.len();
             let mut fds: Vec<libc::pollfd> = Vec::with_capacity(mouse_count + keyboard_count);
@@ -357,6 +398,27 @@ impl Engine {
                     continue;
                 }
                 return Err(format!("poll 失败：{error}"));
+            }
+
+            // 休眠期间可能没有 poll HUP。恢复后先取消旧手势，不把休眠前
+            // 队列里的抬起事件误作一次完整手势执行，再刷新重枚举的设备。
+            let now_offset = suspend_offset();
+            let woke = resumed(self.suspend_offset, now_offset);
+            if now_offset.is_some() {
+                self.suspend_offset = now_offset;
+            }
+            if woke {
+                eprintln!("strokeflow: 检测到休眠恢复，重新检查输入设备");
+                self.reset_mouse_state();
+                // 休眠前的 fd 即使路径/inode 不变也可能失去 grab 或积压事件。
+                // 唤醒时重新打开全部物理设备，正常周期扫描仍不重抓健康设备。
+                self.mice.clear();
+                self.keyboards.clear();
+                if !self.vm.failed() {
+                    self.refresh_inputs_if_due(true);
+                }
+                // fds 是刷新前的索引，下一轮重新构造。
+                continue;
             }
 
             // 先确认录制租约，再分发同一轮到达的鼠标事件。断开时丢弃整笔。
@@ -382,64 +444,82 @@ impl Engine {
             }
             if rc > 0 {
                 let mut dead_mice = Vec::new();
+                let mut mouse_batches = Vec::new();
+                let mut sync_lost = false;
                 for idx in 0..mouse_count {
                     let revents = fds[idx].revents;
                     if revents == 0 {
                         continue;
                     }
+                    if input_poll_failed(revents) {
+                        dead_mice.push(idx);
+                        continue;
+                    }
                     let mut events = Vec::new();
                     match self.mice[idx].read_events(&mut events) {
-                        Ok(()) => {
-                            if revents & (libc::POLLERR | libc::POLLHUP) != 0 && events.is_empty() {
-                                dead_mice.push(idx);
-                            } else {
-                                self.process_mouse_events(&events);
-                            }
+                        Ok(lost) => {
+                            sync_lost |= lost;
+                            mouse_batches.push(events);
                         }
                         Err(error) => {
-                            if error.raw_os_error() == Some(libc::ENODEV) {
-                                dead_mice.push(idx);
-                            } else {
-                                eprintln!("strokeflow: 读取鼠标事件失败（{error}）");
-                            }
+                            eprintln!("strokeflow: 读取鼠标事件失败（{error}）");
+                            dead_mice.push(idx);
                         }
                     }
                 }
+                let mouse_lost = !dead_mice.is_empty();
                 for idx in dead_mice.into_iter().rev() {
-                    self.canceled_trigger = None;
                     let mouse = self.mice.remove(idx);
                     eprintln!("strokeflow: 鼠标已断开：{}", mouse.name);
-                    if self.capture_options().is_some() {
-                        self.abort_current_gesture();
-                        if let Some(server) = &mut self.capture {
-                            server.close();
+                }
+                if mouse_lost || sync_lost {
+                    self.reset_mouse_state();
+                }
+                // 同轮有设备失联时不执行可能属于失联前半笔的其它设备事件。
+                if !mouse_lost && !sync_lost {
+                    for events in mouse_batches {
+                        if self.vm.failed() {
+                            break;
                         }
-                    } else {
-                        self.finish_gesture();
-                    }
-                    if let Some(up) = self.native_drag.release() {
-                        self.send_uinput_events(&[up], "鼠标断开后释放拖拽按键失败");
+                        self.process_mouse_events(&events);
                     }
                 }
 
+                let mut dead_keyboards = Vec::new();
+                let mut modifiers_changed = false;
                 for offset in 0..keyboard_count {
                     let revents = fds[mouse_count + offset].revents;
                     if revents == 0 {
                         continue;
                     }
+                    if input_poll_failed(revents) {
+                        dead_keyboards.push(offset);
+                        continue;
+                    }
                     let mut events = Vec::new();
-                    if self.keyboards[offset].read_events(&mut events).is_ok()
-                        && self.current.is_some()
-                        && events.iter().any(|e| e.type_ == EV_KEY && crate::evdev_input::is_modifier_key(e.code))
-                    {
-                        // 重新查询所有设备，避免只松开一侧 Ctrl 时清掉另一侧的状态。
-                        let keys = self.keyboard_modifiers();
-                        if let Some(active) = &mut self.current {
-                            active.session.update_keyboard(keys);
-                        }
-                        self.update_overlay();
+                    match self.keyboards[offset].read_events(&mut events) {
+                        Ok(()) => modifiers_changed |= events.iter().any(|e| {
+                            e.type_ == EV_KEY && crate::evdev_input::is_modifier_key(e.code)
+                        }),
+                        Err(_) => dead_keyboards.push(offset),
                     }
                 }
+                let keyboard_lost = !dead_keyboards.is_empty();
+                for idx in dead_keyboards.into_iter().rev() {
+                    let keyboard = self.keyboards.remove(idx);
+                    eprintln!("strokeflow: 修饰键设备已断开：{}", keyboard.name);
+                }
+                if (mouse_lost || keyboard_lost) && !self.vm.failed() {
+                    self.refresh_inputs_if_due(true);
+                }
+                if modifiers_changed || keyboard_lost {
+                    // 查询全部剩余设备，避免丢失修饰键的抬起事件。
+                    self.refresh_current_modifiers();
+                }
+            }
+            // 转发写失败时立即放开物理鼠标，避免软件仍运行但系统光标被吞掉。
+            if self.vm.failed() {
+                self.recover_virtual_mouse_if_due();
             }
             self.check_pause_hotkey();
             if self.overlay_tracking && self.apply_overlay_sample() {
@@ -447,9 +527,98 @@ impl Engine {
             }
             self.resume_input_region_if_due();
 
-            if self.mice.is_empty() {
-                return Err("所有鼠标设备都已断开".to_string());
+        }
+    }
+
+    fn reset_mouse_state(&mut self) {
+        // 断开不是正常抬起，不能 finish_gesture 执行任何动作。
+        self.abort_current_gesture();
+        self.canceled_trigger = None;
+        self.last_wheel_modifier = None;
+        let _ = self.native_drag.release();
+        if let Some(server) = &mut self.capture {
+            server.close();
+        }
+        // uinput 的物理按下可能已转发，但断开的设备再也不会给出抬起。
+        // 释放整个已经声明给虚拟鼠标的按键范围；重复抬起由 input core 忽略。
+        let ups = (0x100..=0x11f).map(|code| RawEvent {
+            type_: EV_KEY, code, value: 0,
+        }).collect::<Vec<_>>();
+        self.send_uinput_events(&ups, "恢复输入时释放鼠标按键失败");
+    }
+
+    fn refresh_current_modifiers(&mut self) {
+        if self.current.is_some() {
+            let keys = self.keyboard_modifiers();
+            if let Some(active) = &mut self.current {
+                active.session.update_keyboard(keys);
             }
+            self.update_overlay();
+        }
+    }
+
+    fn recover_virtual_mouse_if_due(&mut self) {
+        if !self.vm.failed() {
+            return;
+        }
+        if !self.recovering_uinput {
+            // 先 drop 鼠标抓取，再尝试新虚拟设备；失败期间鼠标由合成器直接接管。
+            self.mice.clear();
+            self.reset_mouse_state();
+            self.recovering_uinput = true;
+            eprintln!("strokeflow: 虚拟鼠标写入失败，已解除物理鼠标抓取，等待恢复");
+            // 首次立即尝试创建，之后最多每秒一次。
+        } else if self.last_input_scan.elapsed() < INPUT_SCAN_INTERVAL {
+            return;
+        }
+        self.last_input_scan = Instant::now();
+        if let Ok(mouse) = open_virtual_mouse() {
+            self.vm = mouse;
+            self.recovering_uinput = false;
+            eprintln!("strokeflow: 虚拟鼠标已恢复");
+            self.refresh_inputs_if_due(true);
+        }
+    }
+
+    fn refresh_inputs_if_due(&mut self, force: bool) {
+        if !force && self.last_input_scan.elapsed() < INPUT_SCAN_INTERVAL {
+            return;
+        }
+        self.last_input_scan = Instant::now();
+        let before = self.mice.len();
+        self.mice.retain(|mouse| {
+            let alive = mouse.is_current();
+            if !alive {
+                eprintln!("strokeflow: 鼠标节点已更换：{}", mouse.name);
+            }
+            alive
+        });
+        if self.mice.len() != before {
+            self.reset_mouse_state();
+        }
+        let before_keyboards = self.keyboards.len();
+        self.keyboards.retain(|keyboard| keyboard.is_current());
+
+        let opened = self.mice.iter().map(|device| device.path().to_path_buf())
+            .chain(self.keyboards.iter().map(|device| device.path().to_path_buf()))
+            .collect();
+        let new = discover_new_inputs(&opened);
+        if new.errors != self.last_input_errors {
+            for error in &new.errors {
+                eprintln!("strokeflow: 设备警告：{error}");
+            }
+            self.last_input_errors = new.errors;
+        }
+        let keyboard_changed = self.keyboards.len() != before_keyboards || !new.keyboards.is_empty();
+        for mouse in &new.mice {
+            eprintln!("strokeflow: 已连接鼠标：{}", mouse.name);
+        }
+        self.mice.extend(new.mice);
+        self.keyboards.extend(new.keyboards);
+        if keyboard_changed {
+            // 重新枚举时已经按住的组合键不是一次新的按下，避免意外切到暂停状态。
+            self.pause_combo_latched = self.pause_hotkey_pressed();
+            self.refresh_current_modifiers();
         }
     }
 
@@ -463,17 +632,18 @@ impl Engine {
         modifiers
     }
 
-    fn check_pause_hotkey(&mut self) {
+    fn pause_hotkey_pressed(&self) -> bool {
         let groups = match hotkey_evdev_groups(&self.config.general.pause_resume_hotkey) {
             Some(groups) if !groups.is_empty() => groups,
-            _ => {
-                self.pause_combo_latched = false;
-                return;
-            }
+            _ => return false,
         };
-        let pressed = hotkey_groups_satisfied(&groups, |code| {
+        hotkey_groups_satisfied(&groups, |code| {
             self.keyboards.iter().any(|kb| kb.is_key_pressed(code))
-        });
+        })
+    }
+
+    fn check_pause_hotkey(&mut self) {
+        let pressed = self.pause_hotkey_pressed();
         if pressed && !self.pause_combo_latched {
             self.pause_combo_latched = true;
             self.apply_paused(!self.paused, "暂停热键");
@@ -583,6 +753,9 @@ impl Engine {
         let mut moved = false;
 
         for event in packet {
+            if self.vm.failed() {
+                break;
+            }
             match (event.type_, event.code) {
                 (EV_REL, REL_X) | (EV_REL, REL_Y) => {
                     let drag = self.current.as_mut().and_then(|active| {
@@ -949,7 +1122,7 @@ impl Engine {
         let Active { mut session, config, target, window_id, trigger, .. } = active;
         // 同一次 poll 可能先收到鼠标抬起，再处理键盘队列。
         session.update_keyboard(self.keyboard_modifiers());
-        let mut session = match session {
+        let session = match session {
             Track::Capture(pen) => {
                 self.clear_overlay();
                 self.last_wheel_modifier = None;
@@ -1359,6 +1532,16 @@ mod tests {
         assert_eq!(forward.len(), 10, "手势期间移动事件必须全部转发给虚拟鼠标");
         assert_eq!(session.stroke(), &[gesture_core::direction::Direction::N]);
         assert!(motion_delta(REL_WHEEL, 1) == (0.0, 0.0));
+    }
+
+    #[test]
+    fn resume_detection_uses_suspend_time_not_monotonic_elapsed() {
+        let base = Duration::from_secs(30);
+        assert!(!resumed(None, Some(base)));
+        assert!(!resumed(Some(base), None));
+        assert!(!resumed(Some(base), Some(base + Duration::from_millis(20))));
+        assert!(!resumed(Some(base), Some(base - Duration::from_millis(1))));
+        assert!(resumed(Some(base), Some(base + Duration::from_secs(90))));
     }
 
     #[test]
