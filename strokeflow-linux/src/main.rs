@@ -173,8 +173,8 @@ fn run(with_tray: bool) -> i32 {
         }
         Ok(None) => 0,
         Err(error) => {
-            eprintln!("strokeflow: 单实例锁不可用（{error}），继续启动");
-            run_inner(with_tray)
+            eprintln!("strokeflow: 单实例锁不可用（{error}），为避免重复抓取鼠标，取消启动");
+            1
         }
     }
 }
@@ -195,11 +195,7 @@ fn acquire_instance_lock() -> std::io::Result<Option<std::fs::File>> {
     match acquire_instance_lock_at(&path)? {
         Some(file) => Ok(Some(file)),
         None => {
-            let info = std::fs::read_to_string(&path).unwrap_or_default();
-            eprintln!(
-                "strokeflow: 已有实例在运行（{}），跳过重复启动。如需重启请先结束旧实例。",
-                info.trim()
-            );
+            eprintln!("strokeflow: 已有实例在运行，跳过重复启动。如需重启请先结束旧实例。");
             Ok(None)
         }
     }
@@ -208,16 +204,30 @@ fn acquire_instance_lock() -> std::io::Result<Option<std::fs::File>> {
 #[cfg(target_os = "linux")]
 fn acquire_instance_lock_at(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
 
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if ret != 0 {
-        return Ok(None);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "单实例锁不是当前用户的普通文件"));
+    }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::WouldBlock => return Ok(None),
+            std::io::ErrorKind::Interrupted => continue,
+            _ => return Err(error),
+        }
     }
     file.seek(SeekFrom::Start(0))?;
     file.set_len(0)?;
@@ -249,8 +259,7 @@ fn run_inner(with_tray: bool) -> i32 {
         eprintln!("strokeflow: {line}");
     }
     if discovered.mice.is_empty() {
-        eprintln!("strokeflow: 没有可抓取的鼠标，退出。\n{}", permission_help());
-        return 1;
+        eprintln!("strokeflow: 暂无可抓取的鼠标，等待设备连接。\n{}", permission_help());
     }
     for error in &discovered.errors {
         eprintln!("strokeflow: 设备警告：{error}");
@@ -452,6 +461,25 @@ fn main() {
 #[cfg(all(target_os = "linux", test))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_lock_rejects_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "strokeflow-lock-symlink-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("lock");
+        std::fs::write(&target, "keep this").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(acquire_instance_lock_at(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep this");
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn instance_lock_blocks_second_holder_and_recovers_after_drop() {
