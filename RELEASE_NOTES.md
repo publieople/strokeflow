@@ -1,13 +1,20 @@
-# strokeflow v0.2.3 发布说明
+# strokeflow v0.2.4 发布说明
 
 strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包，以及 Linux x86_64 发行归档。
 
 ## 下载文件
 
-- `strokeflow-gpui-v0.2.3-x64.zip`：Windows 便携包。
-- `strokeflow-gpui-setup-v0.2.3-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
-- `strokeflow-linux-v0.2.3-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
+- `strokeflow-gpui-v0.2.4-x64.zip`：Windows 便携包。
+- `strokeflow-gpui-setup-v0.2.4-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
+- `strokeflow-linux-v0.2.4-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
 - `SHA256SUMS`：CI 生成的 Windows 与 Linux 产物校验和。
+
+## 0.2.4 更新
+
+- Linux：休眠唤醒后重新连接输入设备，鼠标全部断开也保持软件运行，插回设备后自动恢复。
+- Linux：取消设备断开或事件同步丢失时的未完成手势，释放虚拟按键，避免误执行或卡住。
+- Linux：虚拟鼠标写入失败时解除物理鼠标抓取并销毁失效设备，后台重试恢复；单实例锁不可用时不重复启动。
+- 保持已有个人配置与开机自启设置；Windows 功能不变。实际合盖唤醒仍需在目标设备验证。
 
 ## 0.2.3 更新
 
