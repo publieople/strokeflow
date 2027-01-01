@@ -22,7 +22,7 @@ use gesture_core::session::{ModifierOutcome, Outcome, Session};
 use crate::config_file;
 use crate::control::EngineControl;
 use crate::evdev_input::{
-    discover_new_inputs, input_poll_failed, open_virtual_mouse, Discovered, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
+    discover_new_inputs, input_poll_failed, open_virtual_mouse, Discovered, IgnoredInputs, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
     EV_SYN, SYN_REPORT,
 };
 use crate::executor;
@@ -112,6 +112,28 @@ fn apply_motion_event(pointer: &mut Point, forward: &mut Vec<RawEvent>, event: &
     pointer.y += dy;
     forward.push(*event);
     true
+}
+
+fn idle_motion_delta(packet: &[RawEvent]) -> Option<(f64, f64)> {
+    if packet.is_empty() {
+        return None;
+    }
+    let mut delta = (0.0, 0.0);
+    for event in packet {
+        if event.type_ != EV_REL || !matches!(event.code, REL_X | REL_Y) || event.value == 0 {
+            // Zero, buttons, scroll and other axes retain the existing path.
+            return None;
+        }
+        let (dx, dy) = motion_delta(event.code, event.value);
+        delta.0 += dx;
+        delta.1 += dy;
+    }
+    Some(delta)
+}
+
+fn keyboard_state_may_have_changed(events: &[RawEvent]) -> bool {
+    // Includes non-modifier keys (custom pause hotkey) and sync-loss markers.
+    !events.is_empty()
 }
 
 /// 手势名在屏幕上的左上角坐标。覆盖层拿不到文字实际宽度，这里按字符估算。
@@ -290,6 +312,7 @@ pub struct Engine {
     last_input_scan: Instant,
     suspend_offset: Option<Duration>,
     last_input_errors: Vec<String>,
+    ignored_inputs: IgnoredInputs,
     recovering_uinput: bool,
 }
 
@@ -337,6 +360,7 @@ impl Engine {
             last_input_scan: Instant::now(),
             suspend_offset: suspend_offset(),
             last_input_errors: discovered.errors,
+            ignored_inputs: discovered.ignored,
             recovering_uinput: false,
         }
     }
@@ -371,14 +395,11 @@ impl Engine {
                 return Ok(());
             }
             self.check_control_signals();
-            self.maybe_reload_config();
             self.resume_input_region_if_due();
             self.recover_virtual_mouse_if_due();
-            if !self.vm.failed() {
-                self.refresh_inputs_if_due(false);
-            }
-            // The rescan may have failed while releasing a disconnected button.
-            // Release any remaining grabs before entering poll.
+            // When healthy, poll and forward already queued input first;
+            // periodic discovery and configuration I/O are deferred until
+            // after dispatch. Recover a failed device before entering poll.
             self.retire_failed_virtual_mouse();
             let mouse_count = self.mice.len();
             let keyboard_count = self.keyboards.len();
@@ -417,6 +438,8 @@ impl Engine {
                 // 唤醒时重新打开全部物理设备，正常周期扫描仍不重抓健康设备。
                 self.mice.clear();
                 self.keyboards.clear();
+                // Re-evaluate even ignored devices after resume.
+                self.ignored_inputs.clear();
                 if !self.vm.failed() {
                     self.refresh_inputs_if_due(true);
                 }
@@ -445,6 +468,7 @@ impl Engine {
                     self.abort_current_gesture();
                 }
             }
+            let mut keyboard_state_changed = false;
             if rc > 0 {
                 let mut dead_mice = Vec::new();
                 let mut mouse_batches = Vec::new();
@@ -501,9 +525,12 @@ impl Engine {
                     }
                     let mut events = Vec::new();
                     match self.keyboards[offset].read_events(&mut events) {
-                        Ok(()) => modifiers_changed |= events.iter().any(|e| {
-                            e.type_ == EV_KEY && crate::evdev_input::is_modifier_key(e.code)
-                        }),
+                        Ok(()) => {
+                            keyboard_state_changed |= keyboard_state_may_have_changed(&events);
+                            modifiers_changed |= events.iter().any(|e| {
+                                e.type_ == EV_KEY && crate::evdev_input::is_modifier_key(e.code)
+                            });
+                        },
                         Err(_) => dead_keyboards.push(offset),
                     }
                 }
@@ -524,18 +551,29 @@ impl Engine {
             if self.vm.failed() {
                 self.recover_virtual_mouse_if_due();
             }
-            self.check_pause_hotkey();
+            // Motion-only polls must not issue keyboard ioctls. A keyboard
+            // read (including a sync-loss marker), hotplug and config changes
+            // still reconcile the actual kernel state.
+            if keyboard_state_changed {
+                self.check_pause_hotkey();
+            }
             if self.overlay_tracking && self.apply_overlay_sample() {
                 self.update_overlay();
             }
             self.resume_input_region_if_due();
-
+            self.maybe_reload_config();
+            if !self.vm.failed() {
+                self.refresh_inputs_if_due(false);
+            }
         }
     }
 
     fn reset_mouse_state(&mut self) {
         // 断开不是正常抬起，不能 finish_gesture 执行任何动作。
         self.abort_current_gesture();
+        for mouse in &mut self.mice {
+            mouse.discard_partial_frame();
+        }
         self.canceled_trigger = None;
         self.last_wheel_modifier = None;
         let _ = self.native_drag.release();
@@ -621,7 +659,8 @@ impl Engine {
         let opened = self.mice.iter().map(|device| device.path().to_path_buf())
             .chain(self.keyboards.iter().map(|device| device.path().to_path_buf()))
             .collect();
-        let new = discover_new_inputs(&opened);
+        let new = discover_new_inputs(&opened, std::mem::take(&mut self.ignored_inputs));
+        self.ignored_inputs = new.ignored;
         if new.errors != self.last_input_errors {
             for error in &new.errors {
                 eprintln!("strokeflow: 设备警告：{error}");
@@ -656,9 +695,11 @@ impl Engine {
             Some(groups) if !groups.is_empty() => groups,
             _ => return false,
         };
-        hotkey_groups_satisfied(&groups, |code| {
-            self.keyboards.iter().any(|kb| kb.is_key_pressed(code))
-        })
+        let mut matched = vec![false; groups.len()];
+        for keyboard in &self.keyboards {
+            keyboard.mark_hotkey_groups(&groups, &mut matched);
+        }
+        matched.iter().all(|value| *value)
     }
 
     fn check_pause_hotkey(&mut self) {
@@ -751,9 +792,9 @@ impl Engine {
             }
             packet.push(*event);
         }
-        if !packet.is_empty() {
-            self.process_mouse_packet(&packet);
-        }
+        // Per-device input framing retains an incomplete tail across reads.
+        // Never synthesize a SYN_REPORT for a partial input frame.
+        debug_assert!(packet.is_empty());
     }
 
     fn capture_options(&self) -> Option<&crate::capture::Options> {
@@ -767,6 +808,20 @@ impl Engine {
             }
             self.send_uinput_events(packet, "暂停状态下转发鼠标事件失败");
             return;
+        }
+        if self.current.is_none() && !self.overlay_tracking {
+            if let Some((dx, dy)) = idle_motion_delta(packet) {
+                self.pointer.x += dx;
+                self.pointer.y += dy;
+                // No gesture lookup, pointer-overlay synchronization or extra
+                // forwarding buffer on the ordinary motion path. Keep one
+                // uinput emission (kernel timestamp + SYN_REPORT) per frame.
+                self.send_uinput_events(packet, "转发鼠标事件失败");
+                if self.overlay_content {
+                    self.clear_overlay();
+                }
+                return;
+            }
         }
         let mut forward: Vec<RawEvent> = Vec::with_capacity(packet.len());
         let mut moved = false;
@@ -1269,6 +1324,8 @@ impl Engine {
         }
         self.config_mtime = modified;
         self.control.set_reload_failed(false);
+        // A newly configured hotkey that is already held is not a new press.
+        self.pause_combo_latched = self.pause_hotkey_pressed();
         self.refresh_tray();
         eprintln!("strokeflow: 已重新加载配置 {}", path.display());
     }
@@ -1369,6 +1426,7 @@ fn hotkey_evdev_groups(hotkey: &[String]) -> Option<Vec<Vec<u16>>> {
     Some(groups)
 }
 
+#[cfg(test)]
 fn hotkey_groups_satisfied(groups: &[Vec<u16>], mut is_pressed: impl FnMut(u16) -> bool) -> bool {
     !groups.is_empty() && groups.iter().all(|group| group.iter().any(|&code| is_pressed(code)))
 }
@@ -1431,6 +1489,31 @@ pub fn diagnose_permissions(discovered: &Discovered) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_motion_fast_path_only_accepts_unmodified_xy() {
+        let x = RawEvent { type_: EV_REL, code: REL_X, value: 3 };
+        let y = RawEvent { type_: EV_REL, code: REL_Y, value: -4 };
+        assert_eq!(idle_motion_delta(&[x, y, x]), Some((6.0, -4.0)));
+        assert_eq!(idle_motion_delta(&[]), None);
+        assert_eq!(idle_motion_delta(&[RawEvent { value: 0, ..x }]), None);
+        for other in [
+            RawEvent { type_: EV_KEY, code: BTN_RIGHT, value: 1 },
+            RawEvent { type_: EV_REL, code: REL_WHEEL, value: 1 },
+            RawEvent { type_: EV_SYN, code: SYN_REPORT, value: 0 },
+        ] {
+            assert_eq!(idle_motion_delta(&[x, other, y]), None);
+        }
+    }
+
+    #[test]
+    fn mouse_only_poll_does_not_trigger_keyboard_query() {
+        assert!(!keyboard_state_may_have_changed(&[]));
+        // A custom non-modifier pause key and a synchronization marker both
+        // require reading the current configured hotkey state.
+        assert!(keyboard_state_may_have_changed(&[RawEvent { type_: EV_KEY, code: 17, value: 1 }]));
+        assert!(keyboard_state_may_have_changed(&[RawEvent { type_: EV_SYN, code: 3, value: 0 }]));
+    }
 
     #[test]
     fn capture_transition_cancels_an_in_progress_gesture() {
