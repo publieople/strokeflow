@@ -43,6 +43,8 @@ struct Current {
     last: Point,
     /// 已经送给覆盖层的（手势名，是否识别出规则），用来避免重复发送
     shown: Option<(Option<String>, bool)>,
+    pause_epoch: u64,
+    takeover_started: bool,
 }
 
 pub fn spawn(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
@@ -55,8 +57,17 @@ pub fn spawn(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>)
 fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
     let mut current: Option<Current> = None;
     for event in input {
+        // A gesture already being processed is invalid after any pause transition,
+        // even if the user has resumed before its queued release arrives.
+        if current.as_ref().is_some_and(|active| !gesture_action_allowed(
+            active.pause_epoch, hook::is_paused(), hook::pause_epoch(),
+        )) {
+            cancel_current(&mut current, &draw);
+        }
         match event {
             InputEvent::Down { point, trigger, modifiers, window } => {
+                let pause_epoch = hook::pause_epoch();
+                if hook::is_paused() { continue; }
                 // 起手时取配置快照：这一笔从头到尾都用它，中途重载不会打断
                 let config = Arc::clone(&shared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).config);
                 let target = HWND(window as *mut c_void);
@@ -68,14 +79,19 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                     window_info::describe(target),
                     window_info::screen_width_at(point.x as i32, point.y as i32),
                 );
-                let mut active = Current { session, config, target, start: point, last: point, shown: None };
+                let mut active = Current { session, config, target, start: point, last: point, shown: None, pause_epoch, takeover_started: false };
                 let _ = draw.send(DrawCmd::Begin(point));
                 update_label(&mut active, &draw);
                 current = Some(active);
             }
             InputEvent::Modifier { modifier } => {
                 let Some(active) = current.as_mut() else { continue };
-                match active.session.modifier_event(modifier, &active.config) {
+                let outcome = active.session.modifier_event(modifier, &active.config);
+                if !gesture_action_allowed(active.pause_epoch, hook::is_paused(), hook::pause_epoch()) {
+                    cancel_current(&mut current, &draw);
+                    continue;
+                }
+                match outcome {
                     ModifierOutcome::Nothing => {}
                     ModifierOutcome::Run(action) => {
                         executor::run(&action, active.target, active.start, active.last)
@@ -83,6 +99,7 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                     ModifierOutcome::Takeover(action) => {
                         // 动作接管后续修饰键：它不关心的修饰键放行给目标窗口
                         executor::takeover_start(&action);
+                        active.takeover_started = true;
                         hook::set_passed_through(&action.passed_through_modifiers());
                     }
                     ModifierOutcome::TakeoverModifier(action) => {
@@ -100,17 +117,20 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
             }
             InputEvent::Up { point } => {
                 let Some(active) = current.take() else { continue };
-                let takeover = active.session.takeover().cloned();
+                let takeover = if active.takeover_started { active.session.takeover().cloned() } else { None };
                 let trigger = active.session.trigger();
                 let outcome = active.session.finish(point, &active.config);
                 // 命中执行了才淡出；没命中的一笔直接收掉
-                let executed = takeover.is_some()
-                    || matches!(outcome, Outcome::Action(_) | Outcome::ExecutedOnModifier);
+                let executed = gesture_action_allowed(active.pause_epoch, hook::is_paused(), hook::pause_epoch())
+                    && (takeover.is_some() || matches!(outcome, Outcome::Action(_) | Outcome::ExecutedOnModifier));
                 let _ = draw.send(DrawCmd::End { fade: active.config.display.fade_out && executed });
                 if let Some(action) = takeover {
                     executor::takeover_end(&action);
                 }
                 hook::set_passed_through(&[]);
+                if !gesture_action_allowed(active.pause_epoch, hook::is_paused(), hook::pause_epoch()) {
+                    continue;
+                }
                 match outcome {
                     Outcome::Action(action) => {
                         executor::run(&action, active.target, active.start, point)
@@ -170,6 +190,25 @@ fn run(shared: Shared, input: Receiver<InputEvent>, draw: Sender<DrawCmd>) {
                 executor::replay_button_down(trigger);
             }
         }
+    }
+}
+
+/// A pause transition cancels the already-started gesture, not just its release.
+fn gesture_action_allowed(start_epoch: u64, paused: bool, current_epoch: u64) -> bool {
+    !paused && start_epoch == current_epoch
+}
+
+fn cancel_current(current: &mut Option<Current>, draw: &Sender<DrawCmd>) {
+    if let Some(active) = current.take() {
+        // Cleanup only a takeover that actually started, without evaluating
+        // any gesture action or synthesizing a replay click on cancellation.
+        if active.takeover_started {
+            if let Some(action) = active.session.takeover() {
+                executor::takeover_end(action);
+            }
+        }
+        hook::set_passed_through(&[]);
+        let _ = draw.send(DrawCmd::End { fade: false });
     }
 }
 
@@ -288,6 +327,16 @@ mod tests {
         assert!(!screen_event_allowed(fresh, 2, 3, 2, false, 4, now));
         // 配置更新后旧代际事件不能执行
         assert!(!screen_event_allowed(fresh, 1, 3, 2, false, 3, now));
+    }
+
+    #[test]
+    fn gesture_action_guard_rejects_pause_and_resume_of_an_existing_session() {
+        // All values are synthetic. No input or executor is invoked.
+        assert!(gesture_action_allowed(10, false, 10));
+        assert!(!gesture_action_allowed(10, true, 10));
+        assert!(!gesture_action_allowed(10, true, 11));
+        assert!(!gesture_action_allowed(10, false, 12));
+        assert!(gesture_action_allowed(12, false, 12));
     }
 
     #[test]
