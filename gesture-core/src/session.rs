@@ -95,6 +95,9 @@ impl Session {
             };
         }
         self.touch();
+        if self.timed_out {
+            return ModifierOutcome::Nothing;
+        }
         self.mouse = Some(modifier);
         let Some(rule) = self.lookup(config) else {
             return ModifierOutcome::Nothing;
@@ -116,6 +119,9 @@ impl Session {
             return;
         }
         self.touch();
+        if self.timed_out {
+            return;
+        }
         if !self.moved && (point.x - self.start.x).hypot(point.y - self.start.y) > self.initial_move_px {
             self.moved = true;
         }
@@ -177,6 +183,11 @@ impl Session {
     pub fn finish(mut self, end: Point, config: &Config) -> Outcome {
         if self.timed_out || self.takeover.is_some() {
             return Outcome::Canceled;
+        }
+        // An immediate non-takeover action has already run. Changes to the
+        // keyboard or mouse modifier must not choose a second action on release.
+        if self.frozen {
+            return Outcome::ExecutedOnModifier;
         }
         // 没起手就松手：终点不喂给识别器，否则整段位移会被当成一段方向，起始移动阈值形同虚设
         if self.started() {
@@ -574,6 +585,85 @@ action = { type = "window", op = "close" }
         std::thread::sleep(Duration::from_millis(20));
         session.push(at(500.0, 700.0));
         assert!(matches!(session.finish(at(500.0, 700.0), &config), Outcome::Canceled));
+    }
+
+    #[test]
+    fn expired_first_modifier_cannot_execute_or_take_over() {
+        let config = Config::from_toml(r#"
+[recognizer]
+fuzz = 0
+stay_timeout_ms = 10000
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["left_button_down"]
+execute_on_modifier = true
+action = { type = "keys", sequence = ["escape"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["wheel_forward"]
+execute_on_modifier = true
+action = { type = "volume", delta = 1 }
+"#).unwrap();
+        for modifier in [Modifier::LeftButtonDown, Modifier::WheelForward] {
+            let mut session = Session::new(&config.recognizer, at(0.0, 0.0),
+                TriggerKey::Right, vec![], WindowInfo::default(), None);
+            session.push(at(0.0, 100.0));
+            // A valid matching rule exists, but expiry must win on this event.
+            session.last_event = Instant::now() - Duration::from_secs(11);
+            assert!(matches!(session.modifier_event(modifier, &config), ModifierOutcome::Nothing));
+            assert!(session.timed_out);
+            assert!(session.takeover().is_none());
+            assert!(matches!(session.finish(at(0.0, 100.0), &config), Outcome::Canceled));
+        }
+        let mut session = Session::new(&config.recognizer, at(0.0, 0.0),
+            TriggerKey::Right, vec![], WindowInfo::default(), None);
+        session.push(at(0.0, 100.0));
+        session.last_event = Instant::now() - Duration::from_secs(11);
+        session.push(at(100.0, 100.0));
+        assert!(session.timed_out);
+        assert_eq!(session.stroke(), [Direction::S]);
+        assert!(matches!(session.finish(at(100.0, 100.0), &config), Outcome::Canceled));
+    }
+
+    #[test]
+    fn immediate_run_cannot_select_a_second_release_action() {
+        let config = Config::from_toml(r#"
+[recognizer]
+fuzz = 0
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["wheel_forward"]
+execute_on_modifier = true
+action = { type = "keys", sequence = ["escape"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["ctrl", "wheel_forward"]
+action = { type = "keys", sequence = ["space"] }
+
+[[gestures]]
+stroke = ["S"]
+modifiers = ["left_button_down"]
+action = { type = "keys", sequence = ["space"] }
+"#).unwrap();
+        for changed_mouse in [false, true] {
+            let mut session = Session::new(&config.recognizer, at(0.0, 0.0),
+                TriggerKey::Right, vec![], WindowInfo::default(), None);
+            session.push(at(0.0, 100.0));
+            assert!(matches!(session.modifier_event(Modifier::WheelForward, &config), ModifierOutcome::Run(_)));
+            // Further ordinary wheel events can still run the immediate rule.
+            assert!(matches!(session.modifier_event(Modifier::WheelForward, &config), ModifierOutcome::Run(_)));
+            if changed_mouse {
+                assert!(matches!(session.modifier_event(Modifier::LeftButtonDown, &config), ModifierOutcome::Nothing));
+            } else {
+                session.update_keyboard(vec![Modifier::Ctrl]);
+            }
+            assert!(session.lookup(&config).is_some());
+            assert!(matches!(session.finish(at(0.0, 100.0), &config), Outcome::ExecutedOnModifier));
+        }
     }
 
     #[test]
