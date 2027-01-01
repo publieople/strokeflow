@@ -6,7 +6,7 @@
 //!
 //! 需要当前用户能读 `/dev/input/event*`，见 `packaging/70-strokeflow-input.rules`。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::mem::{size_of, MaybeUninit};
@@ -175,14 +175,42 @@ pub(crate) fn input_poll_failed(revents: libc::c_short) -> bool {
 
 /// evdev 队列溢出后丢弃所有事件直到下一次 SYN_REPORT。
 /// 此读批中若出现 SYN_DROPPED，前面的半笔也不能执行；同步之后的完整数据可继续使用。
+// A normal relative mouse frame has only a handful of events. Keep a
+// partial frame across reads; an implausibly long frame without SYN_REPORT
+// is an input fault, handled exactly like SYN_DROPPED rather than growing
+// memory indefinitely or emitting a fabricated frame.
+const MAX_UNFINISHED_FRAME: usize = 4096;
+
+fn is_report(event: &RawEvent) -> bool {
+    event.type_ == EV_SYN && event.code == SYN_REPORT
+}
+
 #[derive(Default)]
 struct InputSync {
     dropping: bool,
+    pending: Vec<RawEvent>,
 }
 
 impl InputSync {
+    fn discard_partial_frame(&mut self) {
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            // Until the next physical report, the remainder belongs to the
+            // invalidated frame and cannot safely start a new gesture.
+            self.dropping = true;
+        }
+    }
+
     fn filter(&mut self, events: &mut Vec<RawEvent>) -> bool {
-        if !self.dropping && !events.iter().any(|e| e.type_ == EV_SYN && e.code == SYN_DROPPED) {
+        if !self.dropping && self.pending.is_empty()
+            && !events.iter().any(|e| e.type_ == EV_SYN && e.code == SYN_DROPPED)
+            && events.len() < MAX_UNFINISHED_FRAME
+        {
+            // Common case: a read ends on a frame boundary, no copy.
+            let complete = events.iter().rposition(is_report).map_or(0, |i| i + 1);
+            if complete != events.len() {
+                self.pending = events.split_off(complete);
+            }
             return false;
         }
         let mut lost = false;
@@ -191,13 +219,22 @@ impl InputSync {
             if event.type_ == EV_SYN && event.code == SYN_DROPPED {
                 self.dropping = true;
                 lost = true;
+                self.pending.clear();
                 kept.clear();
             } else if self.dropping {
-                if event.type_ == EV_SYN && event.code == SYN_REPORT {
+                if is_report(&event) {
                     self.dropping = false;
                 }
             } else {
-                kept.push(event);
+                self.pending.push(event);
+                if is_report(&event) {
+                    kept.append(&mut self.pending);
+                } else if self.pending.len() >= MAX_UNFINISHED_FRAME {
+                    self.pending.clear();
+                    kept.clear();
+                    self.dropping = true;
+                    lost = true;
+                }
             }
         }
         *events = kept;
@@ -220,8 +257,14 @@ impl PhysicalMouse {
     }
 
     pub fn read_events(&mut self, out: &mut Vec<RawEvent>) -> io::Result<bool> {
-        read_raw_events(self.fd, out)?;
+        // Forward each bounded read promptly. If the kernel splits a
+        // frame, InputSync retains the incomplete tail until SYN_REPORT.
+        read_raw_events_bounded(self.fd, out, 1)?;
         Ok(self.sync.filter(out))
+    }
+
+    pub(crate) fn discard_partial_frame(&mut self) {
+        self.sync.discard_partial_frame();
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -278,12 +321,16 @@ impl KeyboardDevice {
         }
     }
 
-    /// 某个物理键当前是否按住（只读查询内核按键位图，不抓取键盘）。
-    pub fn is_key_pressed(&self, code: u16) -> bool {
-        self.device
-            .get_key_state()
-            .map(|keys| keys.contains(KeyCode::new(code)))
-            .unwrap_or(false)
+    /// Each keyboard contributes only matching hotkey groups. Obtain the
+    /// kernel bitmap once, not once per possible key. No keys are grabbed
+    /// or retained; the caller only receives the configured-group booleans.
+    pub(crate) fn mark_hotkey_groups(&self, groups: &[Vec<u16>], matched: &mut [bool]) {
+        if matched.iter().all(|value| *value) {
+            return;
+        }
+        if let Ok(keys) = self.device.get_key_state() {
+            mark_hotkey_groups(&keys, groups, matched);
+        }
     }
 }
 
@@ -293,9 +340,19 @@ impl std::fmt::Debug for KeyboardDevice {
     }
 }
 
+fn mark_hotkey_groups(keys: &AttributeSet<KeyCode>, groups: &[Vec<u16>], matched: &mut [bool]) {
+    for (group, value) in groups.iter().zip(matched) {
+        *value |= group.iter().any(|code| keys.contains(KeyCode::new(*code)));
+    }
+}
+
 fn read_raw_events(fd: RawFd, out: &mut Vec<RawEvent>) -> io::Result<()> {
-    // 保持单轮读取有界；极高频设备也不能饿死热插拔/退出/IPC。
-    for _ in 0..16 {
+    read_raw_events_bounded(fd, out, 16)
+}
+
+fn read_raw_events_bounded(fd: RawFd, out: &mut Vec<RawEvent>, max_reads: usize) -> io::Result<()> {
+    // Keep each poll bounded; a high-frequency device cannot monopolize the loop.
+    for _ in 0..max_reads {
         let mut buf: [MaybeUninit<RawInputEvent>; 64] = [MaybeUninit::uninit(); 64];
         let n = unsafe {
             libc::read(
@@ -328,27 +385,51 @@ fn read_raw_events(fd: RawFd, out: &mut Vec<RawEvent>) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InputIdentity(u64, u64, u64);
+
+impl InputIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self(metadata.dev(), metadata.ino(), metadata.rdev())
+    }
+    fn at(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|metadata| Self::from_metadata(&metadata))
+    }
+    fn opened(fd: RawFd) -> Option<Self> {
+        Self::at(Path::new(&format!("/proc/self/fd/{fd}")))
+    }
+}
+
+pub(crate) type IgnoredInputs = HashMap<PathBuf, InputIdentity>;
+
+fn retain_current_ignored(ignored: &mut IgnoredInputs) {
+    ignored.retain(|path, identity| InputIdentity::at(path) == Some(*identity));
+}
+
 pub struct Discovered {
     pub mice: Vec<PhysicalMouse>,
     pub keyboards: Vec<KeyboardDevice>,
     /// 打不开的设备及原因（权限不足时会用来说明 udev 规则）。
     pub errors: Vec<String>,
+    // Successful, positively identified non-input devices only. Never cache
+    // permission/open/grab failures: retry them at the existing interval.
+    pub(crate) ignored: IgnoredInputs,
 }
 
 /// 扫描 /dev/input/event*，独占抓取鼠标（EVIOCGRAB）并打开键盘用于修饰键跟踪。
 /// 仅供正式常驻服务调用；自检请用 [`probe_inputs`]。
 pub fn discover_inputs() -> Discovered {
-    discover_new_inputs(&HashSet::new())
+    discover_new_inputs(&HashSet::new(), IgnoredInputs::new())
 }
 
 /// 只打开尚未持有的设备路径，健康的鼠标保持原 grab，避免每轮抢占或松开鼠标。
-pub(crate) fn discover_new_inputs(opened: &HashSet<PathBuf>) -> Discovered {
-    scan_inputs(true, opened)
+pub(crate) fn discover_new_inputs(opened: &HashSet<PathBuf>, ignored: IgnoredInputs) -> Discovered {
+    scan_inputs(true, opened, ignored)
 }
 
 /// 只读扫描 /dev/input/event*：绝不执行 EVIOCGRAB，不影响正在使用鼠标的桌面会话。
 pub fn probe_inputs() -> Discovered {
-    scan_inputs(false, &HashSet::new())
+    scan_inputs(false, &HashSet::new(), IgnoredInputs::new())
 }
 
 fn unopened_event_paths(dir: &Path, opened: &HashSet<PathBuf>) -> io::Result<Vec<PathBuf>> {
@@ -365,7 +446,8 @@ fn unopened_event_paths(dir: &Path, opened: &HashSet<PathBuf>) -> io::Result<Vec
     Ok(paths)
 }
 
-fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>) -> Discovered {
+fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>, mut ignored: IgnoredInputs) -> Discovered {
+    retain_current_ignored(&mut ignored);
     let mut mice = Vec::new();
     let mut keyboards = Vec::new();
     let mut errors = Vec::new();
@@ -373,10 +455,13 @@ fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>) -> Discovered {
         Ok(paths) => paths,
         Err(error) => {
             errors.push(format!("读取 /dev/input 失败：{error}"));
-            return Discovered { mice, keyboards, errors };
+            return Discovered { mice, keyboards, errors, ignored };
         }
     };
     for path in paths {
+        if ignored.contains_key(&path) {
+            continue;
+        }
         let mut device = match Device::open(&path) {
             Ok(device) => device,
             Err(error) => {
@@ -391,6 +476,9 @@ fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>) -> Discovered {
         };
         let name = device.name().unwrap_or("").to_string();
         if name.to_lowercase().contains("strokeflow") {
+            if let Some(identity) = InputIdentity::opened(device.as_raw_fd()) {
+                ignored.insert(path, identity);
+            }
             continue;
         }
         let (keys_has_btn_left, is_keyboard, is_mouse) = {
@@ -457,10 +545,12 @@ fn scan_inputs(grab: bool, opened: &HashSet<PathBuf>) -> Discovered {
                 let fd = device.as_raw_fd();
                 keyboards.push(KeyboardDevice { name, path, fd, device });
             }
+        } else if let Some(identity) = InputIdentity::opened(device.as_raw_fd()) {
+            ignored.insert(path, identity);
         }
     }
 
-    Discovered { mice, keyboards, errors }
+    Discovered { mice, keyboards, errors, ignored }
 }
 
 /// Owns the live output until a failed device is explicitly retired. Keeping
@@ -613,6 +703,117 @@ mod tests {
         assert!(!sync.filter(&mut second));
         assert_eq!(second, vec![motion, report]);
         assert!(!sync.dropping);
+    }
+
+    #[test]
+    fn partial_frames_wait_for_report_without_reordering() {
+        let x = RawEvent { type_: EV_REL, code: 0, value: 1 };
+        let y = RawEvent { type_: EV_REL, code: 1, value: 2 };
+        let report = RawEvent { type_: EV_SYN, code: SYN_REPORT, value: 0 };
+        let mut sync = InputSync::default();
+
+        let mut first = vec![x, report, x];
+        assert!(!sync.filter(&mut first));
+        assert_eq!(first, vec![x, report]);
+        let mut second = vec![y, report, y, report, x];
+        assert!(!sync.filter(&mut second));
+        assert_eq!(second, vec![x, y, report, y, report]);
+        let mut third = vec![report];
+        assert!(!sync.filter(&mut third));
+        assert_eq!(third, vec![x, report]);
+        assert!(sync.pending.is_empty());
+    }
+
+    #[test]
+    fn incomplete_frame_is_discarded_only_on_reset_or_sync_fault() {
+        let motion = RawEvent { type_: EV_REL, code: 0, value: 1 };
+        let report = RawEvent { type_: EV_SYN, code: SYN_REPORT, value: 0 };
+        let mut sync = InputSync::default();
+        let mut partial = vec![motion];
+        assert!(!sync.filter(&mut partial));
+        assert!(partial.is_empty());
+        sync.discard_partial_frame();
+        let mut recovered = vec![motion, report, motion, report];
+        assert!(!sync.filter(&mut recovered));
+        assert_eq!(recovered, vec![motion, report]);
+
+        let mut malformed = vec![motion; MAX_UNFINISHED_FRAME];
+        assert!(sync.filter(&mut malformed));
+        assert!(malformed.is_empty());
+        assert!(sync.dropping);
+        let mut next = vec![report, motion, report];
+        assert!(!sync.filter(&mut next));
+        assert_eq!(next, vec![motion, report]);
+    }
+
+    #[test]
+    fn bounded_reads_keep_all_events_and_emit_complete_frames() {
+        // A normal pipe contains only generated events, never an input device.
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) }, 0);
+        let raw: Vec<RawInputEvent> = (0..30).flat_map(|i| [
+            RawInputEvent { _time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_REL, code: 0, value: i + 1 },
+            RawInputEvent { _time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_REL, code: 1, value: -(i + 1) },
+            RawInputEvent { _time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_SYN, code: SYN_REPORT, value: 0 },
+        ]).collect();
+        let bytes = raw.len() * size_of::<RawInputEvent>();
+        assert_eq!(unsafe { libc::write(fds[1], raw.as_ptr().cast(), bytes) }, bytes as isize);
+        let expected: Vec<RawEvent> = raw.iter().map(|event| RawEvent { type_: event.type_, code: event.code, value: event.value }).collect();
+        let mut sync = InputSync::default();
+        let mut actual = Vec::new();
+        let mut first = Vec::new();
+        read_raw_events_bounded(fds[0], &mut first, 1).unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(!sync.filter(&mut first));
+        assert_eq!(first.len(), 63);
+        actual.extend(first);
+        let mut second = Vec::new();
+        read_raw_events_bounded(fds[0], &mut second, 1).unwrap();
+        assert_eq!(second.len(), 26);
+        assert!(!sync.filter(&mut second));
+        actual.extend(second);
+        assert_eq!(actual, expected);
+        unsafe { libc::close(fds[0]); libc::close(fds[1]); }
+    }
+
+    #[test]
+    fn hotkey_groups_merge_across_synthetic_keyboards() {
+        let groups = vec![vec![29, 97], vec![42, 54], vec![17]];
+        let mut matched = vec![false; groups.len()];
+        let mut first = AttributeSet::<KeyCode>::new();
+        first.insert(KeyCode::new(97));
+        first.insert(KeyCode::new(17));
+        mark_hotkey_groups(&first, &groups, &mut matched);
+        assert_eq!(matched, vec![true, false, true]);
+        let mut second = AttributeSet::<KeyCode>::new();
+        second.insert(KeyCode::new(54));
+        mark_hotkey_groups(&second, &groups, &mut matched);
+        assert_eq!(matched, vec![true, true, true]);
+        let mut released = vec![false; groups.len()];
+        mark_hotkey_groups(&AttributeSet::new(), &groups, &mut released);
+        assert!(released.iter().all(|value| !value));
+    }
+
+    #[test]
+    fn ignored_device_identity_is_invalidated_by_replacement_or_removal() {
+        let dir = std::env::temp_dir().join(format!("strokeflow-ignore-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("event7");
+        let replacement = dir.join("replacement");
+        let _old = fs::File::create(&path).unwrap();
+        let mut ignored = IgnoredInputs::from([(path.clone(), InputIdentity::at(&path).unwrap())]);
+        retain_current_ignored(&mut ignored);
+        assert!(ignored.contains_key(&path));
+        fs::File::create(&replacement).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        retain_current_ignored(&mut ignored);
+        assert!(ignored.is_empty());
+        ignored.insert(path.clone(), InputIdentity::at(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        retain_current_ignored(&mut ignored);
+        assert!(ignored.is_empty());
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
