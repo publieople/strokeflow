@@ -141,6 +141,10 @@ fn keyboard_batch_lost_sync(events: &[RawEvent]) -> bool {
 }
 
 // A state reconciliation (device loss or SYN_DROPPED) is not a new press.
+// If another keyboard presses in that same poll, cross-device ordering is
+// unknowable after loss: conservatively latch the observed state without
+// toggling. Only the next complete release/press can toggle; normal events
+// without a loss still toggle immediately.
 fn update_pause_latch(latched: &mut bool, pressed: bool, allow_toggle: bool) -> bool {
     let toggle = allow_toggle && pressed && !*latched;
     *latched = pressed;
@@ -1537,6 +1541,19 @@ mod tests {
         // is not an edge. The next complete release and press still toggles.
         assert!(!update_pause_latch(&mut latched, true, false));
         assert!(!update_pause_latch(&mut latched, false, true));
+        assert!(update_pause_latch(&mut latched, true, true));
+    }
+
+    #[test]
+    fn simultaneous_lost_device_and_other_keyboard_press_is_conservative() {
+        let mut latched = false;
+        // Keyboard A disappears while keyboard B reports a real press.
+        // No guess at cross-device order; the final pressed state is latched.
+        assert!(!update_pause_latch(&mut latched, true, false));
+        assert!(latched);
+        assert!(!update_pause_latch(&mut latched, true, true));
+        assert!(!update_pause_latch(&mut latched, false, true));
+        // Once B releases, its next unambiguous press works immediately.
         assert!(update_pause_latch(&mut latched, true, true));
     }
 
