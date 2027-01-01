@@ -23,7 +23,7 @@ use crate::config_file;
 use crate::control::EngineControl;
 use crate::evdev_input::{
     discover_new_inputs, input_poll_failed, open_virtual_mouse, Discovered, IgnoredInputs, KeyboardDevice, PhysicalMouse, RawEvent, VirtualMouse, EV_KEY, EV_REL,
-    EV_SYN, SYN_REPORT,
+    EV_SYN, SYN_REPORT, SYN_DROPPED,
 };
 use crate::executor;
 use crate::niri::{self, OutputGeometry};
@@ -134,6 +134,17 @@ fn idle_motion_delta(packet: &[RawEvent]) -> Option<(f64, f64)> {
 fn keyboard_state_may_have_changed(events: &[RawEvent]) -> bool {
     // Includes non-modifier keys (custom pause hotkey) and sync-loss markers.
     !events.is_empty()
+}
+
+fn keyboard_batch_lost_sync(events: &[RawEvent]) -> bool {
+    events.iter().any(|event| event.type_ == EV_SYN && event.code == SYN_DROPPED)
+}
+
+// A state reconciliation (device loss or SYN_DROPPED) is not a new press.
+fn update_pause_latch(latched: &mut bool, pressed: bool, allow_toggle: bool) -> bool {
+    let toggle = allow_toggle && pressed && !*latched;
+    *latched = pressed;
+    toggle
 }
 
 /// 手势名在屏幕上的左上角坐标。覆盖层拿不到文字实际宽度，这里按字符估算。
@@ -469,6 +480,7 @@ impl Engine {
                 }
             }
             let mut keyboard_state_changed = false;
+            let mut keyboard_reconcile = false;
             if rc > 0 {
                 let mut dead_mice = Vec::new();
                 let mut mouse_batches = Vec::new();
@@ -527,6 +539,7 @@ impl Engine {
                     match self.keyboards[offset].read_events(&mut events) {
                         Ok(()) => {
                             keyboard_state_changed |= keyboard_state_may_have_changed(&events);
+                            keyboard_reconcile |= keyboard_batch_lost_sync(&events);
                             modifiers_changed |= events.iter().any(|e| {
                                 e.type_ == EV_KEY && crate::evdev_input::is_modifier_key(e.code)
                             });
@@ -535,6 +548,7 @@ impl Engine {
                     }
                 }
                 let keyboard_lost = !dead_keyboards.is_empty();
+                keyboard_reconcile |= keyboard_lost;
                 for idx in dead_keyboards.into_iter().rev() {
                     let keyboard = self.keyboards.remove(idx);
                     eprintln!("strokeflow: 修饰键设备已断开：{}", keyboard.name);
@@ -542,7 +556,7 @@ impl Engine {
                 if (mouse_lost || keyboard_lost) && !self.vm.failed() {
                     self.refresh_inputs_if_due(true);
                 }
-                if modifiers_changed || keyboard_lost {
+                if modifiers_changed || keyboard_reconcile {
                     // 查询全部剩余设备，避免丢失修饰键的抬起事件。
                     self.refresh_current_modifiers();
                 }
@@ -554,8 +568,8 @@ impl Engine {
             // Motion-only polls must not issue keyboard ioctls. A keyboard
             // read (including a sync-loss marker), hotplug and config changes
             // still reconcile the actual kernel state.
-            if keyboard_state_changed {
-                self.check_pause_hotkey();
+            if keyboard_state_changed || keyboard_reconcile {
+                self.check_pause_hotkey(!keyboard_reconcile);
             }
             if self.overlay_tracking && self.apply_overlay_sample() {
                 self.update_overlay();
@@ -702,13 +716,10 @@ impl Engine {
         matched.iter().all(|value| *value)
     }
 
-    fn check_pause_hotkey(&mut self) {
+    fn check_pause_hotkey(&mut self, allow_toggle: bool) {
         let pressed = self.pause_hotkey_pressed();
-        if pressed && !self.pause_combo_latched {
-            self.pause_combo_latched = true;
+        if update_pause_latch(&mut self.pause_combo_latched, pressed, allow_toggle) {
             self.apply_paused(!self.paused, "暂停热键");
-        } else if !pressed {
-            self.pause_combo_latched = false;
         }
     }
 
@@ -1513,6 +1524,34 @@ mod tests {
         // require reading the current configured hotkey state.
         assert!(keyboard_state_may_have_changed(&[RawEvent { type_: EV_KEY, code: 17, value: 1 }]));
         assert!(keyboard_state_may_have_changed(&[RawEvent { type_: EV_SYN, code: 3, value: 0 }]));
+    }
+
+    #[test]
+    fn disconnected_keyboard_reconciles_without_consuming_next_press() {
+        let mut latched = true; // First keyboard held the full combo.
+        assert!(!update_pause_latch(&mut latched, false, false));
+        assert!(!latched); // Keyboard gone, second keyboard is released.
+        assert!(update_pause_latch(&mut latched, true, true)); // Second keyboard's first press.
+        assert!(!update_pause_latch(&mut latched, true, true)); // Repeat does not toggle.
+        // If the remaining keyboard already holds the combo, disconnect itself
+        // is not an edge. The next complete release and press still toggles.
+        assert!(!update_pause_latch(&mut latched, true, false));
+        assert!(!update_pause_latch(&mut latched, false, true));
+        assert!(update_pause_latch(&mut latched, true, true));
+    }
+
+    #[test]
+    fn keyboard_sync_loss_requests_state_reconciliation() {
+        let normal = RawEvent { type_: EV_KEY, code: 17, value: 1 };
+        let lost = RawEvent { type_: EV_SYN, code: SYN_DROPPED, value: 0 };
+        assert!(!keyboard_batch_lost_sync(&[normal]));
+        assert!(keyboard_batch_lost_sync(&[normal, lost]));
+        let mut latched = false;
+        assert!(!update_pause_latch(&mut latched, true, false));
+        assert!(latched);
+        assert!(!update_pause_latch(&mut latched, true, true));
+        assert!(!update_pause_latch(&mut latched, false, true));
+        assert!(update_pause_latch(&mut latched, true, true));
     }
 
     #[test]
