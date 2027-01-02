@@ -1,13 +1,21 @@
-# strokeflow v0.2.4 发布说明
+# strokeflow v0.2.5 发布说明
 
 strokeflow 是 Windows 上的全局鼠标手势工具，Apache-2.0 许可。本版本提供 Windows x64 便携包与安装包，以及 Linux x86_64 发行归档。
 
 ## 下载文件
 
-- `strokeflow-gpui-v0.2.4-x64.zip`：Windows 便携包。
-- `strokeflow-gpui-setup-v0.2.4-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
-- `strokeflow-linux-v0.2.4-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
+- `strokeflow-gpui-v0.2.5-x64.zip`：Windows 便携包。
+- `strokeflow-gpui-setup-v0.2.5-x64.exe`：Windows Inno Setup 安装包，沿用旧版 AppId，可覆盖升级。
+- `strokeflow-linux-v0.2.5-x86_64-release.tar.gz`：Linux x86_64 发行包，包含 `strokeflow-linux`、设置界面、CLI 和 Skill。
 - `SHA256SUMS`：CI 生成的 Windows 与 Linux 产物校验和。
+
+## 0.2.5 更新（候选）
+
+- Linux：减少普通鼠标移动路径中的重复查询与处理开销；维护完整事件帧顺序，设备断开或同步异常时保守恢复状态。
+- 共享手势核心：超时后的事件不再误执行；已即时执行的手势不在正常松手时选择第二个动作，保留连续滚轮与接管清理语义。
+- Windows：已开始的手势在暂停/恢复后不再被误作正常完成而执行动作；未消费的旧起手事件跨越暂停代际的罕见边界尚未全面解决。普通移动的显示器查询开销、队列积压等仍待独立验证。
+- 保留原有个人配置；实际高轮询鼠标、系统高负载、设备热插拔、休眠唤醒的手感仍需真人验收。
+- 本地 Linux 完整 workspace 构建与 414/414 项测试通过（含共享核心、Linux 后端、CLI、设置核心、无头界面测试）；Windows 目标构建、测试及正式 Windows/Linux 发行归档校验以正式 CI 门禁为准，不将 Linux 构建视为 Windows 实机验证。
 
 ## 0.2.4 更新
 
